@@ -1,8 +1,12 @@
 # Prism5
 
+[![Discord](https://img.shields.io/badge/Discord-Join%20for%20Test%20Builds%20%26%20Progress-5865F2?logo=discord&logoColor=white)](https://discord.gg/Gv3dtgbc8)
+
 Universal upscaler and open-source frame-generation bridge for jailbroken PlayStation 5 and PS5 Pro consoles.
 
 > **Pre-Release Notice:** Prism5 is currently under active closed pre-release development and hardware testing. Full source code and standalone `prism5.elf` releases will be published publicly here under **GPL-3.0-or-later** once testing is complete.
+>
+> **Community & Test Builds:** Join our **[Discord server](https://discord.gg/Gv3dtgbc8)** to follow test builds, development updates, and live hardware test results.
 
 ## Planned Features
 
