@@ -1,34 +1,34 @@
-# Prism5
+<p align="center">
+  <img src="docs/banner.jpg" alt="Prism5 — Universal PS5 Upscaler &amp; Frame Generation" width="100%">
+</p>
 
-[![Discord](https://img.shields.io/badge/Discord-Join%20for%20Test%20Builds%20%26%20Progress-5865F2?logo=discord&logoColor=white)](https://discord.gg/Gv3dtgbc8)
+<p align="center">
+  <a href="https://discord.gg/Gv3dtgbc8"><img src="https://img.shields.io/badge/Discord-Join%20for%20Test%20Builds%20%26%20Progress-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
+</p>
 
-Universal upscaler and open-source frame-generation bridge for jailbroken PlayStation 5 and PS5 Pro consoles.
+Universal upscaler and open-source frame-generation bridge for jailbroken PlayStation 5 and PS5 Pro consoles. Ships as a single standalone `prism5.elf` containing the resident daemon, an embedded in-process `libps5vk` GPU module, and a `:8787` browser configurator — with zero proprietary or Windows binaries.
 
 > **Pre-Release Notice:** Prism5 is currently under active closed pre-release development and hardware testing. Full source code and standalone `prism5.elf` releases will be published publicly here under **GPL-3.0-or-later** once testing is complete.
 >
 > **Community & Test Builds:** Join our **[Discord server](https://discord.gg/Gv3dtgbc8)** to follow test builds, development updates, and live hardware test results.
 
-## Planned Features
+## Features
 
-- **Single standalone `prism5.elf`** — resident daemon for Base PS5 and PS5 Pro with an embedded `libps5vk` in-process GPU module, game profiles, and zero proprietary binaries.
-- **Universal game adapters** — external/embedded INI game profiles, `libScePssr.sprx` GOT hooking on PS5 Pro, AMD FSR 2.x/3.x signature scanning, Unreal Engine 4/5 `IConsoleManager` DRS control, and read-only DCB/PM4 auto-probing.
-- **Live upscaler switching** — switch between `OFF`, **AMD FSR 3.1**, **FSR4-SOLIZ LITE**, **FSR 4.1.2**, **Sony PSSR** (PS5 Pro), and bring-your-own **Custom ML v2** Vulkan FP16 compute packs (`/data/prism5/backends/`) plus **RCAS** sharpening.
-- **Open-source Frame Generation** — **AMD FSR 3.1 FG** and **MOTION** frame generation with HDMI flip pacing, 120 Hz display negotiation, HUD protection, and Anti-Lag — 100% open source (`MIT` / `GPL-3.0`), with zero `Lossless.dll` or Windows binaries.
-- **LAN & console browser UI (`:8787`)** — live FPS/GPU telemetry, one-click **Safe Reset (OFF)**, DRS scaling sliders, profile management, and diagnostic reports.
-- **Hardware stability guards** — automatic Base PS5 vs PS5 Pro memory detection, `-1 GiB` memory diet and OOM fallback cascade, Rest Mode GPU fence draining, and byte-verified runtime patching.
+- **Upscaling Technologies:** Built-in **AMD FSR 3.1.6**, **Sony PSSR** (PS5 Pro), clean-room **AMD FSR 4 INT8** (`FSR4P501`, BYO weights), **DLSS Preset K** (`d4r` RDNA2 Vulkan 1.1 Transformer, BYO weights), and pluggable **Custom ML v2** (`manifest.ini` + `weights.bin`), plus **RCAS** sharpening, **Color Grading**, and **Split-Screen Compare**.
+- **Frame Generation Technologies:** Universal 4K HDR `x2`/`x3` **AMD FSR 3.1 Optical Flow + Frame Interpolation** (`480x270` flow refinement, automatic HUD/UI protection, Anti-Lag, 120 Hz VRR pacing, `Force 120 Hz` with `sceVideoOutConfigureOutput` guard) and conditional 3D motion-vector + depth **MOTION FG** (`x2`), plus ViceTuner co-existence.
+- **Zero-INI Engine & PM4 Auto-Detection:** Automatic title/engine discovery (`UE5`, `UE4`, `RAGE9`, `REEngine`, etc.) via `param.json`, XOM-safe VMA scanning, universal `dynsec` PLTGOT hooking (`pssr_got`, `fsr2_sigscan`, `ue_cvar` DRS), and cached live RDNA2 PM4/DCB Auto-Probe & UE5 TSR splicing (`ACB` strictly read-only).
+- **PS5 Base & Pro Runtime Safety:** Adaptive Base (~12.15 GiB) vs Pro (~13.33 GiB) Direct Memory budgeting, automatic `-1 GiB` memory diet, graceful OOM fallback, Rest-Mode GPU drain, and byte-verified patching (tested live through FW 13.60).
 
 ## Credits
 
-Prism5 builds on the work of the open-source PS5 homebrew and graphics community:
+Prism5 (`GPL-3.0-or-later`) builds on **[HSgod/ViceTuner](https://github.com/HSgod/ViceTuner)** (`GPL-3.0-or-later`, clean-room FSR 3.1.6 & BYO FSR 4 INT8 pipelines, 120 Hz FG pacer, `PT_SCE_RELRO` loader, and scanout co-existence) together with open-source PS5 homebrew and graphics projects:
 
-- **Mihawk-99** — `libps5vk` / `PS5_Mesa` (`GPL-3.0`)
-- **[windystrife](https://github.com/windystrife/ps5-vicefx)** — `ps5-vicefx` (`GPL-3.0`)
-- **[Swordpdf & contributors](https://github.com/Swordpdf/ps5-mvfg)** — `ps5-mvfg` (`GPL-3.0`)
-- **[Lilpez & melon0918](https://github.com/Lilpez/LPZ-Framegen)** — `LPZ-Framegen` (`GPL-3.0`)
-- **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** (`MIT`)
-- **[FireBurn (`UniversalScalers-Vulkan`)](https://github.com/FireBurn/UniversalScalers-Vulkan)** (`MIT`)
-- **[ps5-payload-dev](https://github.com/ps5-payload-dev/sdk)** & **Mesa / Khronos Group**
+- **Mihawk-99** (`libps5vk` / `PS5_Mesa`, `GPL-3.0`) for the PS5 Vulkan 1.1 / PM4 compute driver, and **BlackBearReloaded** (`ps5-native-tool`, `GPL-3.0`) for SCE dynamic module linking.
+- **[windystrife (`ps5-vicefx`)](https://github.com/windystrife/ps5-vicefx)** (`GPL-3.0`) for PM4 `WAIT_REG_MEM` safety walking, inline DCB ring / Auto-Probe patterns, flip-pacer / HDR10 patterns, and SCE ELF64 loader/prebuilt archive patterns.
+- **[Swordpdf & contributors (`ps5-mvfg`)](https://github.com/Swordpdf/ps5-mvfg)** (`GPL-3.0`) for resident payload architecture, Base/Pro Direct Memory detection, `-1 GiB` diet, `MOTION` FG, and Anti-Lag pacing; **[Lilpez & melon0918 (`LPZ-Framegen`)](https://github.com/Lilpez/LPZ-Framegen)** (`GPL-3.0`) for Rest-Mode safety guards and `.eh_frame` code-cave allocation.
+- **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** (`MIT`) for FSR 3.1.6 / FSR 3.1 Optical Flow & Frame Interpolation, RCAS, and clean-room FSR 4 INT8 U-Net architecture (BYO weights only).
+- **[countervolts (`d4r`)](https://github.com/countervolts/d4r)** (`GPL-3.0-only`) for the Preset K RDNA2 Vulkan 1.1 Transformer engine (BYO weights only), **[FireBurn (`UniversalScalers-Vulkan`)](https://github.com/FireBurn/UniversalScalers-Vulkan)** (`MIT`) for Wave32 software-MMA Custom ML inspiration, and **[ps5-payload-dev](https://github.com/ps5-payload-dev/sdk)** (`GPL-3.0`) / **Mesa** (`MIT`) / **Khronos Group** (`Apache-2.0`) for SDK, Vulkan, and GFX10/PM4 headers.
 
 ## License
 
-Planned public release under **GPL-3.0-or-later**. Ships zero proprietary or Windows binaries (no `Lossless.dll`, no Sony SDK blobs, no NVIDIA binaries).
+Planned public release under **GPL-3.0-or-later**. Ships zero proprietary or Windows binaries (no `Lossless.dll`, no Sony SDK blobs, no NVIDIA binaries, no bundled weights).
