@@ -1,0 +1,514 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 countervolts and the d4r contributors
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Preset K (countervolts/d4r) Temporal Reconstruction & 12-Tap Anisotropic
+// Gaussian LUT Upsampling (Vulkan 1.1 / PS5 libps5vk zero-spill rewrite).
+//   - 2x2 hi-res luma packed into 1x output RGBA16F (<= 4096 maxImageDimension2D)
+//   - Streaming 5x5 Catmull-Rom hi-res luma resampling (ZERO private arrays!)
+//   - 256 B LDS s_bright[64] replacing 2x2 quad subgroup shuffles (100% uniform barrier)
+//   - Dynamic per-frame kReconstructionTable computed live from ubo (DRS-safe)
+//   - 12-tap anisotropic Gaussian LUT filter + confidence blend + non-negative YCoCg clamp
+// Workgroup: 8x8 (64 threads), 256 B LDS, 0 private arrays, 3 raw views,
+// 2 storage images (u_hist_cur, u_hires_cur), 2 SSBOs (ActA, Weights/LUT),
+// 0 subgroup ops, 0 OpIsNan/OpIsInf/tanh, 0 textureSize/imageSize.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D t_color;
+layout(set = 0, binding = 1) uniform texture2D t_depth;
+layout(set = 0, binding = 2) uniform texture2D t_mv;
+layout(set = 0, binding = 3) uniform sampler2D s_hist_prev;
+layout(set = 0, binding = 4) uniform texture2D t_hires_prev; // 2x2 packed RGBA16F, texelFetch ONLY
+layout(set = 0, binding = 5) uniform texture2D t_exp;
+
+layout(set = 0, binding = 6, std140) uniform OptiUpscaleConstants {
+    vec2  inv_size;
+    vec2  scale;
+    vec2  inv_scale;
+    vec2  jitter;
+    vec2  mv_scale;
+    vec2  tex_size;
+    vec2  max_render_size;
+    vec2  mv_jitter_cancel;
+    uint  width;
+    uint  height;
+    uint  reset;
+    uint  width_lr;
+    uint  height_lr;
+    float pre_exposure;
+    float prev_pre_exposure;
+    uint  rcas_flags;
+    float rcas_sharpness;
+    uint  grade_packed;
+    uint  build_tag;
+    uint  exp_step_mode;
+    uint  prep_wh;
+    float reactive_scale;
+    uint  fsr_flags;
+    uint  reserved_fsr;
+} ubo;
+
+layout(set = 0, binding = 7, std430) readonly buffer ActA { uint data[]; } buf_a;
+layout(set = 0, binding = 8, std430) readonly buffer WeightsLut { uint data[]; } buf_w;
+
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D u_hist_cur;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D u_hires_cur;
+
+layout(push_constant) uniform D4rkStagePush {
+    uint  tok_w;
+    uint  tok_h;
+    uint  buf_off;         // head_off in buf_a
+    uint  lut_word_off;    // LUT word offset in buf_w
+    uint  lut_table_count; // 1 or 16
+    uint  flags;
+    float sharpness;       // default 1.37
+    uint  pad0;
+    uint  pad1;
+    uint  pad2;
+    uint  pad3;
+    uint  pad4;
+    uint  pad5;
+    uint  pad6;
+    uint  pad7;
+    uint  pad8;
+} pc;
+
+shared uint s_bright[64]; // 256 B LDS replacing 2x2 quad subgroupShuffleXor
+
+bool is_finite_f(float x) {
+    return (x >= -65504.0) && (x <= 65504.0);
+}
+
+float safe_f(float x) {
+    return is_finite_f(x) ? x : 0.0;
+}
+
+float round_half_away(float x) {
+    float t = trunc(x);
+    return (abs(x - t) >= 0.5) ? (t + sign(x)) : t;
+}
+
+float compress_k(float L) {
+    if (L < 1000.0) {
+        return 1.0 / (L + 1.0);
+    }
+    float t = (log2(fma(L, 9.0, 1.0)) * uintBitsToFloat(0x3F317218u)) / 9.0
+            + uintBitsToFloat(0xBC4FAE29u);
+    return t / max(L, 1e-6);
+}
+
+float expand_k(float v) {
+    float thr = uintBitsToFloat(0x3F7FBE88u);
+    if (v < thr) {
+        return 1.0 / max(1.0 - v, 1e-6);
+    }
+    float y = (v + uintBitsToFloat(0x3C4FAE29u)) * 9.0;
+    float ex = exp2(min(y * uintBitsToFloat(0x3FB8AA3Bu), 20.0));
+    return (ex - 1.0) / max(9.0 * v, 1e-6);
+}
+
+vec4 fetch_compressed_ycocg(ivec2 t, ivec2 lr_hi, float expo) {
+    ivec2 q = clamp(t, ivec2(0), lr_hi);
+    vec4 raw = texelFetch(t_color, q, 0);
+    vec3 rgb = vec3(
+        (raw.r > 0.0 && raw.r <= 64000.0) ? raw.r : (raw.r > 64000.0 ? 64000.0 : 0.0),
+        (raw.g > 0.0 && raw.g <= 64000.0) ? raw.g : (raw.g > 64000.0 ? 64000.0 : 0.0),
+        (raw.b > 0.0 && raw.b <= 64000.0) ? raw.b : (raw.b > 64000.0 ? 64000.0 : 0.0));
+    float Y  = 0.25 * rgb.r + 0.5 * rgb.g + 0.25 * rgb.b;
+    float Co = 0.5 * rgb.r - 0.5 * rgb.b;
+    float Cg = 0.5 * rgb.g - 0.25 * rgb.r - 0.25 * rgb.b;
+    float L  = expo * Y;
+    float k  = compress_k(L);
+    return vec4(L * k, expo * Co * k, expo * Cg * k, safe_f(raw.a));
+}
+
+float fetch_compressed_y(ivec2 t, ivec2 lr_hi, float expo) {
+    ivec2 q = clamp(t, ivec2(0), lr_hi);
+    vec3 raw = texelFetch(t_color, q, 0).rgb;
+    float r = (raw.r > 0.0 && raw.r <= 64000.0) ? raw.r : (raw.r > 64000.0 ? 64000.0 : 0.0);
+    float g = (raw.g > 0.0 && raw.g <= 64000.0) ? raw.g : (raw.g > 64000.0 ? 64000.0 : 0.0);
+    float b = (raw.b > 0.0 && raw.b <= 64000.0) ? raw.b : (raw.b > 64000.0 ? 64000.0 : 0.0);
+    float L = expo * (0.25 * r + 0.5 * g + 0.25 * b);
+    return L * compress_k(L);
+}
+
+float fetch_depth(ivec2 t, ivec2 lr_hi, bool rev_z) {
+    ivec2 q = clamp(t, ivec2(0), lr_hi);
+    float d = texelFetch(t_depth, q, 0).r;
+    if (!is_finite_f(d)) {
+        d = rev_z ? 0.0 : 1.0;
+    }
+    return rev_z ? d : -d;
+}
+
+vec2 fetch_motion_px(ivec2 t, ivec2 mv_hi) {
+    ivec2 q = clamp(t, ivec2(0), mv_hi);
+    vec2 raw = texelFetch(t_mv, q, 0).xy;
+    if ((ubo.fsr_flags & 32u) != 0u) {
+        const bool valid_mv = all(greaterThanEqual(raw, vec2(0.0))) &&
+                              all(lessThanEqual(raw, vec2(1.0))) && raw.x + raw.y >= 1e-4;
+        raw = valid_mv ? (raw - vec2(32767.0 / 65535.0)) / (0.499 * 0.5) : vec2(0.0);
+    }
+    vec2 mv_uv = vec2(safe_f(raw.x), safe_f(raw.y)) * ubo.mv_scale - ubo.mv_jitter_cancel;
+    return clamp(mv_uv, vec2(-2.0), vec2(2.0)) * ubo.tex_size;
+}
+
+vec2 motion_of(ivec2 t, ivec2 lr_hi, ivec2 mv_hi, bool rev_z, bool disp_mv) {
+    if (disp_mv) {
+        return fetch_motion_px(t, mv_hi);
+    }
+    float d0  = fetch_depth(t, lr_hi, rev_z);
+    float dmm = fetch_depth(t + ivec2(-1, -1), lr_hi, rev_z);
+    float dpm = fetch_depth(t + ivec2(1, -1), lr_hi, rev_z);
+    float dmp = fetch_depth(t + ivec2(-1, 1), lr_hi, rev_z);
+    float dpp = fetch_depth(t + ivec2(1, 1), lr_hi, rev_z);
+    ivec2 off = ivec2(0);
+    if (d0 < 0.5 * (dmm + dpp) - 0.001 * abs(d0) ||
+        d0 < 0.5 * (dpm + dmp) - 0.001 * abs(d0)) {
+        float m = d0;
+        if (dmm > m) { m = dmm; off = ivec2(-1, -1); }
+        if (dpm > m) { m = dpm; off = ivec2(1, -1); }
+        if (dmp > m) { m = dmp; off = ivec2(-1, 1); }
+        if (dpp > m) { off = ivec2(1, 1); }
+    }
+    return fetch_motion_px(t + off, mv_hi);
+}
+
+// Fetch one sub-pixel from 2x2-packed 1x-output RGBA16F hi-res luma image (texelFetch ONLY)
+float fetch_hires_sub(ivec2 hpx, ivec2 h_hi) {
+    ivec2 cp  = clamp(hpx, ivec2(0), h_hi);
+    vec4  p4  = texelFetch(t_hires_prev, cp >> 1, 0);
+    int   sub = ((cp.y & 1) << 1) | (cp.x & 1);
+    float v   = (sub == 0) ? p4.r : ((sub == 1) ? p4.g : ((sub == 2) ? p4.b : p4.a));
+    if (!(v >= 0.0 && v <= 65504.0)) {
+        return 0.0;
+    }
+    return (v < 0.99) ? v : (0.99 + (v - 0.99) * 0.001);
+}
+
+struct CrAxis {
+    float mid;
+    float split;
+    float s0;
+    float s1;
+    float s2;
+    float s3;
+};
+
+CrAxis make_cr_axis(float t, float sharp) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    float w0 = t2 - 0.5 * (t + t3);
+    float w1 = 1.5 * t3 - 2.5 * t2 + 1.0;
+    float w3 = 0.5 * (t3 - t2);
+    float w2 = 1.0 - w0 - w1 - w3;
+    float mid = w1 / max(w1 + w2, 1e-6);
+    float sp  = 1.0 - mid;
+    return CrAxis(mid, sp, sharp * w0, sharp * (w1 - mid), sharp * (w2 - sp), sharp * w3);
+}
+
+float cr_pass(float t0, float t1, float t2, float t3, CrAxis c) {
+    float v = c.split * t2;
+    v = fma(c.mid, t1, v);
+    v = fma(c.s0, clamp(t0, 0.0, 1.0), v);
+    v = fma(c.s1, clamp(t1, 0.0, 1.0), v);
+    v = fma(c.s2, clamp(t2, 0.0, 1.0), v);
+    v = fma(c.s3, clamp(t3, 0.0, 1.0), v);
+    return v;
+}
+
+// Streaming 5x5 sharpened Catmull-Rom hi-res history resample (ZERO private arrays!)
+vec4 resample_hires_5x5(vec2 q, ivec2 ow_oh, float sharp, float expo_ratio) {
+    ivec2 h_hi = ow_oh * 2 - ivec2(1);
+    vec2  h    = (q - 0.5) * 2.0 + 0.5;
+    vec2  base = floor(h - 0.5) + 0.5;
+    vec2  t    = clamp(h - base, vec2(0.0), vec2(1.0));
+    ivec2 b0   = ivec2(floor(h - 0.5)) - ivec2(1);
+
+    CrAxis cx = make_cr_axis(t.x, sharp);
+    CrAxis cy = make_cr_axis(t.y, sharp);
+
+    vec2 r0 = vec2(0.0), r1 = vec2(0.0), r2 = vec2(0.0), r3 = vec2(0.0), r4 = vec2(0.0);
+    // 2x2 neighborhood min/max clamps for each of the 4 output sub-pixels (00, 10, 01, 11)
+    vec4 lo4 = vec4(1e30);
+    vec4 hi4 = vec4(-1e30);
+
+    for (int r = 0; r < 5; ++r) {
+        int ry = b0.y + r;
+        float t0 = fetch_hires_sub(ivec2(b0.x + 0, ry), h_hi);
+        float t1 = fetch_hires_sub(ivec2(b0.x + 1, ry), h_hi);
+        float t2 = fetch_hires_sub(ivec2(b0.x + 2, ry), h_hi);
+        float t3 = fetch_hires_sub(ivec2(b0.x + 3, ry), h_hi);
+        float t4 = fetch_hires_sub(ivec2(b0.x + 4, ry), h_hi);
+
+        vec2 row_v = vec2(cr_pass(t0, t1, t2, t3, cx), cr_pass(t1, t2, t3, t4, cx));
+        if (r == 0) { r0 = row_v; }
+        else if (r == 1) { r1 = row_v; }
+        else if (r == 2) { r2 = row_v; }
+        else if (r == 3) { r3 = row_v; }
+        else { r4 = row_v; }
+
+        // Row r contributes to sub-pixel clamping windows: sy=0 uses rows 1..2, sy=1 uses rows 2..3
+        if (r == 1 || r == 2) {
+            lo4.x = min(lo4.x, min(t1, t2)); hi4.x = max(hi4.x, max(t1, t2));
+            lo4.y = min(lo4.y, min(t2, t3)); hi4.y = max(hi4.y, max(t2, t3));
+        }
+        if (r == 2 || r == 3) {
+            lo4.z = min(lo4.z, min(t1, t2)); hi4.z = max(hi4.z, max(t1, t2));
+            lo4.w = min(lo4.w, min(t2, t3)); hi4.w = max(hi4.w, max(t2, t3));
+        }
+    }
+
+    vec4 Hq;
+    Hq.x = clamp(cr_pass(r0.x, r1.x, r2.x, r3.x, cy), lo4.x, hi4.x);
+    Hq.y = clamp(cr_pass(r0.y, r1.y, r2.y, r3.y, cy), lo4.y, hi4.y);
+    Hq.z = clamp(cr_pass(r1.x, r2.x, r3.x, r4.x, cy), lo4.z, hi4.z);
+    Hq.w = clamp(cr_pass(r1.y, r2.y, r3.y, r4.y, cy), lo4.w, hi4.w);
+
+    // Re-expose each sub-pixel into current frame's exposure
+    float L0 = expo_ratio * (Hq.x * expand_k(clamp(Hq.x, 0.0, 0.9999)));
+    float L1 = expo_ratio * (Hq.y * expand_k(clamp(Hq.y, 0.0, 0.9999)));
+    float L2 = expo_ratio * (Hq.z * expand_k(clamp(Hq.z, 0.0, 0.9999)));
+    float L3 = expo_ratio * (Hq.w * expand_k(clamp(Hq.w, 0.0, 0.9999)));
+    return vec4(L0 * compress_k(L0), L1 * compress_k(L1),
+                L2 * compress_k(L2), L3 * compress_k(L3));
+}
+
+void main() {
+    const ivec2 pix  = ivec2(gl_GlobalInvocationID.xy);
+    const int   ow   = int(ubo.width);
+    const int   oh   = int(ubo.height);
+    const bool  in_b = (pix.x < ow && pix.y < oh && ow > 0 && oh > 0 &&
+                        ubo.width_lr > 0u && ubo.height_lr > 0u);
+    const uint  tid  = gl_LocalInvocationIndex;
+
+    const bool rev_z        = (ubo.rcas_flags & 4u) != 0u;
+    const bool disp_mv      = (ubo.fsr_flags & 1u) != 0u;
+    const bool use_auto_exp = (ubo.fsr_flags & 2u) != 0u;
+
+    float expo = 1.0;
+    if (use_auto_exp) {
+        float ev = texelFetch(t_exp, ivec2(0, 0), 0).r;
+        if (ev > 1e-4 && ev <= 4096.0) {
+            expo = ev;
+        }
+    } else if (ubo.pre_exposure > 1e-4 && ubo.pre_exposure <= 4096.0) {
+        expo = ubo.pre_exposure;
+    }
+
+    vec4  cur     = vec4(0.0);
+    vec2  cur_u   = vec2(0.0);
+    uint  bright  = 0u;
+    ivec2 lr_hi   = ivec2(max(int(ubo.width_lr) - 1, 0), max(int(ubo.height_lr) - 1, 0));
+    vec2  out2rnd = ubo.inv_scale;
+    vec2  rnd_off = -ubo.jitter - vec2(0.5);
+
+    if (in_b) {
+        vec2 pc_px = vec2(pix) + 0.5;
+        cur_u = pc_px * out2rnd + rnd_off;
+        ivec2 ui = ivec2(floor(cur_u));
+        vec2  uf = clamp(cur_u - vec2(ui), vec2(0.0), vec2(1.0));
+        vec2  ug = vec2(1.0) - uf;
+        vec4 c00 = fetch_compressed_ycocg(ui, lr_hi, expo);
+        vec4 c10 = fetch_compressed_ycocg(ui + ivec2(1, 0), lr_hi, expo);
+        vec4 c01 = fetch_compressed_ycocg(ui + ivec2(0, 1), lr_hi, expo);
+        vec4 c11 = fetch_compressed_ycocg(ui + ivec2(1, 1), lr_hi, expo);
+        cur = c00 * (ug.x * ug.y) + c10 * (uf.x * ug.y) + c01 * (ug.x * uf.y) + c11 * (uf.x * uf.y);
+        bright = (cur.x > 0.8) ? 1u : 0u;
+    }
+
+    // 100% workgroup-uniform barrier for 2x2 pixel quad highlight flag (replaces subgroupShuffleXor)
+    s_bright[tid] = bright;
+    memoryBarrierShared();
+    barrier();
+
+    if (!in_b) {
+        return;
+    }
+
+    const uint q0 = (gl_LocalInvocationID.y & ~1u) * 8u + (gl_LocalInvocationID.x & ~1u);
+    bright = s_bright[q0] | s_bright[q0 + 1u] | s_bright[q0 + 8u] | s_bright[q0 + 9u];
+
+    const float cur_pre    = (ubo.pre_exposure > 1e-6 && ubo.pre_exposure <= 65504.0) ? ubo.pre_exposure : 1.0;
+    const float prev_pre   = (ubo.prev_pre_exposure > 1e-6 && ubo.prev_pre_exposure <= 65504.0) ? ubo.prev_pre_exposure : cur_pre;
+    const float expo_ratio = use_auto_exp ? clamp(cur_pre / prev_pre, 0.125, 8.0) : 1.0;
+    const float sharp      = (pc.sharpness >= 0.0 && pc.sharpness <= 4.0) ? pc.sharpness : 1.37;
+
+    // Network head outputs for this pixel's token & 2x2 sub-block
+    const int  tw   = max(int(pc.tok_w), 1);
+    const int  th   = max(int(pc.tok_h), 1);
+    const int  tx   = min(pix.x >> 2, tw - 1);
+    const int  ty   = min(pix.y >> 2, th - 1);
+    const int  sub  = ((pix.y >> 1) & 1) * 2 + ((pix.x >> 1) & 1);
+    const uint h_w0 = pc.buf_off + uint(ty * tw + tx) * 20u + uint(sub) * 5u;
+
+    vec2 hm = vec2(0.0);
+    float a9 = 0.0;
+    if (h_w0 + 4u < uint(buf_a.data.length())) {
+        hm = unpackHalf2x16(buf_a.data[h_w0]);
+        a9 = unpackHalf2x16(buf_a.data[h_w0 + 4u]).y;
+    }
+    // Exact d4r rational sigmoid(a9)
+    float sx9 = 0.5 * a9;
+    float sig = (sx9 < -3.0) ? 0.0
+                             : ((sx9 > 3.0) ? 1.0
+                                            : clamp(0.5 + 0.5 * sx9 * (sx9 * sx9 + 27.0) / (9.0 * sx9 * sx9 + 27.0), 0.0, 1.0));
+
+    // Motion & history fetch (skip ALL previous-frame reads when ubo.reset != 0u!)
+    const vec2  pc_px = vec2(pix) + 0.5;
+    const ivec2 mv_hi = disp_mv ? ivec2(ow - 1, oh - 1) : lr_hi;
+    const vec2  nr_r  = pc_px * out2rnd + rnd_off;
+    const ivec2 near_t = ivec2(int(round_half_away(nr_r.x)), int(round_half_away(nr_r.y)));
+    const vec2  dq    = motion_of(disp_mv ? pix : near_t, lr_hi, mv_hi, rev_z, disp_mv);
+    const vec2  q     = pc_px + dq;
+    const vec2  uvh   = q * ubo.inv_size;
+    bool no_hist = (ubo.reset != 0u || uvh.x < 0.0 || uvh.x > 1.0 || uvh.y < 0.0 || uvh.y > 1.0);
+
+    vec4 hist = vec4(0.0);
+    vec4 Hq   = vec4(0.0);
+    if (!no_hist) {
+        hist = textureLod(s_hist_prev, uvh, 0.0);
+        Hq   = resample_hires_5x5(q, ivec2(ow, oh), sharp, expo_ratio);
+        float chk = fma(sig, hist.b, fma(hist.r, hist.g, fma(Hq.x, Hq.y, Hq.z * Hq.w)));
+        if (!is_finite_f(chk)) {
+            no_hist = true;
+            Hq   = vec4(0.0);
+            hist = vec4(0.0);
+        }
+    }
+
+    const float s1   = no_hist ? 1.0 : sig;
+    const float ha   = no_hist ? 1.0 : clamp(hist.a, 0.0, 1.0);
+    const float f343 = fma(s1, 1.0 - ha, ha);
+    const float f344 = fma(ha, 1.0 - s1 * s1, s1 * s1);
+    const vec3  hc   = no_hist ? vec3(0.0) : hist.rgb;
+
+    // Dynamic per-frame kReconstructionTable (DRS-safe) + LUT lookup
+    uint tbl_idx = 0u;
+    if (pc.lut_table_count > 1u) {
+        float ratio = sqrt(max((ubo.tex_size.x * ubo.tex_size.y) /
+                               max(float(ubo.width_lr) * float(ubo.height_lr), 1.0), 1.0));
+        float pos   = (ratio - 0.5) * (28.0 / 3.0);
+        float ev_i  = 2.0 * floor(pos * 0.5 + 0.5);
+        tbl_idx     = uint(clamp(ev_i, 0.0, 14.0));
+    }
+    const vec2  m_ss = hm / (vec2(1.0) + abs(hm));
+    const ivec2 mi   = clamp(ivec2(roundEven(m_ss * 8.0)) + ivec2(8), ivec2(0), ivec2(15));
+    const float alpha_thr = 0.0200042724609375;
+    const uint  fl   = (bright << 2u) | ((sig < 0.25 && f343 < 0.25) ? 2u : 0u) | ((alpha_thr > f343) ? 1u : 0u);
+    const uint  lidx = (tbl_idx << 11u) | (fl << 8u) | (uint(mi.x) << 4u) | uint(mi.y);
+    const uint  lw   = pc.lut_word_off + lidx * 4u;
+
+    uint le0 = 0u, le1 = 0u, le2 = 0u, le3 = 0u;
+    if (lw + 3u < uint(buf_w.data.length())) {
+        le0 = buf_w.data[lw + 0u];
+        le1 = buf_w.data[lw + 1u];
+        le2 = buf_w.data[lw + 2u];
+        le3 = buf_w.data[lw + 3u];
+    }
+    const vec2  e01     = unpackHalf2x16(le0);
+    const vec2  e2s     = unpackHalf2x16(le1);
+    const float e0      = e01.x;
+    const float e1      = e01.y;
+    const float e2      = e2s.x;
+    const float slope   = e2s.y;
+    const bool  along_x = (le2 & 0xFFFFu) == 0u;
+    const float e5      = unpackHalf2x16(le2).y;
+    const float e6      = unpackHalf2x16(le3).x;
+
+    // 12-tap anisotropic Gaussian filter across all 4 hi-res sub-pixels
+    const vec2 sub2rnd = 0.5 * out2rnd;
+    const vec2 sp0     = fma(vec2(pix * 2) + 0.5, sub2rnd, rnd_off);
+    const vec2 sp1     = fma(vec2(pix * 2 + 1) + 0.5, sub2rnd, rnd_off);
+    const vec4 subX    = vec4(sp0.x, sp1.x, sp0.x, sp1.x);
+    const vec4 subY    = vec4(sp0.y, sp0.y, sp1.y, sp1.y);
+    const vec4 subA    = along_x ? subY : subX;
+    const vec4 subB    = along_x ? subX : subY;
+    const float cA     = along_x ? cur_u.y : cur_u.x;
+    const float cB     = along_x ? cur_u.x : cur_u.y;
+    const int   a0     = int(floor(cA)) - 1;
+
+    vec4 sumY = vec4(0.0);
+    vec4 sumW = vec4(0.0);
+    vec4 eMax = vec4(-60000.0);
+    vec4 yMax = vec4(cur.x);
+    float fline = cB + (float(a0) - cA) * slope;
+
+    for (int r = 0; r < 4; ++r) {
+        const int   ar = a0 + r;
+        const int   bs = int(roundEven(fline)) - 1;
+        const vec4  dA = vec4(float(ar)) - subA;
+        vec4        db = vec4(float(bs)) - subB;
+        const vec4  cr = dA * e2;
+        vec4        ln = fma(db, cr, (dA * dA) * e0);
+        for (int j = 0; j < 3; ++j) {
+            const int   bj = bs + j;
+            const ivec2 tp = along_x ? ivec2(bj, ar) : ivec2(ar, bj);
+            const float Yt = fetch_compressed_y(tp, lr_hi, expo);
+            const vec4  E  = fma(db * db, vec4(e1), ln);
+            const vec4  w  = exp2(clamp(E, vec4(-80.0), vec4(16.0)));
+            sumY = fma(w, vec4(Yt), sumY);
+            sumW += w;
+            bvec4 gt = greaterThanEqual(E, eMax);
+            eMax = mix(eMax, E, gt);
+            yMax = mix(yMax, vec4(Yt), gt);
+            db += 1.0;
+            ln += cr;
+        }
+        fline += slope;
+    }
+
+    vec4 F = vec4(
+        (sumW.x > 1e-20 && eMax.x >= -12.0) ? (sumY.x / sumW.x) : yMax.x,
+        (sumW.y > 1e-20 && eMax.y >= -12.0) ? (sumY.y / sumW.y) : yMax.y,
+        (sumW.z > 1e-20 && eMax.z >= -12.0) ? (sumY.z / sumW.z) : yMax.z,
+        (sumW.w > 1e-20 && eMax.w >= -12.0) ? (sumY.w / sumW.w) : yMax.w);
+    F = clamp(F, vec4(0.0), vec4(1.0));
+
+    // Exact d4r tap-geometry confidence & temporal blend
+    const float k_x = -16.0 * ubo.scale.x;
+    const float k_y = -16.0 * ubo.scale.y;
+    const float kA  = along_x ? k_y : k_x;
+    const float kB  = along_x ? k_x : k_y;
+    const vec4  dA_c = roundEven(subA) - subA;
+    const vec4  ln_c = fma(dA_c, vec4(slope), subB);
+    const vec4  dB_c = abs(roundEven(ln_c) - ln_c);
+    const vec4  sA   = clamp(fma(abs(dA_c), vec4(kA), vec4(4.5)), vec4(0.0), vec4(1.0));
+    const vec4  sB   = clamp(fma(dB_c, vec4(kB), vec4(4.5)), vec4(0.0), vec4(1.0));
+    const vec4  conf = fma(sA, vec4(e5), vec4(e6)) * sB;
+
+    const float c184 = 0.040008544921875;
+    const float c186 = 1.0419921875;
+    const float hv   = f343;
+    const float hv2  = 0.1 + 0.9 * hv;
+    const float lo_w = (hv - c184) * c186;
+    const float hi_w = (hv2 - c184) * c186;
+    const float avg_c = 0.25 * ((conf.x + conf.z) + (conf.y + conf.w));
+    const float alphaC = clamp(fma(avg_c, hv2 - hi_w, hi_w), 0.0, 1.0);
+    const vec4  bl     = clamp(fma(conf, vec4(hv - lo_w), vec4(lo_w)), vec4(0.0), vec4(1.0));
+
+    const vec4 N = clamp(fma(bl, F - Hq, Hq), vec4(0.0), vec4(0.9999));
+
+    // Store 2x2 hi-res luma encoded into 1x-output RGBA16F (enc: v < 0.99 ? v : 0.99 + (v - 0.99)*1000)
+    const vec4 enc = mix(fma(N - 0.99, vec4(1000.0), vec4(0.99)), N, lessThan(N, vec4(0.99)));
+    imageStore(u_hires_cur, pix, clamp(enc, vec4(0.0), vec4(64000.0)));
+
+    // Resolve chroma following 2x2 luma average + non-negative RGB chroma clamp
+    const vec3  C  = fma(hc, vec3(1.0 - alphaC), alphaC * cur.xyz);
+    const float Nm = 0.25 * (((N.x + N.y) + N.z) + N.w);
+    const float rY = 1.0 / max(C.x, 1e-5);
+    const vec2  chroma = (C.yz * rY) * Nm;
+
+    const float Y = max(Nm, 0.0);
+    float lim = Y;
+    if (chroma.y - 1e-5 < -Y) { lim = 1e-5 - chroma.y; }
+    if (chroma.x - chroma.y - 1e-5 < -lim) { lim = chroma.y - chroma.x + 1e-5; }
+    if (-chroma.x - chroma.y - 1e-5 < -lim) { lim = chroma.x + chroma.y + 1e-5; }
+    const float sc = (lim <= Y) ? 1.0 : (Y / max(lim, 1e-6));
+    const float new_a = clamp(max(f344 / (f344 + 1.0), 0.02), 0.0, 1.0);
+
+    imageStore(u_hist_cur, pix, vec4(Y, chroma * sc, new_a));
+}

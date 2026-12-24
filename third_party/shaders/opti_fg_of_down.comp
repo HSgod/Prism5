@@ -1,0 +1,49 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Pass 1 of Prism5 Standalone Swapchain Optical-Flow Frame Generation:
+// 2x2 rounded box downsample for R8_UINT luma pyramid
+// (960x540 -> 480x270 -> 240x135 -> 120x68).
+// Zero VGPR spills, zero shared memory, zero textureSize().
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform OptiFgOfPc {
+    uint  src_wh;    // low16: src_w, high16: src_h
+    uint  dst_wh;    // low16: dst_w, high16: dst_h
+    uint  flags;
+    uint  level;
+    float scale_x;
+    float scale_y;
+    uint  coarse_wh;
+    uint  _pad;
+} pc;
+
+layout(set = 0, binding = 0) uniform utexture2D src_luma;
+layout(set = 0, binding = 1, r8ui) uniform writeonly uimage2D dst_luma;
+
+void main() {
+    uint  dst_w = max(pc.dst_wh & 0xFFFFu, 1u);
+    uint  dst_h = max(pc.dst_wh >> 16u, 1u);
+    ivec2 o     = ivec2(gl_GlobalInvocationID.xy);
+    if (any(bvec2(o.x >= int(dst_w), o.y >= int(dst_h)))) {
+        return;
+    }
+
+    uint  src_w = max(pc.src_wh & 0xFFFFu, 1u);
+    uint  src_h = max(pc.src_wh >> 16u, 1u);
+    ivec2 hi    = ivec2(int(src_w) - 1, int(src_h) - 1);
+    ivec2 p0    = o * 2;
+    ivec2 p1    = min(p0 + ivec2(1, 1), hi);
+    ivec2 p0c   = min(p0, hi);
+
+    uint v00 = texelFetch(src_luma, p0c, 0).r;
+    uint v10 = texelFetch(src_luma, ivec2(p1.x, p0c.y), 0).r;
+    uint v01 = texelFetch(src_luma, ivec2(p0c.x, p1.y), 0).r;
+    uint v11 = texelFetch(src_luma, p1, 0).r;
+
+    uint avg = (v00 + v10 + v01 + v11 + 2u) >> 2u;
+    imageStore(dst_luma, o, uvec4(avg, 0u, 0u, 0u));
+}

@@ -1,0 +1,19 @@
+name: Bug report
+description: Share a reproducible bug report observation.
+body:
+  - type: textarea
+    attributes:
+      label: Game and setup
+      description: Game, title ID, game version, PS5 model, firmware, Prism5 build, display Hz and enabled settings.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps and results
+      description: Compare effects off, FG and upscaling. Describe the scene, expected and actual results, and any working build.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Optional diagnostics
+      description: Remove private data first. Do not attach game files, DLLs, model packs or weights.

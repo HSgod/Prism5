@@ -1,0 +1,351 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from AMD FidelityFX RCAS (MIT, Copyright (C) 2026 Advanced Micro Devices, Inc.)
+// and ps5-vicefx f4_rcas.comp (GPL-3.0-or-later, windystrife).
+//
+// Universal, game-agnostic Robust Contrast Adaptive Sharpening (RCAS) + optional
+// scene-linear contrast/saturation color grade + live Split-Screen Before/After
+// compare divider pass. Preserves output alpha channel and reads dimensions
+// strictly from UBO (safe under ps5vk/libpsbc).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D r_rcas_input;
+layout(set = 0, binding = 1) uniform texture2D r_input_exposure;
+layout(set = 0, binding = 2, rgba16f) uniform image2D rw_rcas_output;
+
+shared uint s_recon[200u]; // 800 B LDS: <=10x10 packed RGBA16F history patch for 1800p->2160p reconstruction
+
+layout(set = 0, binding = 3, std140) uniform OptiRcasConstants {
+    vec2  inv_size;
+    vec2  scale;
+    vec2  inv_scale;
+    vec2  jitter;
+    vec2  mv_scale;
+    vec2  tex_size;
+    vec2  max_render_size;
+    vec2  mv_jitter_cancel;
+    uint  width;
+    uint  height;
+    uint  reset;
+    uint  width_lr;
+    uint  height_lr;
+    float pre_exposure;
+    float prev_pre_exposure;
+    uint  rcas_flags;     // bit 0: mu-law, bit 1: preserve alpha, bit 2: rev-Z, bit 3: split bilinear, bits 8..15: split_compare_pct
+    float rcas_sharpness; // [0..1]
+    uint  grade_packed;   // bits 0..9: contrast*1000, bits 10..20: vibrance*1000
+    uint  build_tag;
+    uint  exp_step_mode;
+    uint  prep_wh;
+    float reactive_scale;
+    uint  fsr_flags;
+    uint  reserved_fsr;
+} ubo;
+
+bool is_finite_f(float x) {
+    return (x >= -65504.0) && (x <= 65504.0);
+}
+
+bool is_finite_v3(vec3 v) {
+    return is_finite_f(v.x) && is_finite_f(v.y) && is_finite_f(v.z);
+}
+
+float rcp_medium(float v) {
+    const float b = uintBitsToFloat(0x7ef19fffu - floatBitsToUint(v));
+    return b * (-b * v + 2.0);
+}
+
+vec3 load_in(ivec2 p, ivec2 hi) {
+    if (p.x < 0 || p.y < 0 || p.x > hi.x || p.y > hi.y)
+        return vec3(0.0);
+    return texelFetch(r_rcas_input, p, 0).rgb;
+}
+
+float max3(vec3 v) {
+    return max(v.r, max(v.g, v.b));
+}
+
+vec3 decode_mulaw(vec3 c_raw) {
+    const vec3  c  = clamp(c_raw, vec3(0.0), vec3(2.3));
+    const bool auto_exp = (ubo.fsr_flags & 2u) != 0u;
+    const float ie = auto_exp ? texelFetch(r_input_exposure, ivec2(0), 0).r : 1.0;
+    const float pre = max(ubo.pre_exposure, 1e-6);
+    const float ev = auto_exp ? max(((ie > 1e-6 && ie <= 65504.0) ? ie : 1.0) / pre, 1e-6) : pre;
+    const vec3  ex = exp2(clamp(c * (8.51788 * 1.4426950409), vec3(-28.8539), vec3(28.8539)));
+    return min(max(ex - 1.0, vec3(0.0)) * (1.0 / (150.0 * ev)), vec3(64000.0));
+}
+
+bool apply_rcas(ivec2 p, out vec3 out_rgb) {
+    const ivec2 hi = ivec2(int(ubo.width) - 1, int(ubo.height) - 1);
+    const bool  is_mulaw = ((ubo.rcas_flags & 1u) != 0u);
+
+    vec3 e_raw = load_in(p, hi);
+    if (!is_finite_v3(e_raw))
+        return false;
+    e_raw = max(e_raw, vec3(0.0));
+
+    vec3 b_raw = load_in(p + ivec2(0, -1), hi);
+    vec3 d_raw = load_in(p + ivec2(-1, 0), hi);
+    vec3 f_raw = load_in(p + ivec2(1, 0), hi);
+    vec3 h_raw = load_in(p + ivec2(0, 1), hi);
+    b_raw = is_finite_v3(b_raw) ? max(b_raw, vec3(0.0)) : e_raw;
+    d_raw = is_finite_v3(d_raw) ? max(d_raw, vec3(0.0)) : e_raw;
+    f_raw = is_finite_v3(f_raw) ? max(f_raw, vec3(0.0)) : e_raw;
+    h_raw = is_finite_v3(h_raw) ? max(h_raw, vec3(0.0)) : e_raw;
+
+    // Strictly compress taps into [0, 1) BEFORE FidelityFX RCAS so
+    // den = 4*mn4 - 4 NEVER crosses the mn4 == 1.0 sign-flip singularity:
+    //  - Mu-Law (FSR 4 INT8): normalize [0, 2.3] by MU_SCALE = 2.35 -> [0, 0.9787].
+    //  - Linear HDR (FSR 3.1.6 / ML): Reinhard c / (1 + max3(c)) -> [0, 1).
+    const float MU_CEIL  = 2.3;
+    const float MU_SCALE = 2.35;
+    const float INV_MU   = 1.0 / MU_SCALE;
+    float       peak     = 0.0;
+    vec3        b;
+    vec3        d;
+    vec3        e;
+    vec3        f;
+    vec3        h;
+
+    if (is_mulaw) {
+        b = clamp(b_raw, vec3(0.0), vec3(MU_CEIL)) * INV_MU;
+        d = clamp(d_raw, vec3(0.0), vec3(MU_CEIL)) * INV_MU;
+        e = clamp(e_raw, vec3(0.0), vec3(MU_CEIL)) * INV_MU;
+        f = clamp(f_raw, vec3(0.0), vec3(MU_CEIL)) * INV_MU;
+        h = clamp(h_raw, vec3(0.0), vec3(MU_CEIL)) * INV_MU;
+    } else {
+        const float mb = max3(b_raw);
+        const float md = max3(d_raw);
+        const float me = max3(e_raw);
+        const float mf = max3(f_raw);
+        const float mh = max3(h_raw);
+        peak = max(mb, max(md, max(me, max(mf, mh))));
+        b = b_raw / (1.0 + mb);
+        d = d_raw / (1.0 + md);
+        e = e_raw / (1.0 + me);
+        f = f_raw / (1.0 + mf);
+        h = h_raw / (1.0 + mh);
+    }
+
+    const float bL = b.b * 0.5 + (b.r * 0.5 + b.g);
+    const float dL = d.b * 0.5 + (d.r * 0.5 + d.g);
+    const float eL = e.b * 0.5 + (e.r * 0.5 + e.g);
+    const float fL = f.b * 0.5 + (f.r * 0.5 + f.g);
+    const float hL = h.b * 0.5 + (h.r * 0.5 + h.g);
+
+    float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    float span = max(max(max(bL, dL), eL), max(fL, hL)) - min(min(min(bL, dL), eL), min(fL, hL));
+    nz = clamp(abs(nz) * rcp_medium(max(span, 1e-6)), 0.0, 1.0);
+    nz = -0.5 * nz + 1.0;
+
+    const vec3 mn4 = min(min(b, d), min(f, h));
+    const vec3 mx4 = max(max(b, d), max(f, h));
+    const float mnL = min(min(bL, dL), min(fL, hL));
+    const float lower = mnL > 0.0 ? clamp(eL / mnL, 0.0, 1.0) : (eL > 0.0 ? 1.0 : 0.0);
+
+    const vec3 hitMin = mn4 / max(4.0 * mx4, vec3(1e-20)) * lower;
+    vec3 den = 4.0 * mn4 - 4.0;
+    den = mix(den, vec3(-1e-20), lessThan(abs(den), vec3(1e-20)));
+    const vec3 hitMax = (1.0 - mx4) / den;
+    const vec3 lobe3 = max(-hitMin, hitMax);
+
+    float lobe = max(-0.1875, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0))
+                 * exp2(2.0 * ubo.rcas_sharpness - 2.0);
+    lobe *= nz;
+    const float rcpL = rcp_medium(4.0 * lobe + 1.0);
+    vec3 cs = (lobe * (b + d + h + f) + e) * rcpL;
+    if (!is_finite_v3(cs))
+        return false;
+    cs = clamp(cs, vec3(0.0), vec3(0.9999));
+
+    vec3 c;
+    if (is_mulaw) {
+        c = decode_mulaw(cs * MU_SCALE);
+    } else {
+        const float m_cs    = max3(cs);
+        const float inv_den = max(1.0 - m_cs, 1.0 / (1.0 + peak * 1.25 + 1e-4));
+        c = min(cs / inv_den, vec3(64000.0));
+    }
+    if (!is_finite_v3(c))
+        return false;
+    out_rgb = clamp(max(vec3(0.0), c), vec3(0.0), vec3(64000.0));
+    return true;
+}
+
+vec3 apply_grade(vec3 c, float sm, float con, float vib) {
+    c = max(c, vec3(0.0));
+    float L = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    if (!(L > 1e-6 && L <= 65504.0) || !(sm > 0.0 && sm <= 65504.0))
+        return c;
+    const float t = log2(L / sm);
+    const float q = t * (t > 0.0 ? (1.0 / 1.5) : (1.0 / 2.5));
+    const float dt = con * t / (1.0 + q * q);
+    const float g = exp2(dt);
+    c *= g;
+    L *= g;
+    const float mx = max(c.r, max(c.g, c.b));
+    const float mn = min(c.r, min(c.g, c.b));
+    const float sat = mx > 0.0 ? (mx - mn) / mx : 0.0;
+    const float hi = 1.0 - clamp((t + dt - 3.0) * (1.0 / 3.0), 0.0, 1.0);
+    return max(vec3(L) + (c - vec3(L)) * (1.0 + vib * (1.0 - sat) * hi), vec3(0.0));
+}
+
+// Catmull-Rom in the model's compressed color space. Bound overshoot by
+// the four central samples before expansion into scene-linear light.
+vec4 recon_weights(float t) {
+    float q = t * t;
+    float c = q * t;
+    return vec4(-0.5*t + q - 0.5*c, 1.0 - 2.5*q + 1.5*c,
+                0.5*t + 2.0*q - 1.5*c, -0.5*q + 0.5*c);
+}
+
+vec3 recon_1800(ivec2 p) {
+    vec2 uv = (vec2(p) + 0.5) * (5.0 / 6.0) - 0.5;
+    ivec2 origin = ivec2(floor(uv));
+    vec4 wx = recon_weights(fract(uv.x));
+    vec4 wy = recon_weights(fract(uv.y));
+    vec3 lo = vec3(2.3), hi = vec3(0.0), sum = vec3(0.0);
+    for (int j = 0; j < 4; ++j) {
+        vec3 row = vec3(0.0);
+        for (int i = 0; i < 4; ++i) {
+            ivec2 q = clamp(origin + ivec2(i-1, j-1), ivec2(0), ivec2(3199,1799));
+            vec3 v = texelFetch(r_rcas_input, q, 0).rgb;
+            if ((i == 1 || i == 2) && (j == 1 || j == 2)) {
+                lo = min(lo, v);
+                hi = max(hi, v);
+            }
+            row += v * wx[i];
+        }
+        sum += row * wy[j];
+    }
+    return decode_mulaw(clamp(sum, lo, hi));
+}
+
+vec3 recon_1800_cached(ivec2 p, ivec2 patch_base, int patch_w) {
+    vec2 uv = (vec2(p) + 0.5) * (5.0 / 6.0) - 0.5;
+    ivec2 origin = ivec2(floor(uv));
+    vec4 wx = recon_weights(fract(uv.x));
+    vec4 wy = recon_weights(fract(uv.y));
+    vec3 lo = vec3(2.3), hi = vec3(0.0), sum = vec3(0.0);
+    for (int j = 0; j < 4; ++j) {
+        vec3 row = vec3(0.0);
+        for (int i = 0; i < 4; ++i) {
+            ivec2 q = clamp(origin + ivec2(i-1, j-1), ivec2(0), ivec2(3199,1799));
+            uint lidx = (uint(q.y - patch_base.y) * uint(patch_w) + uint(q.x - patch_base.x)) * 2u;
+            vec2 rg = unpackHalf2x16(s_recon[lidx + 0u]);
+            float b = unpackHalf2x16(s_recon[lidx + 1u]).x;
+            vec3 v = vec3(rg.x, rg.y, b);
+            if ((i == 1 || i == 2) && (j == 1 || j == 2)) {
+                lo = min(lo, v);
+                hi = max(hi, v);
+            }
+            row += v * wx[i];
+        }
+        sum += row * wy[j];
+    }
+    return decode_mulaw(clamp(sum, lo, hi));
+}
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if ((ubo.reserved_fsr & 2u) != 0u && ubo.width == 3200u && ubo.height == 1800u &&
+        (ubo.rcas_flags & 1u) != 0u) {
+        const ivec2 wg_p0  = ivec2(gl_WorkGroupID.xy) * 8;
+        const vec2  uv_min = (vec2(wg_p0) + 0.5) * (5.0 / 6.0) - 0.5;
+        const vec2  uv_max = (vec2(wg_p0 + ivec2(7, 7)) + 0.5) * (5.0 / 6.0) - 0.5;
+        const ivec2 patch_base = ivec2(floor(uv_min)) - ivec2(1);
+        const ivec2 patch_end  = ivec2(floor(uv_max)) + ivec2(2);
+        const int   patch_w = patch_end.x - patch_base.x + 1;
+        const int   patch_h = patch_end.y - patch_base.y + 1;
+        const bool  cache_ok = patch_w > 0 && patch_w <= 10 && patch_h > 0 && patch_h <= 10;
+        if (cache_ok) {
+            const uint ltid = gl_LocalInvocationID.y * 8u + gl_LocalInvocationID.x;
+            const int  patch_n = patch_w * patch_h;
+            for (uint idx = ltid; idx < uint(patch_n); idx += 64u) {
+                const int   lx = int(idx % uint(patch_w));
+                const int   ly = int(idx / uint(patch_w));
+                const ivec2 q  = clamp(patch_base + ivec2(lx, ly), ivec2(0), ivec2(3199, 1799));
+                const vec3  v  = texelFetch(r_rcas_input, q, 0).rgb;
+                s_recon[idx * 2u + 0u] = packHalf2x16(v.rg);
+                s_recon[idx * 2u + 1u] = packHalf2x16(vec2(v.b, 0.0));
+            }
+        }
+        barrier();
+        if (p.x >= 3840 || p.y >= 2160) return;
+        vec3 rgb = cache_ok ? recon_1800_cached(p, patch_base, patch_w) : recon_1800(p);
+        if (!is_finite_v3(rgb)) return;
+        float a = (ubo.rcas_flags & 2u) != 0u ? imageLoad(rw_rcas_output, p).a : 1.0;
+        imageStore(rw_rcas_output, p, vec4(rgb, a));
+        return;
+    }
+    if (p.x >= int(ubo.width) || p.y >= int(ubo.height))
+        return;
+
+    const uint split_pct = (ubo.rcas_flags >> 8u) & 0xFFu;
+    const int  split_x   = (split_pct > 0u && split_pct < 100u)
+                               ? clamp(int((ubo.width * split_pct) / 100u), 1, max(int(ubo.width) - 2, 1))
+                               : -1;
+    if (split_x >= 0) {
+        if (p.x < split_x)
+            return; // Left half: preserve untouched original Before image
+        if (p.x == split_x || p.x == split_x + 1) {
+            const float div_a = ((ubo.rcas_flags & 2u) != 0u) ? imageLoad(rw_rcas_output, p).a : 1.0;
+            const float exp_s = (ubo.pre_exposure > 1.0 && ubo.pre_exposure <= 65504.0)
+                                    ? min(ubo.pre_exposure, 16.0)
+                                    : 1.0;
+            imageStore(rw_rcas_output, p, vec4(vec3(2.0 * exp_s), div_a));
+            return;
+        }
+    }
+
+    const bool do_sharp = ubo.rcas_sharpness > 0.0;
+    const bool do_grade = (ubo.grade_packed & 0x1fffffu) != 0u;
+    if (!do_sharp && !do_grade)
+        return;
+
+    const bool  preserve_a = (ubo.rcas_flags & 2u) != 0u;
+    const ivec2 hi         = ivec2(int(ubo.width) - 1, int(ubo.height) - 1);
+    vec3  o       = vec3(0.0);
+    float out_a   = 1.0;
+    bool  touched = false;
+
+    if (do_sharp) {
+        vec3 r;
+        if (apply_rcas(p, r)) {
+            o = r;
+            touched = true;
+        }
+    }
+    if (!touched && do_grade) {
+        // Read uncompressed r_rcas_input rather than imageLoad(rw_rcas_output) to avoid GFX10.3 DCC imageLoad corruption
+        vec3 src = load_in(p, hi);
+        if (!is_finite_v3(src))
+            return;
+        src = max(src, vec3(0.0));
+        if ((ubo.rcas_flags & 1u) != 0u) {
+            src = decode_mulaw(src);
+            if (!is_finite_v3(src))
+                return;
+        }
+        o = src;
+    }
+    if (do_grade) {
+        const float sm = texelFetch(r_input_exposure, ivec2(1, 0), 0).r;
+        const float con = float(ubo.grade_packed & 1023u) * 0.001;
+        const float vib = float((ubo.grade_packed >> 10u) & 2047u) * 0.001;
+        const vec3 g = apply_grade(o, sm, con, vib);
+        if (is_finite_v3(g)) {
+            o = max(vec3(0.0), g);
+            touched = true;
+        }
+    }
+    if (!touched)
+        return;
+
+    if (preserve_a) {
+        out_a = imageLoad(rw_rcas_output, p).a;
+    }
+    imageStore(rw_rcas_output, p, vec4(clamp(o, vec3(0.0), vec3(64000.0)), out_a));
+}

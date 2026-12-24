@@ -1,0 +1,151 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 countervolts and the d4r contributors
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Preset K (countervolts/d4r) Attention Output Projection & Fused Chunked MLP
+// (Vulkan 1.1 / PS5 libps5vk zero-spill):
+//   mode 0 (OUT_PROJ)  : y = f16(bo + sum_h ao[h] @ W_o[h]) + f16(x0) -> ActB[y_off]
+//   mode 1 (CHUNK_MLP) : out = y + b2 + sum_ch gelu(y @ W1[ch] + b1[ch]) @ W2[ch] -> ActA[dst_off]
+//                        (NO Norm2 before MLP — exact d4r Preset K; folded g2 in W1)
+// Workgroup: 64x1, 4 KiB per-thread LDS slice (s_h[64*16], zero barriers needed),
+// 0 private arrays, < 28 VGPRs, 0 subgroup ops, 0 OpIsNan/OpIsInf/tanh.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer ActA { uint data[]; } buf_a;
+layout(set = 0, binding = 1, std430) readonly buffer Weights { uint data[]; } buf_w;
+layout(set = 0, binding = 2, std430) buffer ActB { uint data[]; } buf_b;
+
+layout(push_constant) uniform D4rkNetPush {
+    uint layer_idx;
+    uint mode; // 0 = OUT_PROJ, 1 = CHUNK_MLP
+    uint offsets_word_off;
+    uint w;
+    uint h;
+    int  sx;
+    int  sy;
+    uint c_dim;
+    uint heads;
+    uint x_dim;
+    uint src_off;
+    uint dst_off;
+    uint skip_off;
+    uint ao_off;
+    uint y_off;
+    uint active_wh;
+} pc;
+
+shared uint s_h[64u * 16u]; // 4096 B (4 KiB LDS, per-thread hidden chunk of 32 f16s)
+
+uint layer_off_f16(uint slot) {
+    return buf_w.data[pc.offsets_word_off + pc.layer_idx * 108u + slot];
+}
+
+vec2 clamp_f16(vec2 v) {
+    float x = (v.x >= -65504.0 && v.x <= 65504.0) ? v.x : (v.x > 65504.0 ? 65504.0 : (v.x < -65504.0 ? -65504.0 : 0.0));
+    float y = (v.y >= -65504.0 && v.y <= 65504.0) ? v.y : (v.y > 65504.0 ? 65504.0 : (v.y < -65504.0 ? -65504.0 : 0.0));
+    return vec2(x, y);
+}
+
+float d2(uint a_pk, uint w_pk, float acc) {
+    vec2 a = unpackHalf2x16(a_pk);
+    vec2 w = unpackHalf2x16(w_pk);
+    return fma(a.x, w.x, fma(a.y, w.y, acc));
+}
+
+// Exact d4r Preset K piecewise quadratic GELU approximation
+vec2 d4r_gelu(vec2 x) {
+    vec2 x16 = unpackHalf2x16(packHalf2x16(clamp_f16(x)));
+    vec2 c   = clamp(x16, vec2(-2.0), vec2(2.0));
+    vec2 u   = vec2(0.41216981) - vec2(0.08108133) * abs(c);
+    vec2 y   = vec2(0.5) + c * u;
+    return clamp_f16(x16 * y);
+}
+
+void main() {
+    const uint act_w = pc.active_wh & 0xFFFFu;
+    const uint act_h = (pc.active_wh >> 16u) & 0xFFFFu;
+    const uint idx   = gl_GlobalInvocationID.x;
+    if (act_w == 0u || act_h == 0u || idx >= act_w * act_h) {
+        return;
+    }
+
+    const uint tx  = idx % act_w;
+    const uint ty  = idx / act_w;
+    const uint tok = ty * pc.w + tx;
+    const uint C   = pc.c_dim;
+    const uint HC  = C >> 1u;
+
+    if (pc.mode == 0u) {
+        // OUT_PROJ: y = f16(bo + sum_h ao[h] @ W_o[h]) + f16(x0) -> ActB[y_off]
+        const uint bo_w    = layer_off_f16(1u) >> 1u;
+        const uint x0_base = pc.src_off + tok * HC;
+        const uint y_base  = pc.y_off + tok * HC;
+        for (uint dp = 0u; dp < HC; ++dp) {
+            const uint oc0 = dp * 2u;
+            vec2 bv = unpackHalf2x16(buf_w.data[bo_w + dp]);
+            float a0 = bv.x;
+            float a1 = bv.y;
+            for (uint hd = 0u; hd < pc.heads; ++hd) {
+                const uint wo_w    = layer_off_f16(8u + 5u * hd) >> 1u;
+                const uint ao_base = pc.ao_off + (tok * pc.heads + hd) * 16u;
+                for (uint kp = 0u; kp < 16u; ++kp) {
+                    uint av = buf_b.data[ao_base + kp];
+                    a0 = d2(av, buf_w.data[wo_w + kp * C + oc0], a0);
+                    a1 = d2(av, buf_w.data[wo_w + kp * C + oc0 + 1u], a1);
+                }
+            }
+            vec2 proj16 = unpackHalf2x16(packHalf2x16(clamp_f16(vec2(a0, a1))));
+            vec2 x0_16  = unpackHalf2x16(buf_a.data[x0_base + dp]);
+            buf_b.data[y_base + dp] = packHalf2x16(clamp_f16(proj16 + x0_16));
+        }
+    } else {
+        // CHUNK_MLP: fused C/8 hidden chunks of 32 channels each in thread-private 4 KiB LDS slice
+        const uint tid      = gl_LocalInvocationID.x;
+        const uint h_base   = tid * 16u;
+        const uint b2_w     = layer_off_f16(3u) >> 1u;
+        const uint y_base   = pc.y_off + tok * HC;
+        const uint dst_base = pc.dst_off + tok * HC;
+        const uint nch      = C >> 3u;
+
+        for (uint ch = 0u; ch < nch; ++ch) {
+            const uint w1_w = layer_off_f16(44u + 3u * ch) >> 1u;
+            const uint b1_w = layer_off_f16(45u + 3u * ch) >> 1u;
+            const uint w2_w = layer_off_f16(46u + 3u * ch) >> 1u;
+
+            // Compute 32 hidden activations -> d4r_gelu -> store into this thread's 16-dword LDS slice
+            for (uint hp = 0u; hp < 16u; ++hp) {
+                const uint hc0 = hp * 2u;
+                vec2 bv = unpackHalf2x16(buf_w.data[b1_w + hp]);
+                float h0 = bv.x;
+                float h1 = bv.y;
+                for (uint kp = 0u; kp < HC; ++kp) {
+                    uint yv = buf_b.data[y_base + kp];
+                    h0 = d2(yv, buf_w.data[w1_w + kp * 32u + hc0], h0);
+                    h1 = d2(yv, buf_w.data[w1_w + kp * 32u + hc0 + 1u], h1);
+                }
+                s_h[h_base + hp] = packHalf2x16(d4r_gelu(vec2(h0, h1)));
+            }
+
+            // Accumulate hidden chunk @ W2[ch] into ActA[dst_base] (seed y + b2 on ch == 0)
+            for (uint dp = 0u; dp < HC; ++dp) {
+                const uint oc0 = dp * 2u;
+                vec2 acc;
+                if (ch == 0u) {
+                    acc = unpackHalf2x16(buf_b.data[y_base + dp]) + unpackHalf2x16(buf_w.data[b2_w + dp]);
+                } else {
+                    acc = unpackHalf2x16(buf_a.data[dst_base + dp]);
+                }
+                float a0 = acc.x;
+                float a1 = acc.y;
+                for (uint kp = 0u; kp < 16u; ++kp) {
+                    uint hv = s_h[h_base + kp];
+                    a0 = d2(hv, buf_w.data[w2_w + kp * C + oc0], a0);
+                    a1 = d2(hv, buf_w.data[w2_w + kp * C + oc0 + 1u], a1);
+                }
+                buf_a.data[dst_base + dp] = packHalf2x16(clamp_f16(vec2(a0, a1)));
+            }
+        }
+    }
+}

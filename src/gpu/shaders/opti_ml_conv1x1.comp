@@ -1,0 +1,322 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Clean-room Wave32 SW-MMA pointwise 1x1 convolution compute kernel for Prism5
+// Custom ML v2 (DLSS Preset E CNN / Preset K Transformer BYO packs).
+// Uses packed FP16x2 storage in uint32 SSBOs (unpackHalf2x16 / packHalf2x16),
+// ZERO thread-private arrays (< 32 VGPR zero-spill on libps5vk / Mesa ACO),
+// zero OpIsNan/OpIsInf, and 256 B workgroup LDS (<= 16 KiB cap).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D t_color;
+layout(set = 0, binding = 1) uniform texture2D t_depth;
+layout(set = 0, binding = 2) uniform texture2D t_mv;
+layout(set = 0, binding = 3) uniform texture2D t_history;
+layout(set = 0, binding = 4, rgba16f) uniform image2D rw_output;
+
+layout(set = 0, binding = 5, std140) uniform OptiUpscaleConstants {
+    vec2  inv_size;
+    vec2  scale;
+    vec2  inv_scale;
+    vec2  jitter;
+    vec2  mv_scale;
+    vec2  tex_size;
+    vec2  max_render_size;
+    vec2  mv_jitter_cancel;
+    uint  width;
+    uint  height;
+    uint  reset;
+    uint  width_lr;
+    uint  height_lr;
+    float pre_exposure;
+    float prev_pre_exposure;
+    uint  rcas_flags;
+    float rcas_sharpness;
+    uint  grade_packed;
+    uint  build_tag;
+    uint  exp_step_mode;
+} ubo;
+
+layout(set = 0, binding = 6, std430) buffer ScratchA { uint data[]; } buf_a;
+layout(set = 0, binding = 7, std430) readonly buffer Weights { uint data[]; } buf_w;
+layout(set = 0, binding = 8, std430) buffer ScratchB { uint data[]; } buf_b;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D rw_history;
+layout(set = 0, binding = 10) uniform texture2D t_exposure;
+
+layout(push_constant) uniform OptiMlPush {
+    uint w_off;
+    uint b_off;
+    uint src_off;
+    uint dst_off;
+    uint skip_off;
+    uint c_in;
+    uint c_out;
+    uint flags;
+    uint width;
+    uint height;
+    uint out_w;
+    uint out_h;
+    uint param0;
+    uint param1;
+    uint param2;
+    uint param3;
+} pc;
+
+const uint OPTI_OFFSET_NONE    = 0xFFFFFFFFu;
+const uint FLAG_ACT_RELU       = (1u << 0u);
+const uint FLAG_ACT_SILU       = (1u << 1u);
+const uint FLAG_ACT_GELU       = (1u << 2u);
+const uint FLAG_HAS_SKIP       = (1u << 3u);
+const uint FLAG_SRC_IMAGE      = (1u << 6u);
+const uint FLAG_DST_OUTPUT     = (1u << 7u);
+const uint FLAG_SWAP_SCRATCH   = (1u << 8u);
+
+// Cooperative weight tile cache: 16 output channels x 8 packed FP16x2 pairs = 128 uints (512 B)
+// Keep a 512-uint (2 KiB) tile buffer for Wave32 SW-MMA weight reuse across all 64 pixels.
+const uint M_TILE = 8u;  // Output channels per tile (4 packed pairs)
+const uint K_TILE = 8u;  // Input packed pairs per tile (16 input channels)
+shared uint s_wt[M_TILE * K_TILE]; // 64 uints = 256 bytes (<< 16 KiB LDS)
+
+uint safe_load_w(uint idx) {
+    return (idx < uint(buf_w.data.length())) ? buf_w.data[idx] : 0u;
+}
+
+uint safe_load_src(uint idx, bool swap_sc) {
+    if (swap_sc) {
+        return (idx < uint(buf_b.data.length())) ? buf_b.data[idx] : 0u;
+    }
+    return (idx < uint(buf_a.data.length())) ? buf_a.data[idx] : 0u;
+}
+
+uint safe_load_skip(uint idx) {
+    return (idx < uint(buf_a.data.length())) ? buf_a.data[idx] : 0u;
+}
+
+void safe_store_dst(uint idx, uint val, bool swap_sc) {
+    if (swap_sc) {
+        if (idx < uint(buf_a.data.length())) {
+            buf_a.data[idx] = val;
+        }
+    } else {
+        if (idx < uint(buf_b.data.length())) {
+            buf_b.data[idx] = val;
+        }
+    }
+}
+
+float apply_act(float x, uint flags) {
+    if ((flags & FLAG_ACT_RELU) != 0u) {
+        return max(x, 0.0);
+    }
+    if ((flags & FLAG_ACT_SILU) != 0u) {
+        float cx = clamp(x, -16.0, 16.0);
+        return x / (1.0 + exp(-cx));
+    }
+    if ((flags & FLAG_ACT_GELU) != 0u) {
+        float cx = clamp(x, -10.0, 10.0);
+        float inner = clamp(0.79788456 * (cx + 0.044715 * cx * cx * cx), -10.0, 10.0);
+        float th = 2.0 / (1.0 + exp(-2.0 * inner)) - 1.0;
+        return 0.5 * x * (1.0 + th);
+    }
+    return x;
+}
+
+float load_bias_ch(uint oc, uint c_out, bool has_bias) {
+    if (!has_bias || oc >= c_out) {
+        return 0.0;
+    }
+    vec2 bp = unpackHalf2x16(safe_load_w(pc.b_off + (oc >> 1u)));
+    return ((oc & 1u) == 0u) ? bp.x : bp.y;
+}
+
+void store_out_pair(uint oc0, float v0_raw, float v1_raw, uint c_out,
+                    uint dst_base, uint skp_base, bool has_skip, bool swap_sc,
+                    inout vec3 out_rgb) {
+    if (oc0 >= c_out) {
+        return;
+    }
+    uint op = oc0 >> 1u;
+    vec2 sk = has_skip ? unpackHalf2x16(safe_load_skip(skp_base + op)) : vec2(0.0);
+    float v0 = apply_act(v0_raw + sk.x, pc.flags);
+    float v1 = (oc0 + 1u < c_out) ? apply_act(v1_raw + sk.y, pc.flags) : 0.0;
+    vec2 clamped = clamp(vec2(v0, v1), vec2(-65504.0), vec2(65504.0));
+    if ((pc.flags & FLAG_DST_OUTPUT) == 0u) {
+        safe_store_dst(dst_base + op, packHalf2x16(clamped), swap_sc);
+    } else {
+        if (oc0 == 0u) { out_rgb.rg = clamped; }
+        if (oc0 == 2u) { out_rgb.b  = clamped.x; }
+    }
+}
+
+float load_exposure() {
+    float e = texelFetch(t_exposure, ivec2(0, 0), 0).r;
+    if (!(e > 1e-5 && e <= 1e5)) {
+        e = (ubo.pre_exposure > 1e-5 && ubo.pre_exposure <= 1e5) ? ubo.pre_exposure : 1.0;
+    }
+    return e;
+}
+
+vec3 sample_color_bilinear(vec2 uv, ivec2 lr_hi) {
+    vec2 f = uv * vec2(lr_hi + ivec2(1)) - vec2(0.5);
+    ivec2 p0 = ivec2(floor(f));
+    vec2 a = clamp(f - vec2(p0), vec2(0.0), vec2(1.0));
+    vec3 c00 = max(texelFetch(t_color, clamp(p0 + ivec2(0, 0), ivec2(0), lr_hi), 0).rgb, vec3(0.0));
+    vec3 c10 = max(texelFetch(t_color, clamp(p0 + ivec2(1, 0), ivec2(0), lr_hi), 0).rgb, vec3(0.0));
+    vec3 c01 = max(texelFetch(t_color, clamp(p0 + ivec2(0, 1), ivec2(0), lr_hi), 0).rgb, vec3(0.0));
+    vec3 c11 = max(texelFetch(t_color, clamp(p0 + ivec2(1, 1), ivec2(0), lr_hi), 0).rgb, vec3(0.0));
+    return mix(mix(c00, c10, a.x), mix(c01, c11, a.x), a.y);
+}
+
+vec2 sample_stem_pair(uint kp, ivec2 px, uint w, uint h, float inv_exp) {
+    vec2 uv = (vec2(px) + vec2(0.5)) / max(vec2(float(w), float(h)), vec2(1.0));
+    ivec2 lr_hi = max(ivec2(int(ubo.width_lr) - 1, int(ubo.height_lr) - 1), ivec2(0));
+    ivec2 out_hi = max(ivec2(int(ubo.width) - 1, int(ubo.height) - 1), ivec2(0));
+    ivec2 lr_px = clamp(ivec2(floor(uv * ubo.max_render_size)), ivec2(0), lr_hi);
+
+    if (kp == 0u) {
+        vec3 rgb = max(texelFetch(t_color, lr_px, 0).rgb, vec3(0.0)) * inv_exp;
+        return log2(vec2(1.0) + rgb.rg);
+    } else if (kp == 1u) {
+        float b = max(texelFetch(t_color, lr_px, 0).b, 0.0) * inv_exp;
+        float d = clamp(texelFetch(t_depth, lr_px, 0).r, 0.0, 1.0);
+        return vec2(log2(1.0 + b), d);
+    } else if (kp == 2u) {
+        vec2 mv = texelFetch(t_mv, lr_px, 0).rg * ubo.mv_scale;
+        return clamp(mv, vec2(-2.0), vec2(2.0));
+    } else if (kp == 3u) {
+        vec2 mv = texelFetch(t_mv, lr_px, 0).rg * ubo.mv_scale;
+        ivec2 prev_px = clamp(ivec2(floor((uv + mv) * ubo.tex_size)), ivec2(0), out_hi);
+        vec3 hist = (ubo.reset == 0u) ? (max(texelFetch(t_history, prev_px, 0).rgb, vec3(0.0)) * inv_exp) : vec3(0.0);
+        return log2(vec2(1.0) + hist.rg);
+    } else if (kp == 4u) {
+        vec2 mv = texelFetch(t_mv, lr_px, 0).rg * ubo.mv_scale;
+        ivec2 prev_px = clamp(ivec2(floor((uv + mv) * ubo.tex_size)), ivec2(0), out_hi);
+        float hb = (ubo.reset == 0u) ? (max(texelFetch(t_history, prev_px, 0).b, 0.0) * inv_exp) : 0.0;
+        return vec2(log2(1.0 + hb), float(ubo.reset));
+    } else if (kp == 5u) {
+        return clamp(ubo.jitter, vec2(-1.0), vec2(1.0));
+    } else if (kp == 6u) {
+        vec3 c0 = max(texelFetch(t_color, lr_px, 0).rgb, vec3(0.0)) * inv_exp;
+        vec3 cx = max(texelFetch(t_color, clamp(lr_px + ivec2(1, 0), ivec2(0), lr_hi), 0).rgb, vec3(0.0)) * inv_exp;
+        vec3 cy = max(texelFetch(t_color, clamp(lr_px + ivec2(0, 1), ivec2(0), lr_hi), 0).rgb, vec3(0.0)) * inv_exp;
+        float gx = dot(abs(cx - c0), vec3(0.299, 0.587, 0.114));
+        float gy = dot(abs(cy - c0), vec3(0.299, 0.587, 0.114));
+        return vec2(log2(1.0 + gx), log2(1.0 + gy));
+    }
+    return vec2(0.0);
+}
+
+void main() {
+    const uint tid      = gl_LocalInvocationIndex; // 0..63
+    const ivec2 px      = ivec2(gl_GlobalInvocationID.xy);
+    const uint w        = max(pc.width, 1u);
+    const uint h        = max(pc.height, 1u);
+    const bool in_b     = (uint(px.x) < w && uint(px.y) < h);
+    const bool swap_sc  = (pc.flags & FLAG_SWAP_SCRATCH) != 0u;
+    const bool from_img = (pc.flags & FLAG_SRC_IMAGE) != 0u;
+    const bool has_skip = (pc.flags & FLAG_HAS_SKIP) != 0u && (pc.skip_off != OPTI_OFFSET_NONE);
+    const bool has_bias = (pc.b_off != OPTI_OFFSET_NONE);
+
+    const uint c_in     = max(pc.c_in, 2u);
+    const uint c_out    = max(pc.c_out, 2u);
+    const uint in_p     = (c_in + 1u) >> 1u;
+    const uint out_p    = (c_out + 1u) >> 1u;
+    const uint pix_idx  = in_b ? (uint(px.y) * w + uint(px.x)) : 0u;
+    const uint src_base = pc.src_off + pix_idx * in_p;
+    const uint dst_base = pc.dst_off + pix_idx * out_p;
+    const uint skp_base = pc.skip_off + pix_idx * out_p;
+    const float inv_exp = 1.0 / load_exposure();
+
+    vec3 out_rgb = vec3(0.0);
+
+    for (uint mo = 0u; mo < c_out; mo += M_TILE) {
+        vec4 acc0 = vec4(
+            load_bias_ch(mo + 0u, c_out, has_bias),
+            load_bias_ch(mo + 1u, c_out, has_bias),
+            load_bias_ch(mo + 2u, c_out, has_bias),
+            load_bias_ch(mo + 3u, c_out, has_bias)
+        );
+        vec4 acc1 = vec4(
+            load_bias_ch(mo + 4u, c_out, has_bias),
+            load_bias_ch(mo + 5u, c_out, has_bias),
+            load_bias_ch(mo + 6u, c_out, has_bias),
+            load_bias_ch(mo + 7u, c_out, has_bias)
+        );
+
+        for (uint ko = 0u; ko < in_p; ko += K_TILE) {
+            // Cooperative load of [M_TILE x K_TILE] packed weight words (64 threads -> 64 words!)
+            uint lm = tid / K_TILE;
+            uint lk = tid % K_TILE;
+            uint oc = mo + lm;
+            uint kp = ko + lk;
+            uint wval = 0u;
+            if (oc < c_out && kp < in_p) {
+                wval = safe_load_w(pc.w_off + oc * in_p + kp);
+            }
+            s_wt[tid] = wval;
+            memoryBarrierShared();
+            barrier();
+
+            if (in_b) {
+                for (uint k = 0u; k < K_TILE; ++k) {
+                    uint gkp = ko + k;
+                    if (gkp >= in_p) {
+                        break;
+                    }
+                    vec2 xk = from_img
+                        ? sample_stem_pair(gkp, px, w, h, inv_exp)
+                        : unpackHalf2x16(safe_load_src(src_base + gkp, swap_sc));
+                    acc0.x += dot(unpackHalf2x16(s_wt[0u * K_TILE + k]), xk);
+                    acc0.y += dot(unpackHalf2x16(s_wt[1u * K_TILE + k]), xk);
+                    acc0.z += dot(unpackHalf2x16(s_wt[2u * K_TILE + k]), xk);
+                    acc0.w += dot(unpackHalf2x16(s_wt[3u * K_TILE + k]), xk);
+                    acc1.x += dot(unpackHalf2x16(s_wt[4u * K_TILE + k]), xk);
+                    acc1.y += dot(unpackHalf2x16(s_wt[5u * K_TILE + k]), xk);
+                    acc1.z += dot(unpackHalf2x16(s_wt[6u * K_TILE + k]), xk);
+                    acc1.w += dot(unpackHalf2x16(s_wt[7u * K_TILE + k]), xk);
+                }
+            }
+            barrier();
+        }
+
+        if (in_b) {
+            store_out_pair(mo + 0u, acc0.x, acc0.y, c_out, dst_base, skp_base, has_skip, swap_sc, out_rgb);
+            store_out_pair(mo + 2u, acc0.z, acc0.w, c_out, dst_base, skp_base, has_skip, swap_sc, out_rgb);
+            store_out_pair(mo + 4u, acc1.x, acc1.y, c_out, dst_base, skp_base, has_skip, swap_sc, out_rgb);
+            store_out_pair(mo + 6u, acc1.z, acc1.w, c_out, dst_base, skp_base, has_skip, swap_sc, out_rgb);
+        }
+    }
+
+    if (in_b && (pc.flags & FLAG_DST_OUTPUT) != 0u &&
+        uint(px.x) < ubo.width && uint(px.y) < ubo.height) {
+        vec3 safe_rgb = clamp(max(out_rgb, vec3(0.0)) * load_exposure(), vec3(0.0), vec3(64000.0));
+        imageStore(rw_history, px, vec4(safe_rgb, 1.0));
+
+        const uint split_pct = (ubo.rcas_flags >> 8u) & 0xFFu;
+        const int  split_x   = (split_pct > 0u && split_pct < 100u)
+                                   ? clamp(int((ubo.width * split_pct) / 100u), 1, max(int(ubo.width) - 2, 1))
+                                   : -1;
+        if (split_x >= 0 && px.x < split_x) {
+            if ((ubo.rcas_flags & 8u) != 0u) {
+                float out_a = ((ubo.rcas_flags & 2u) != 0u) ? imageLoad(rw_output, px).a : 1.0;
+                vec2  uv    = (vec2(px) + vec2(0.5)) / max(vec2(float(ubo.width), float(ubo.height)), vec2(1.0));
+                ivec2 lr_hi = max(ivec2(int(ubo.width_lr) - 1, int(ubo.height_lr) - 1), ivec2(0));
+                vec3  orig  = clamp(sample_color_bilinear(uv, lr_hi), vec3(0.0), vec3(64000.0));
+                imageStore(rw_output, px, vec4(orig, out_a));
+            }
+        } else {
+            float out_a = ((ubo.rcas_flags & 2u) != 0u) ? imageLoad(rw_output, px).a : 1.0;
+            if (split_x >= 0 && (px.x == split_x || px.x == split_x + 1)) {
+                float exp_s = (ubo.pre_exposure > 1.0 && ubo.pre_exposure <= 1e5)
+                                  ? min(ubo.pre_exposure, 16.0)
+                                  : 1.0;
+                imageStore(rw_output, px, vec4(vec3(2.0 * exp_s), out_a));
+            } else {
+                imageStore(rw_output, px, vec4(safe_rgb, out_a));
+            }
+        }
+    }
+}

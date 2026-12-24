@@ -1,0 +1,132 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from ps5-vicefx (windystrife, native/m3b3/fsr4/f4_exp.comp, GPL-3.0-or-later)
+//
+// Game-agnostic single-workgroup GPU auto-exposure compute pass.
+// Computes 32x32 cell luminance grid (4x4 samples/cell = 128x128 samples) directly from
+// the game's raw GFX10 T# scene color descriptor with zero CPU readback.
+// Supports smooth log-domain tracking (default, 1/16/frame) and 1-stop stepped mode.
+// Workgroup: 8x8 (64 invocations = 1 wave32 x2, 4 KiB LDS, libpsbc-safe).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D src_color;
+layout(set = 0, binding = 1, r32f) uniform image2D exp_state;
+layout(set = 0, binding = 2, std430) buffer OptiUbo {
+    uint w[32];
+} ubo;
+
+shared float s_cells[1024];
+
+bool is_finite_pos(float x) {
+    return (x > 0.0) && (x <= 65504.0);
+}
+
+bool is_finite_nonneg(float x) {
+    return (x >= 0.0) && (x <= 65504.0);
+}
+
+// Strictly C0-continuous exposure target (zero step discontinuity at sm == 0.02 or sm == 2.0):
+//  - [0.02 .. 2.0]: steady 1.0 during normal gameplay
+//  - >= 2.0:        2.0 / sm (continuous 1.0 at sm == 2.0, floor 0.01)
+//  - <= 0.02:       0.02 / max(sm, 0.0005) (continuous 1.0 at sm == 0.02, ceiling 16.0)
+float compute_exp_target(float sm) {
+    if (!is_finite_pos(sm))
+        return 1.0;
+    if (sm >= 2.0)
+        return max(2.0 / sm, 0.01);
+    if (sm <= 0.02)
+        return min(0.02 / max(sm, 0.0005), 16.0);
+    return 1.0;
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x >= 8u || gl_GlobalInvocationID.y >= 8u)
+        return;
+
+    const int tid = int(gl_GlobalInvocationID.y) * 8 + int(gl_GlobalInvocationID.x);
+    ivec2 sz = textureSize(src_color, 0);
+    if (ubo.w[19] > 0u && ubo.w[20] > 0u) {
+        sz = min(sz, ivec2(int(ubo.w[19]), int(ubo.w[20])));
+    }
+    if (sz.x <= 0 || sz.y <= 0)
+        return;
+
+    for (int k = 0; k < 16; ++k) {
+        const int cell = tid * 16 + k;
+        const ivec2 p = ivec2(cell & 31, cell >> 5);
+        float sum = 0.0;
+        for (int j = 0; j < 4; ++j) {
+            for (int i = 0; i < 4; ++i) {
+                ivec2 q = ivec2((vec2(p * 4 + ivec2(i, j)) + vec2(0.5)) * vec2(sz) * (1.0 / 128.0));
+                q = clamp(q, ivec2(0), sz - ivec2(1));
+                const vec3 c = texelFetch(src_color, q, 0).rgb;
+                float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+                if (!is_finite_nonneg(l))
+                    l = 0.0;
+                sum += min(l, 65504.0);
+            }
+        }
+        s_cells[cell] = sum * (1.0 / 16.0);
+    }
+
+    barrier();
+    if (tid != 0)
+        return;
+
+    float mean = 0.0;
+    for (int i = 0; i < 1024; ++i)
+        mean += s_cells[i];
+    mean *= (1.0 / 1024.0);
+
+    float ev = imageLoad(exp_state, ivec2(0, 0)).r;
+    float sm = imageLoad(exp_state, ivec2(1, 0)).r;
+    float anchor = imageLoad(exp_state, ivec2(2, 0)).r;
+    const float tag = imageLoad(exp_state, ivec2(3, 0)).r;
+    const float build = float(ubo.w[26]);
+    const bool step_mode = (ubo.w[27] != 0u);
+    const bool fresh = (tag != build) || !is_finite_pos(ev);
+    // ubo.w[30] bit 4 (OPTI_FSR_FLAG_SOFT_RESET): transient ring-gap temporal history reset
+    // that must NOT snap auto-exposure (prevents 2-frame brightness flash on any single miss!).
+    const bool hard_reset = (ubo.w[18] != 0u) && ((ubo.w[30] & 16u) == 0u);
+    const bool reset = fresh || hard_reset || !is_finite_pos(sm) || !is_finite_pos(anchor);
+
+    if (!is_finite_nonneg(mean))
+        mean = reset ? 0.0 : sm;
+    sm = reset ? mean : mix(sm, mean, 0.125);
+
+    if (step_mode) {
+        if (reset || sm > anchor * 2.0 || sm < anchor * 0.5) {
+            anchor = sm;
+            float target = compute_exp_target(sm);
+            if (!is_finite_pos(target))
+                target = 1.0;
+            target = clamp(target, 1e-4, 4096.0);
+            if (target != ev || fresh) {
+                ev = target;
+                ubo.w[18] = 1u;
+            }
+        }
+    } else {
+        anchor = sm;
+        float target = compute_exp_target(sm);
+        if (!is_finite_pos(target))
+            target = 1.0;
+        target = clamp(target, 1e-4, 4096.0);
+        if (reset) {
+            ev = target;
+        } else {
+            const float r = sqrt(sqrt(sqrt(sqrt(target / ev))));
+            const float nxt = ev * r;
+            ev = is_finite_pos(nxt) ? clamp(nxt, 1e-4, 4096.0) : target;
+        }
+        if (fresh)
+            ubo.w[18] = 1u;
+    }
+
+    imageStore(exp_state, ivec2(0, 0), vec4(ev));
+    imageStore(exp_state, ivec2(1, 0), vec4(sm));
+    imageStore(exp_state, ivec2(2, 0), vec4(anchor));
+    imageStore(exp_state, ivec2(3, 0), vec4(build));
+}

@@ -1,0 +1,170 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Advanced Micro Devices, Inc. (AMD FidelityFX SDK 2.4.0 FSR 3.1.6,
+// commit 7539ae8b6568ad29ed78a753404351daf3b5cca7, Kits/FidelityFX/upscalers/fsr3/)
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Pass 1 of Prism5 MIT AMD FSR 3.1.6 Upscaler: Prepare Inputs & Depth Dilation.
+// Runs over explicit DRS-safe prep grid (ubo.prep_wh) with normalized [0..1] UV
+// mapping, streaming 3x3 reversed-Z-aware nearest-depth dilation, display-res MV
+// support, exposure-normalized perceptual luma, and thin-feature contrast confidence.
+// Strictly libps5vk / Mesa ACO zero-spill: ZERO thread-private arrays, ZERO
+// OpIsNan/OpIsInf/tanh, 0 B LDS, <= 4 raw views, <= 2 storage images, 8x8 workgroup.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D t_color;
+layout(set = 0, binding = 1) uniform texture2D t_depth;
+layout(set = 0, binding = 2) uniform texture2D t_mv;
+layout(set = 0, binding = 3) uniform texture2D t_exp;
+
+layout(set = 0, binding = 4, std140) uniform OptiUpscaleConstants {
+    vec2  inv_size;
+    vec2  scale;
+    vec2  inv_scale;
+    vec2  jitter;
+    vec2  mv_scale;
+    vec2  tex_size;
+    vec2  max_render_size;
+    vec2  mv_jitter_cancel;
+    uint  width;
+    uint  height;
+    uint  reset;
+    uint  width_lr;
+    uint  height_lr;
+    float pre_exposure;
+    float prev_pre_exposure;
+    uint  rcas_flags;
+    float rcas_sharpness;
+    uint  grade_packed;
+    uint  build_tag;
+    uint  exp_step_mode;
+    uint  prep_wh;
+    float reactive_scale;
+    uint  fsr_flags;
+    uint  reserved_fsr;
+} ubo;
+
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D u_dilated_mv_luma;
+layout(set = 0, binding = 6, r32f) uniform writeonly image2D u_dilated_depth;
+
+bool is_finite_f(float x) {
+    return (x >= -65504.0) && (x <= 65504.0);
+}
+
+vec3 safe_rgb(vec3 c) {
+    float r = (c.r >= 0.0 && c.r <= 64000.0) ? c.r : (c.r > 64000.0 ? 64000.0 : 0.0);
+    float g = (c.g >= 0.0 && c.g <= 64000.0) ? c.g : (c.g > 64000.0 ? 64000.0 : 0.0);
+    float b = (c.b >= 0.0 && c.b <= 64000.0) ? c.b : (c.b > 64000.0 ? 64000.0 : 0.0);
+    return vec3(r, g, b);
+}
+
+float safe_depth(float d, bool rev_z) {
+    if (d >= 0.0 && d <= 1.0) {
+        return d;
+    }
+    return rev_z ? 0.0 : 1.0;
+}
+
+float perceptual_luma(vec3 c_exp) {
+    float l = dot(c_exp, vec3(0.2126, 0.7152, 0.0722));
+    if (!(l >= 0.0 && l <= 65504.0)) {
+        return 0.0;
+    }
+    return l / (1.0 + l);
+}
+
+void main() {
+    const int prep_w = int(ubo.prep_wh & 0xFFFFu);
+    const int prep_h = int((ubo.prep_wh >> 16u) & 0xFFFFu);
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (prep_w <= 0 || prep_h <= 0 || p.x >= prep_w || p.y >= prep_h) {
+        return;
+    }
+
+    const int rw = int(ubo.width_lr);
+    const int rh = int(ubo.height_lr);
+    const int ow = int(ubo.width);
+    const int oh = int(ubo.height);
+    if (rw <= 0 || rh <= 0 || ow <= 0 || oh <= 0) {
+        return;
+    }
+
+    const bool rev_z          = (ubo.rcas_flags & 4u) != 0u;
+    const bool mv_display_res = (ubo.fsr_flags & 1u) != 0u;
+    const bool use_auto_exp   = (ubo.fsr_flags & 2u) != 0u;
+
+    float exposure = 1.0;
+    if (use_auto_exp) {
+        const float ev = texelFetch(t_exp, ivec2(0, 0), 0).r;
+        if (ev > 1e-4 && ev <= 4096.0) {
+            exposure = ev;
+        }
+    } else if (ubo.pre_exposure > 1e-4 && ubo.pre_exposure <= 4096.0) {
+        exposure = ubo.pre_exposure;
+    }
+
+    // DRS-proof normalized [0..1] UV mapping from prep grid -> active render grid
+    const vec2 uv = (vec2(p) + 0.5) / vec2(float(prep_w), float(prep_h));
+    const ivec2 lr_hi = ivec2(rw - 1, rh - 1);
+    const ivec2 lr_c = clamp(ivec2(floor(uv * vec2(float(rw), float(rh)))), ivec2(0), lr_hi);
+
+    const vec3 c_center = safe_rgb(texelFetch(t_color, lr_c, 0).rgb) * exposure;
+    const float cur_luma = perceptual_luma(c_center);
+
+    float best_d = safe_depth(texelFetch(t_depth, lr_c, 0).r, rev_z);
+    ivec2 best_lr = lr_c;
+
+    // Unrolled 5-tap cross nearest-depth dilation + thin-feature contrast (0 loops, 0 arrays)
+    const ivec2 qL = ivec2(max(lr_c.x - 1, 0), lr_c.y);
+    const ivec2 qR = ivec2(min(lr_c.x + 1, lr_hi.x), lr_c.y);
+    const ivec2 qU = ivec2(lr_c.x, max(lr_c.y - 1, 0));
+    const ivec2 qD = ivec2(lr_c.x, min(lr_c.y + 1, lr_hi.y));
+
+    const float dL = safe_depth(texelFetch(t_depth, qL, 0).r, rev_z);
+    if (rev_z ? (dL > best_d) : (dL < best_d)) { best_d = dL; best_lr = qL; }
+    const float dR = safe_depth(texelFetch(t_depth, qR, 0).r, rev_z);
+    if (rev_z ? (dR > best_d) : (dR < best_d)) { best_d = dR; best_lr = qR; }
+    const float dU = safe_depth(texelFetch(t_depth, qU, 0).r, rev_z);
+    if (rev_z ? (dU > best_d) : (dU < best_d)) { best_d = dU; best_lr = qU; }
+    const float dD = safe_depth(texelFetch(t_depth, qD, 0).r, rev_z);
+    if (rev_z ? (dD > best_d) : (dD < best_d)) { best_d = dD; best_lr = qD; }
+
+    const float lL = perceptual_luma(safe_rgb(texelFetch(t_color, qL, 0).rgb) * exposure);
+    const float lR = perceptual_luma(safe_rgb(texelFetch(t_color, qR, 0).rgb) * exposure);
+    const float lU = perceptual_luma(safe_rgb(texelFetch(t_color, qU, 0).rgb) * exposure);
+    const float lD = perceptual_luma(safe_rgb(texelFetch(t_color, qD, 0).rgb) * exposure);
+
+    const float lum_min    = min(cur_luma, min(min(lL, lR), min(lU, lD)));
+    const float lum_max    = max(cur_luma, max(max(lL, lR), max(lU, lD)));
+    const float cross_mean = 0.25 * (lL + lR + lU + lD);
+    const float local_span = lum_max - lum_min;
+    const float peak_dev   = abs(cur_luma - cross_mean);
+    const float thin_ratio = peak_dev / max(local_span, 0.04);
+    const float thin_conf  = clamp((local_span - 0.06) * 2.5, 0.0, 1.0) *
+                             clamp((thin_ratio - 0.30) * 2.5, 0.0, 1.0);
+
+    ivec2 mv_p = best_lr;
+    if (mv_display_res) {
+        mv_p = clamp(ivec2(floor((vec2(best_lr) + 0.5) * ubo.scale)),
+                     ivec2(0),
+                     ivec2(ow - 1, oh - 1));
+    }
+    vec2 raw_mv = texelFetch(t_mv, mv_p, 0).xy;
+    if ((ubo.fsr_flags & 32u) != 0u) {
+        const bool mv_unorm = (raw_mv.x >= 0.0 && raw_mv.x <= 1.0 &&
+                               raw_mv.y >= 0.0 && raw_mv.y <= 1.0);
+        raw_mv = (mv_unorm && (raw_mv.x + raw_mv.y >= 1e-4))
+                     ? ((raw_mv - vec2(32767.0 / 65535.0)) * (1.0 / (0.499 * 0.5)))
+                     : vec2(0.0);
+    }
+    const float max_mv_abs = float(max(max(rw, rh), max(ow, oh)));
+    const bool  mv_ok      = (raw_mv.x >= -max_mv_abs && raw_mv.x <= max_mv_abs &&
+                              raw_mv.y >= -max_mv_abs && raw_mv.y <= max_mv_abs);
+    vec2 mv = mv_ok ? (raw_mv * ubo.mv_scale - ubo.mv_jitter_cancel) : vec2(0.0);
+    mv = clamp(mv, vec2(-2.0), vec2(2.0));
+
+    imageStore(u_dilated_mv_luma, p, vec4(mv, cur_luma, thin_conf));
+    imageStore(u_dilated_depth, p, vec4(best_d, 0.0, 0.0, 0.0));
+}

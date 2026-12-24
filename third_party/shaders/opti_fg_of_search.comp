@@ -1,0 +1,317 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Pass 2 of Prism5 Standalone Swapchain Optical-Flow Frame Generation:
+// 5-level bidirectional coarse-to-fine + L0_fine 4x4 SAD block matching
+// (15x9 -> 30x17 -> 60x34 -> 120x68 -> 240x135 -> 480x270 RGBA16F, stateless!).
+// Outputs:
+//   .rg = mv = p_target - p_source (fwd B->A: p_A - p_B; bwd A->B: p_B - p_A)
+//   .b  = per-block normalized SAD confidence [0.0, 1.0] (0.0 on OOB / reject)
+//   .a  = global scene-cut flag (1.0 if global MC-SCD triggered, 0.0 otherwise)
+// Features: motion-compensated 4x4 (16-zone, 64-tap x 15 global shifts) Scene-Cut
+// Detector + global shift seeder on coarsest L4 (60x34 luma, +/-384..576 px @ 4K),
+// texture-gated HUD zero bias, strong L4 OOB border penalty, coarse-filtered
+// parent+neighbor predictors, 480x270 stride2_fine refinement, parabolic sub-pixel
+// fit, and OOB-aware confidence for bidirectional occlusion resolve.
+// Zero OpIsNan/OpIsInf, zero shared memory, zero arrays, < 36 VGPRs (zero spill).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform OptiFgOfPc {
+    uint  src_wh;    // low16: luma_w,   high16: luma_h
+    uint  dst_wh;    // low16: flow_w,   high16: flow_h
+    uint  flags;     // bit 1: has_coarse, bit 2: is_finest, bit 3: stride2_fine (480x270 on 960x540)
+    uint  level;
+    float scale_x;   // output grid unit scale X (1.0 on L4..L1/L0_fwd, 0.25 on L0_bwd, 0.5 on L0_fine)
+    float scale_y;   // output grid unit scale Y (1.0 on L4..L1/L0_fwd, 0.25 on L0_bwd, 0.5 on L0_fine)
+    uint  coarse_wh; // low16: coarse_w, high16: coarse_h
+    uint  _pad;
+} pc;
+
+layout(set = 0, binding = 0) uniform utexture2D t_luma_a;
+layout(set = 0, binding = 1) uniform utexture2D t_luma_b;
+layout(set = 0, binding = 2) uniform texture2D  t_coarse;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D rw_flow;
+
+uint block_sad4x4(ivec2 base_b, ivec2 off, ivec2 hi, uint oob_pen) {
+    uint sad = 0u;
+    for (int y = 0; y < 4; ++y) {
+        int by = clamp(base_b.y + y, 0, hi.y);
+        int ay = clamp(base_b.y + off.y + y, 0, hi.y);
+        for (int x = 0; x < 4; ++x) {
+            int bx = clamp(base_b.x + x, 0, hi.x);
+            int ax = clamp(base_b.x + off.x + x, 0, hi.x);
+            int vb = int(texelFetch(t_luma_b, ivec2(bx, by), 0).r);
+            int va = int(texelFetch(t_luma_a, ivec2(ax, ay), 0).r);
+            sad += uint(abs(vb - va));
+        }
+    }
+    if (oob_pen > 0u) {
+        ivec2 a0   = base_b + off;
+        int   lo_x = min(base_b.x, 0);
+        int   lo_y = min(base_b.y, 0);
+        int   hi_x = max(base_b.x + 3, hi.x);
+        int   hi_y = max(base_b.y + 3, hi.y);
+        if (any(bvec4(a0.x < lo_x, a0.y < lo_y, a0.x + 3 > hi_x, a0.y + 3 > hi_y))) {
+            sad += oob_pen;
+        }
+    }
+    return sad;
+}
+
+uint block_zero_sad_and_range(ivec2 base_b, ivec2 hi, out uint b_range) {
+    uint sad   = 0u;
+    uint b_min = 255u;
+    uint b_max = 0u;
+    for (int y = 0; y < 4; ++y) {
+        int by = clamp(base_b.y + y, 0, hi.y);
+        for (int x = 0; x < 4; ++x) {
+            int  bx = clamp(base_b.x + x, 0, hi.x);
+            uint ub = texelFetch(t_luma_b, ivec2(bx, by), 0).r;
+            uint ua = texelFetch(t_luma_a, ivec2(bx, by), 0).r;
+            b_min   = min(b_min, ub);
+            b_max   = max(b_max, ub);
+            sad    += uint(abs(int(ub) - int(ua)));
+        }
+    }
+    b_range = (b_max > b_min) ? (b_max - b_min) : 0u;
+    return sad;
+}
+
+// Motion-compensated 4x4 (16 interior zones, 2x2 taps/zone = 64 taps) Scene-Cut Detector
+// on coarsest L4 (60x34 luma, 64 px/texel @ 4K) across 15 coarse global shifts:
+// dx in {-6, -3, 0, +3, +6} (+/-384 px H @ 4K), dy in {-3, 0, +3} (+/-192 px V @ 4K).
+// Eliminates false scene cuts during fast camera whip-pans while still firing instantly
+// on Pause/Options menus and hard camera cuts, and returns best_shift to seed L4 search.
+bool detect_global_scene_cut_mc(ivec2 hi, out ivec2 best_shift) {
+    uint  min_zone_sum = 0xFFFFFFFFu;
+    uint  min_raw_sum  = 0xFFFFFFFFu;
+    uint  best_score   = 0xFFFFFFFFu;
+    best_shift         = ivec2(0);
+
+    for (int sy = -3; sy <= 3; sy += 3) {
+        for (int sx = -6; sx <= 6; sx += 3) {
+            uint zone_sum_abs = 0u;
+            uint raw_sum_abs  = 0u;
+            for (int zy = 0; zy < 4; ++zy) {
+                int y0 = 3 + zy * 7;
+                for (int zx = 0; zx < 4; ++zx) {
+                    int  x0    = 6 + zx * 12;
+                    uint sum_a = 0u;
+                    uint sum_b = 0u;
+                    for (int ty = 0; ty < 2; ++ty) {
+                        int y  = min(y0 + 1 + ty * 4, hi.y);
+                        int ay = clamp(y + sy, 0, hi.y);
+                        for (int tx = 0; tx < 2; ++tx) {
+                            int  x  = min(x0 + 3 + tx * 6, hi.x);
+                            int  ax = clamp(x + sx, 0, hi.x);
+                            uint va = texelFetch(t_luma_a, ivec2(ax, ay), 0).r;
+                            uint vb = texelFetch(t_luma_b, ivec2(x, y), 0).r;
+                            sum_a       += va;
+                            sum_b       += vb;
+                            raw_sum_abs += uint(abs(int(va) - int(vb)));
+                        }
+                    }
+                    zone_sum_abs += uint(abs(int(sum_a) - int(sum_b)));
+                }
+            }
+            if (zone_sum_abs < min_zone_sum) {
+                min_zone_sum = zone_sum_abs;
+            }
+            if (raw_sum_abs < min_raw_sum) {
+                min_raw_sum = raw_sum_abs;
+            }
+            uint score = raw_sum_abs + uint(abs(sx) + abs(sy)) * 4u;
+            if (score < best_score) {
+                best_score = score;
+                best_shift = ivec2(sx, sy);
+            }
+        }
+    }
+
+    float zone_mad   = float(min_zone_sum) * (1.0 / 64.0);
+    float global_mad = float(min_raw_sum) * (1.0 / 64.0);
+    return any(bvec2(zone_mad > 24.0, global_mad > 44.0));
+}
+
+ivec2 load_coarse_pred(ivec2 co, ivec2 c_hi, float pred_scale) {
+    vec2 pf = texelFetch(t_coarse, clamp(co, ivec2(0), c_hi), 0).rg * pred_scale;
+    if (!all(bvec2(abs(pf.x) < 256.0, abs(pf.y) < 256.0))) {
+        return ivec2(0);
+    }
+    return ivec2(round(clamp(pf, vec2(-144.0), vec2(144.0))));
+}
+
+void main() {
+    uint  dst_w = max(pc.dst_wh & 0xFFFFu, 1u);
+    uint  dst_h = max(pc.dst_wh >> 16u, 1u);
+    ivec2 o     = ivec2(gl_GlobalInvocationID.xy);
+    if (any(bvec2(o.x >= int(dst_w), o.y >= int(dst_h)))) {
+        return;
+    }
+
+    bool  has_coarse   = (pc.flags & 2u) != 0u;
+    bool  is_finest    = (pc.flags & 4u) != 0u;
+    bool  stride2_fine = (pc.flags & 8u) != 0u;
+
+    uint  src_w = max(pc.src_wh & 0xFFFFu, 1u);
+    uint  src_h = max(pc.src_wh >> 16u, 1u);
+    ivec2 hi    = ivec2(int(src_w) - 1, int(src_h) - 1);
+    ivec2 base  = stride2_fine ? (o * 2 - ivec2(1)) : (o * 4);
+
+    // Motion-compensated global scene-cut detection on L4 (15x9) & instant propagation up to L0_fine
+    ivec2 global_shift = ivec2(0);
+    if (!has_coarse) {
+        if (detect_global_scene_cut_mc(hi, global_shift)) {
+            imageStore(rw_flow, o, vec4(0.0, 0.0, 0.0, 1.0));
+            return;
+        }
+    } else {
+        float coarse_cut = texelFetch(t_coarse, ivec2(0), 0).a;
+        if (coarse_cut > 1.5) {
+            imageStore(rw_flow, o, vec4(0.0, 0.0, 0.0, 1.0));
+            return;
+        }
+    }
+
+    // Zero-motion candidate with texture-gated HUD bias (flat skies/walls skip zero bias so
+    // fast camera pans never punch (0,0) holes into uniform background regions)
+    uint  b_range  = 0u;
+    ivec2 best_off = ivec2(0);
+    ivec2 pred_fb  = ivec2(0);
+    uint  zero_sad = block_zero_sad_and_range(base, hi, b_range);
+    uint  hud_bias = (b_range >= 12u) ? 12u : 0u;
+    uint  best_sad = (zero_sad > hud_bias) ? (zero_sad - hud_bias) : 0u;
+
+    if (!has_coarse) {
+        // Coarsest level L4 (15x9 on 60x34 luma, 3 WGs): search +/-7 around (0,0) (+/-448 px @ 4K)
+        // plus +/-4 around winning MC-SCD global_shift (up to +/-640 px @ 4K for whip-pans),
+        // with light 1u distance tie-break and strong 512u OOB penalty to prevent border lock.
+        for (int dy = -7; dy <= 7; ++dy) {
+            for (int dx = -7; dx <= 7; ++dx) {
+                if (all(bvec2(dx == 0, dy == 0))) {
+                    continue;
+                }
+                ivec2 cand = ivec2(dx, dy);
+                uint  cost = block_sad4x4(base, cand, hi, 512u) + uint(abs(dx) + abs(dy));
+                if (cost < best_sad) {
+                    best_sad = cost;
+                    best_off = cand;
+                }
+            }
+        }
+        if (any(bvec2(global_shift.x != 0, global_shift.y != 0))) {
+            for (int dy = -4; dy <= 4; ++dy) {
+                for (int dx = -4; dx <= 4; ++dx) {
+                    ivec2 cand = global_shift + ivec2(dx, dy);
+                    if (all(bvec2(abs(cand.x) <= 7, abs(cand.y) <= 7))) {
+                        continue;
+                    }
+                    uint cost = block_sad4x4(base, cand, hi, 512u) + uint(abs(cand.x) + abs(cand.y));
+                    if (cost < best_sad) {
+                        best_sad = cost;
+                        best_off = cand;
+                    }
+                }
+            }
+        }
+        pred_fb = best_off;
+    } else {
+        // Fine levels (30x17, 60x34, 120x68, 240x135, 480x270 L0_fine): select best predictor among
+        // (0,0), parent, H-neighbor, V-neighbor (1x pred_scale on same-luma L0_fine, 2x otherwise)
+        uint  cw         = max(pc.coarse_wh & 0xFFFFu, 1u);
+        uint  ch         = max(pc.coarse_wh >> 16u, 1u);
+        ivec2 c_hi       = ivec2(int(cw) - 1, int(ch) - 1);
+        ivec2 co         = clamp(o >> 1, ivec2(0), c_hi);
+        float pred_scale = stride2_fine ? 1.0 : 2.0;
+
+        ivec2 p0 = load_coarse_pred(co, c_hi, pred_scale);
+        pred_fb  = p0;
+        uint  s0 = block_sad4x4(base, p0, hi, 64u);
+        if (s0 < best_sad) {
+            best_sad = s0;
+            best_off = p0;
+        }
+
+        ivec2 p1 = load_coarse_pred(co + ivec2(((o.x & 1) != 0) ? 1 : -1, 0), c_hi, pred_scale);
+        if (any(bvec2(p1.x != p0.x, p1.y != p0.y))) {
+            uint s1 = block_sad4x4(base, p1, hi, 64u);
+            if (s1 < best_sad) {
+                best_sad = s1;
+                best_off = p1;
+            }
+        }
+
+        ivec2 p2 = load_coarse_pred(co + ivec2(0, ((o.y & 1) != 0) ? 1 : -1), c_hi, pred_scale);
+        if (any(bvec2(p2.x != p0.x, p2.y != p0.y))) {
+            uint s2 = block_sad4x4(base, p2, hi, 64u);
+            if (s2 < best_sad) {
+                best_sad = s2;
+                best_off = p2;
+            }
+        }
+
+        // Local refinement around winning predictor (tight 3x3 on 480x270 L0_fine, 5x5 on L3..L0)
+        // with flat-block regularization to prevent smooth sky/cloud shattering on sensor noise
+        uint  ref_w  = (b_range < 8u) ? 4u : ((b_range < 16u) ? 2u : 1u);
+        ivec2 center = best_off;
+        int   ref_r  = stride2_fine ? 1 : 2;
+        for (int dy = -ref_r; dy <= ref_r; ++dy) {
+            for (int dx = -ref_r; dx <= ref_r; ++dx) {
+                if (all(bvec2(dx == 0, dy == 0))) {
+                    continue;
+                }
+                ivec2 cand = center + ivec2(dx, dy);
+                uint  cost = block_sad4x4(base, cand, hi, 64u) + uint(abs(dx) + abs(dy)) * ref_w;
+                if (cost < best_sad) {
+                    best_sad = cost;
+                    best_off = cand;
+                }
+            }
+        }
+    }
+
+    vec2  flow = vec2(best_off);
+    float conf = 1.0;
+    if (is_finest) {
+        // Exact unpenalized center SAD for foliage-safe confidence, OOB flagging & sub-pixel fit
+        uint  sad_c    = block_sad4x4(base, best_off, hi, 0u);
+        float err_px   = float(sad_c) * (1.0 / 16.0);
+        conf           = clamp(1.0 - (err_px - 18.0) * (1.0 / 46.0), 0.0, 1.0);
+        ivec2 a0_fin   = base + best_off;
+        int   lo_x_fin = min(base.x, 0);
+        int   lo_y_fin = min(base.y, 0);
+        int   hi_x_fin = max(base.x + 3, hi.x);
+        int   hi_y_fin = max(base.y + 3, hi.y);
+        bool  best_oob = any(bvec4(a0_fin.x < lo_x_fin, a0_fin.y < lo_y_fin,
+                                   a0_fin.x + 3 > hi_x_fin, a0_fin.y + 3 > hi_y_fin));
+        if (sad_c > 1280u) {
+            // Preserve coherent coarse predictor with zero confidence (never punch (0,0) holes)
+            flow = vec2(pred_fb) * vec2(pc.scale_x, pc.scale_y);
+            conf = 0.0;
+        } else {
+            uint  sad_l = block_sad4x4(base, best_off + ivec2(-1, 0), hi, 64u);
+            uint  sad_r = block_sad4x4(base, best_off + ivec2(1, 0), hi, 64u);
+            uint  sad_u = block_sad4x4(base, best_off + ivec2(0, -1), hi, 64u);
+            uint  sad_d = block_sad4x4(base, best_off + ivec2(0, 1), hi, 64u);
+            float den_x = float(sad_l + sad_r) - 2.0 * float(sad_c);
+            float den_y = float(sad_u + sad_d) - 2.0 * float(sad_c);
+            float sub_x = (den_x > 4.0) ? clamp(0.5 * (float(sad_l) - float(sad_r)) / den_x, -0.5, 0.5) : 0.0;
+            float sub_y = (den_y > 4.0) ? clamp(0.5 * (float(sad_u) - float(sad_d)) / den_y, -0.5, 0.5) : 0.0;
+            flow = (flow + vec2(sub_x, sub_y)) * vec2(pc.scale_x, pc.scale_y);
+            if (best_oob) {
+                conf = 0.0;
+            }
+        }
+    } else {
+        // Contrast-scaled coarse confidence so opti_fg_of_filter.comp's confidence-weighted
+        // bilateral pass (wc = max(s.z, 0.08)) fills flat truck panels/walls/clouds with
+        // the coherent neighboring pan vector instead of creating (0,0) motion cliffs
+        conf = (b_range < 8u) ? 0.08 : ((b_range < 16u) ? 0.35 : 1.0);
+        flow = flow * vec2(pc.scale_x, pc.scale_y);
+    }
+
+    imageStore(rw_flow, o, vec4(flow, conf, 0.0));
+}

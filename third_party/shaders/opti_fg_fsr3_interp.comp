@@ -1,0 +1,532 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Bidirectional Optical-Flow Frame Interpolation pass for FSR 3.1 FG (x2 & x3).
+// Shares the GTA VI overlay test with MOTION x2.
+// Consumes:
+//   binding 0: t_frame_a  (prev swapchain frame, t = 0.0)
+//   binding 1: t_frame_b  (cur  swapchain frame, t = 1.0)
+//   binding 2: t_flow_fwd (480x270 RGBA16F, B->A p_A - p_B, .b=conf, .a=2.0 cut / edge)
+//   binding 3: t_flow_bwd (240x135 RGBA16F, A->B p_B - p_A, .b=conf, .a=2.0 cut / edge)
+//   binding 4: rw_gen_out (direct PS5 VideoOut scanout target, SDR 8888 or HDR10 2101010)
+//
+// Features:
+//   - Bidirectional temporal alignment (mix(bwd, fwd, t) when consistent; confidence-
+//     resolved best direction at silhouette / screen-border disocclusions)
+//   - Exact forward-backward cycle-consistency occlusion masks (vis_a via bwd@uv_a,
+//     vis_b via fwd@uv_b) -> single-frame disocclusion resolve (avoids
+//     unwarped px_near double-image ghosting on fast camera turns at t = 1/3, 1/2, 2/3)
+//   - Universal Guards B & C static/translucent HUD protection (SDR & PQ HDR10)
+//   - Zero loops, zero arrays, zero OpIsNan/OpIsInf/SmoothStep/textureSize.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D t_frame_a;
+layout(set = 0, binding = 1) uniform texture2D t_frame_b;
+layout(set = 0, binding = 2) uniform texture2D t_flow_fwd;
+layout(set = 0, binding = 3) uniform texture2D t_flow_bwd;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D rw_gen_out;
+
+layout(push_constant) uniform OptiFgPc {
+    uint  out_wh;     // low16: out_w, high16: out_h
+    uint  mv_wh;      // low16: fwd_w (480), high16: fwd_h (270)
+    uint  dep_wh;     // low16: bwd_w (240), high16: bwd_h (135)
+    uint  flags;      // bit0:hud, bit1:cut, bit2:inv_z, bit3:hdr_pq, bit4:has_bwd, bit5:has_mv, bit6:x3, bit7:of_mode, bit8:GTA VI, bit9:extended HUD
+    float t;          // 0.5 (x2), 1/3 or 2/3 (x3)
+    float mv_scale_x;
+    float mv_scale_y;
+    uint  _pad;
+} pc;
+
+float l1_rgb(vec3 v) {
+    vec3 a = abs(v);
+    return a.r + a.g + a.b;
+}
+
+float mx3_rgb(vec3 v) {
+    vec3 a = abs(v);
+    return max(a.r, max(a.g, a.b));
+}
+
+// Pure algebraic Hermite smoothstep (avoids GLSL.std.450 SmoothStep op in libpsbc)
+float sstep(float e0, float e1, float x) {
+    float u = clamp((x - e0) / max(e1 - e0, 1e-5), 0.0, 1.0);
+    return u * u * (3.0 - 2.0 * u);
+}
+
+bool mv_valid(vec2 v) {
+    return all(bvec2(abs(v.x) < 256.0, abs(v.y) < 256.0));
+}
+
+bool uv_in_bounds(vec2 u) {
+    return all(bvec4(u.x >= 0.0, u.x <= 1.0, u.y >= 0.0, u.y <= 1.0));
+}
+
+vec4 sample_fwd_bilinear(vec2 uv, vec2 sz, ivec2 hi) {
+    vec2  f   = uv * sz - vec2(0.5);
+    ivec2 p0  = ivec2(floor(f));
+    vec2  a   = clamp(f - vec2(p0), vec2(0.0), vec2(1.0));
+    ivec2 q0  = clamp(p0, ivec2(0), hi);
+    ivec2 q1  = clamp(p0 + ivec2(1), ivec2(0), hi);
+    vec4  s00 = texelFetch(t_flow_fwd, q0, 0);
+    vec4  s10 = texelFetch(t_flow_fwd, ivec2(q1.x, q0.y), 0);
+    vec4  s01 = texelFetch(t_flow_fwd, ivec2(q0.x, q1.y), 0);
+    vec4  s11 = texelFetch(t_flow_fwd, q1, 0);
+
+    float a00 = (s00.a >= 0.0) ? s00.a : 0.0;
+    float a10 = (s10.a >= 0.0) ? s10.a : 0.0;
+    float a01 = (s01.a >= 0.0) ? s01.a : 0.0;
+    float a11 = (s11.a >= 0.0) ? s11.a : 0.0;
+    float cut = max(max(a00, a10), max(a01, a11));
+
+    vec3 r00 = vec3(mv_valid(s00.rg) ? s00.rg : vec2(0.0),
+                    all(bvec2(s00.b >= 0.0, s00.b <= 1.0)) ? s00.b : 0.0);
+    vec3 r10 = vec3(mv_valid(s10.rg) ? s10.rg : vec2(0.0),
+                    all(bvec2(s10.b >= 0.0, s10.b <= 1.0)) ? s10.b : 0.0);
+    vec3 r01 = vec3(mv_valid(s01.rg) ? s01.rg : vec2(0.0),
+                    all(bvec2(s01.b >= 0.0, s01.b <= 1.0)) ? s01.b : 0.0);
+    vec3 r11 = vec3(mv_valid(s11.rg) ? s11.rg : vec2(0.0),
+                    all(bvec2(s11.b >= 0.0, s11.b <= 1.0)) ? s11.b : 0.0);
+    vec3 m0  = mix(r00, r10, a.x);
+    vec3 m1  = mix(r01, r11, a.x);
+    return vec4(mix(m0, m1, a.y), cut);
+}
+
+vec4 sample_bwd_bilinear(vec2 uv, vec2 sz, ivec2 hi) {
+    vec2  f   = uv * sz - vec2(0.5);
+    ivec2 p0  = ivec2(floor(f));
+    vec2  a   = clamp(f - vec2(p0), vec2(0.0), vec2(1.0));
+    ivec2 q0  = clamp(p0, ivec2(0), hi);
+    ivec2 q1  = clamp(p0 + ivec2(1), ivec2(0), hi);
+    vec4  s00 = texelFetch(t_flow_bwd, q0, 0);
+    vec4  s10 = texelFetch(t_flow_bwd, ivec2(q1.x, q0.y), 0);
+    vec4  s01 = texelFetch(t_flow_bwd, ivec2(q0.x, q1.y), 0);
+    vec4  s11 = texelFetch(t_flow_bwd, q1, 0);
+
+    float a00 = (s00.a >= 0.0) ? s00.a : 0.0;
+    float a10 = (s10.a >= 0.0) ? s10.a : 0.0;
+    float a01 = (s01.a >= 0.0) ? s01.a : 0.0;
+    float a11 = (s11.a >= 0.0) ? s11.a : 0.0;
+    float cut = max(max(a00, a10), max(a01, a11));
+
+    vec3 r00 = vec3(mv_valid(s00.rg) ? s00.rg : vec2(0.0),
+                    all(bvec2(s00.b >= 0.0, s00.b <= 1.0)) ? s00.b : 0.0);
+    vec3 r10 = vec3(mv_valid(s10.rg) ? s10.rg : vec2(0.0),
+                    all(bvec2(s10.b >= 0.0, s10.b <= 1.0)) ? s10.b : 0.0);
+    vec3 r01 = vec3(mv_valid(s01.rg) ? s01.rg : vec2(0.0),
+                    all(bvec2(s01.b >= 0.0, s01.b <= 1.0)) ? s01.b : 0.0);
+    vec3 r11 = vec3(mv_valid(s11.rg) ? s11.rg : vec2(0.0),
+                    all(bvec2(s11.b >= 0.0, s11.b <= 1.0)) ? s11.b : 0.0);
+    vec3 m0  = mix(r00, r10, a.x);
+    vec3 m1  = mix(r01, r11, a.x);
+    return vec4(mix(m0, m1, a.y), cut);
+}
+
+// Edge-aware 4-tap sampling of 480x270 forward flow: smooth interiors use bilinear,
+// sharp silhouettes snap to exact 1-pixel 4K foreground vs background edge.
+vec4 sample_fwd_edge_aware(vec2 uv, vec2 sz, ivec2 hi,
+                           ivec2 o, vec2 out_sz, ivec2 out_hi,
+                           vec2 mv_scale, float t, float hs) {
+    vec2  f   = uv * sz - vec2(0.5);
+    ivec2 p0  = ivec2(floor(f));
+    vec2  a   = clamp(f - vec2(p0), vec2(0.0), vec2(1.0));
+    ivec2 q0  = clamp(p0, ivec2(0), hi);
+    ivec2 q1  = clamp(p0 + ivec2(1), ivec2(0), hi);
+    vec4  s00 = texelFetch(t_flow_fwd, q0, 0);
+    vec4  s10 = texelFetch(t_flow_fwd, ivec2(q1.x, q0.y), 0);
+    vec4  s01 = texelFetch(t_flow_fwd, ivec2(q0.x, q1.y), 0);
+    vec4  s11 = texelFetch(t_flow_fwd, q1, 0);
+
+    float a00      = (s00.a >= 0.0) ? s00.a : 0.0;
+    float a10      = (s10.a >= 0.0) ? s10.a : 0.0;
+    float a01      = (s01.a >= 0.0) ? s01.a : 0.0;
+    float a11      = (s11.a >= 0.0) ? s11.a : 0.0;
+    float edge_cut = max(max(a00, a10), max(a01, a11));
+
+    vec2  v00 = mv_valid(s00.rg) ? s00.rg : vec2(0.0);
+    vec2  v10 = mv_valid(s10.rg) ? s10.rg : vec2(0.0);
+    vec2  v01 = mv_valid(s01.rg) ? s01.rg : vec2(0.0);
+    vec2  v11 = mv_valid(s11.rg) ? s11.rg : vec2(0.0);
+
+    float c00 = all(bvec2(s00.b >= 0.0, s00.b <= 1.0)) ? s00.b : 0.0;
+    float c10 = all(bvec2(s10.b >= 0.0, s10.b <= 1.0)) ? s10.b : 0.0;
+    float c01 = all(bvec2(s01.b >= 0.0, s01.b <= 1.0)) ? s01.b : 0.0;
+    float c11 = all(bvec2(s11.b >= 0.0, s11.b <= 1.0)) ? s11.b : 0.0;
+
+    vec2  mv_min   = min(min(v00, v10), min(v01, v11));
+    vec2  mv_max   = max(max(v00, v10), max(v01, v11));
+    float c_spread = (mv_max.x - mv_min.x) + (mv_max.y - mv_min.y);
+    float mag_ref  = abs(v00.x) + abs(v00.y) + abs(v11.x) + abs(v11.y);
+    float sp_thr   = max(1.40, 0.08 * mag_ref);
+
+    vec3 res_rgb;
+    if (all(bvec2(c_spread > sp_thr, edge_cut <= 1.5))) {
+        vec3  lo_vc = vec3(v00, c00);
+        float lo_m  = abs(v00.x) + abs(v00.y);
+        vec3  hi_vc = lo_vc;
+        float hi_m  = lo_m;
+
+        float m10 = abs(v10.x) + abs(v10.y);
+        if (m10 < lo_m) { lo_m = m10; lo_vc = vec3(v10, c10); }
+        if (m10 > hi_m) { hi_m = m10; hi_vc = vec3(v10, c10); }
+
+        float m01 = abs(v01.x) + abs(v01.y);
+        if (m01 < lo_m) { lo_m = m01; lo_vc = vec3(v01, c01); }
+        if (m01 > hi_m) { hi_m = m01; hi_vc = vec3(v01, c01); }
+
+        float m11 = abs(v11.x) + abs(v11.y);
+        if (m11 < lo_m) { lo_m = m11; lo_vc = vec3(v11, c11); }
+        if (m11 > hi_m) { hi_m = m11; hi_vc = vec3(v11, c11); }
+
+        vec2  px_scale = (out_sz / sz) * mv_scale;
+        vec2  po       = vec2(o);
+
+        vec2  lo_px  = lo_vc.xy * px_scale;
+        ivec2 lo_pa  = clamp(ivec2(round(po + lo_px * t)), ivec2(0), out_hi);
+        ivec2 lo_pb  = clamp(ivec2(round(po - lo_px * (1.0 - t))), ivec2(0), out_hi);
+        float err_lo = l1_rgb(texelFetch(t_frame_a, lo_pa, 0).rgb -
+                              texelFetch(t_frame_b, lo_pb, 0).rgb);
+
+        vec2  hi_px  = hi_vc.xy * px_scale;
+        ivec2 hi_pa  = clamp(ivec2(round(po + hi_px * t)), ivec2(0), out_hi);
+        ivec2 hi_pb  = clamp(ivec2(round(po - hi_px * (1.0 - t))), ivec2(0), out_hi);
+        float err_hi = l1_rgb(texelFetch(t_frame_a, hi_pa, 0).rgb -
+                              texelFetch(t_frame_b, hi_pb, 0).rgb);
+
+        if (all(bvec2(err_hi + 0.06 * hs < err_lo, err_hi < 0.28 * hs))) {
+            res_rgb = hi_vc;
+        } else if (all(bvec2(err_lo + 0.06 * hs < err_hi, err_lo < 0.28 * hs))) {
+            res_rgb = lo_vc;
+        } else {
+            res_rgb = (hi_vc.z > lo_vc.z + 0.15) ? hi_vc : lo_vc;
+        }
+    } else {
+        vec3 r0 = mix(vec3(v00, c00), vec3(v10, c10), a.x);
+        vec3 r1 = mix(vec3(v01, c01), vec3(v11, c11), a.x);
+        res_rgb = mix(r0, r1, a.y);
+    }
+    return vec4(res_rgb, edge_cut);
+}
+
+vec3 sample_a_bilinear(vec2 uv, ivec2 hi, out ivec2 qn_out, out vec3 cn_out) {
+    vec2  f   = uv * vec2(hi + ivec2(1)) - vec2(0.5);
+    ivec2 p0  = ivec2(floor(f));
+    vec2  a   = clamp(f - vec2(p0), vec2(0.0), vec2(1.0));
+    ivec2 q0  = clamp(p0, ivec2(0), hi);
+    ivec2 q1  = clamp(p0 + ivec2(1), ivec2(0), hi);
+    bool  rx  = (a.x >= 0.5);
+    bool  ry  = (a.y >= 0.5);
+    qn_out    = ivec2(rx ? q1.x : q0.x, ry ? q1.y : q0.y);
+    vec3  c00 = texelFetch(t_frame_a, q0, 0).rgb;
+    vec3  c10 = texelFetch(t_frame_a, ivec2(q1.x, q0.y), 0).rgb;
+    vec3  n0  = rx ? c10 : c00;
+    vec3  r0  = mix(c00, c10, a.x);
+    vec3  c01 = texelFetch(t_frame_a, ivec2(q0.x, q1.y), 0).rgb;
+    vec3  c11 = texelFetch(t_frame_a, q1, 0).rgb;
+    vec3  n1  = rx ? c11 : c01;
+    cn_out    = ry ? n1 : n0;
+    return mix(r0, mix(c01, c11, a.x), a.y);
+}
+
+vec3 sample_b_bilinear(vec2 uv, ivec2 hi, out ivec2 qn_out, out vec3 cn_out) {
+    vec2  f   = uv * vec2(hi + ivec2(1)) - vec2(0.5);
+    ivec2 p0  = ivec2(floor(f));
+    vec2  a   = clamp(f - vec2(p0), vec2(0.0), vec2(1.0));
+    ivec2 q0  = clamp(p0, ivec2(0), hi);
+    ivec2 q1  = clamp(p0 + ivec2(1), ivec2(0), hi);
+    bool  rx  = (a.x >= 0.5);
+    bool  ry  = (a.y >= 0.5);
+    qn_out    = ivec2(rx ? q1.x : q0.x, ry ? q1.y : q0.y);
+    vec3  c00 = texelFetch(t_frame_b, q0, 0).rgb;
+    vec3  c10 = texelFetch(t_frame_b, ivec2(q1.x, q0.y), 0).rgb;
+    vec3  n0  = rx ? c10 : c00;
+    vec3  r0  = mix(c00, c10, a.x);
+    vec3  c01 = texelFetch(t_frame_b, ivec2(q0.x, q1.y), 0).rgb;
+    vec3  c11 = texelFetch(t_frame_b, q1, 0).rgb;
+    vec3  n1  = rx ? c11 : c01;
+    cn_out    = ry ? n1 : n0;
+    return mix(r0, mix(c01, c11, a.x), a.y);
+}
+
+#include "opti_fg_overlay.glsl"
+
+void main() {
+    uint  out_w = max(pc.out_wh & 0xFFFFu, 1u);
+    uint  out_h = max(pc.out_wh >> 16u, 1u);
+    ivec2 o     = ivec2(gl_GlobalInvocationID.xy);
+    if (any(bvec2(o.x >= int(out_w), o.y >= int(out_h)))) {
+        return;
+    }
+
+    vec3  px_a0   = texelFetch(t_frame_a, o, 0).rgb;
+    vec3  px_b0   = texelFetch(t_frame_b, o, 0).rgb;
+    vec3  px_near = (pc.t < 0.5) ? px_a0 : px_b0;
+    vec3  d0_rgb  = abs(px_a0 - px_b0);
+    float l1_p    = d0_rgb.r + d0_rgb.g + d0_rgb.b;
+    float diff_p  = max(d0_rgb.r, max(d0_rgb.g, d0_rgb.b));
+
+    bool hud_protect = (pc.flags & 1u) != 0u;
+    bool cut_reset   = (pc.flags & 2u) != 0u;
+    bool hdr         = (pc.flags & 8u) != 0u;
+    bool has_bwd     = (pc.flags & 16u) != 0u;
+    bool has_mv      = (pc.flags & 32u) != 0u;
+    bool gta_fg    = (pc.flags & 256u) != 0u;
+    bool x3          = (pc.flags & 64u) != 0u;
+
+    vec3 out_rgb = px_near;
+
+    if (all(bvec2(!cut_reset, has_mv))) {
+        uint  fwd_w  = max(pc.mv_wh & 0xFFFFu, 1u);
+        uint  fwd_h  = max(pc.mv_wh >> 16u, 1u);
+        uint  bwd_w0 = pc.dep_wh & 0xFFFFu;
+        uint  bwd_h0 = pc.dep_wh >> 16u;
+        uint  bwd_w  = (bwd_w0 > 0u) ? bwd_w0 : fwd_w;
+        uint  bwd_h  = (bwd_h0 > 0u) ? bwd_h0 : fwd_h;
+
+        ivec2 out_hi = ivec2(int(out_w) - 1, int(out_h) - 1);
+        ivec2 fwd_hi = ivec2(int(fwd_w) - 1, int(fwd_h) - 1);
+        ivec2 bwd_hi = ivec2(int(bwd_w) - 1, int(bwd_h) - 1);
+        vec2  out_sz = vec2(float(out_w), float(out_h));
+        vec2  fwd_sz = vec2(float(fwd_w), float(fwd_h));
+        vec2  bwd_sz = vec2(float(bwd_w), float(bwd_h));
+
+        vec2  uv       = (vec2(o) + vec2(0.5)) / out_sz;
+        vec2  mv_scale = vec2(pc.mv_scale_x, pc.mv_scale_y);
+        float hs       = hdr ? 0.80 : 1.0;
+
+        vec4  f_fwd = sample_fwd_edge_aware(uv, fwd_sz, fwd_hi, o, out_sz, out_hi,
+                                            mv_scale, pc.t, hs);
+        vec4  f_bwd = has_bwd ? sample_bwd_bilinear(uv, bwd_sz, bwd_hi)
+                              : vec4(-f_fwd.rg * (bwd_sz / fwd_sz), f_fwd.b, f_fwd.a);
+
+        bool of_cut = any(bvec2(f_fwd.a > 1.5, f_bwd.a > 1.5));
+        if (of_cut) {
+            out_rgb = px_near;
+        } else {
+            vec2  mv_fwd_uv = (f_fwd.rg * mv_scale) / fwd_sz;
+            vec2  mv_bwd_uv = -(f_bwd.rg * mv_scale) / bwd_sz;
+            float conf_f    = f_fwd.b;
+            float conf_b    = f_bwd.b;
+
+            // Bidirectional temporal alignment at intermediate time t:
+            // Consistent fwd & bwd -> interpolate mv across [bwd(t=0), fwd(t=1)] by t.
+            // Inconsistent (silhouette / screen border) -> pick higher-confidence direction
+            // (breaking ties toward temporally nearer grid: bwd at t=1/3, fwd at t=2/3).
+            float diff_fb_px = abs(mv_fwd_uv.x - mv_bwd_uv.x) * out_sz.x +
+                               abs(mv_fwd_uv.y - mv_bwd_uv.y) * out_sz.y;
+            float mag_f_px   = abs(mv_fwd_uv.x) * out_sz.x + abs(mv_fwd_uv.y) * out_sz.y;
+            float mag_b_px   = abs(mv_bwd_uv.x) * out_sz.x + abs(mv_bwd_uv.y) * out_sz.y;
+            float align_tol  = max(12.0, 0.25 * max(mag_f_px, mag_b_px));
+
+            vec2 mv_uv;
+            // At a fast pan boundary conflicting flows can produce a torn
+            // strip. Keep the same direction for both x3 phases on confidence ties.
+            bool split_edge = gta_fg && max(mag_f_px, mag_b_px) > 24.0 &&
+                              diff_fb_px > align_tol && min(conf_f, conf_b) >= 0.08 &&
+                              abs(conf_f - conf_b) <= 0.10;
+            if (split_edge) {
+                mv_uv = mv_fwd_uv;
+            } else if (diff_fb_px <= align_tol) {
+                if (all(bvec2(conf_f < 0.12, conf_b > 0.30))) {
+                    mv_uv = mv_bwd_uv;
+                } else if (all(bvec2(conf_b < 0.12, conf_f > 0.30))) {
+                    mv_uv = mv_fwd_uv;
+                } else {
+                    mv_uv = mix(mv_bwd_uv, mv_fwd_uv, pc.t);
+                }
+            } else {
+                bool prefer_fwd = (conf_f > conf_b + 0.10)
+                                      ? true
+                                      : ((conf_b > conf_f + 0.10) ? false : (pc.t >= 0.5));
+                mv_uv = prefer_fwd ? mv_fwd_uv : mv_bwd_uv;
+            }
+
+            vec2  mv_480  = mv_uv * fwd_sz;
+            float mv_l1   = abs(mv_480.x) + abs(mv_480.y);
+            float mv_mag  = length(mv_480);
+            float mv_px   = abs(mv_uv.x) * out_sz.x + abs(mv_uv.y) * out_sz.y;
+
+            if (mv_l1 >= 0.08) {
+                vec2 uv_a  = uv + mv_uv * pc.t;
+                vec2 uv_b  = uv - mv_uv * (1.0 - pc.t);
+                bool in_a  = uv_in_bounds(uv_a);
+                bool in_b  = uv_in_bounds(uv_b);
+                bool vis_a = in_a;
+                bool vis_b = in_b;
+
+                // Exact forward-backward cycle-consistency occlusion check:
+                // Frame A endpoint uv_a is verified via backward flow (A->B) at uv_a;
+                // Frame B endpoint uv_b is verified via forward  flow (B->A) at uv_b.
+                float err_cyc_a = 1e4;
+                float err_cyc_b = 1e4;
+                if (in_a) {
+                    vec4  fa    = has_bwd ? sample_bwd_bilinear(uv_a, bwd_sz, bwd_hi)
+                                          : vec4(-sample_fwd_bilinear(uv_a, fwd_sz, fwd_hi).rg * (bwd_sz / fwd_sz), 1.0, 0.0);
+                    vec2  mv_a  = -(fa.rg * mv_scale) / bwd_sz;
+                    err_cyc_a   = abs(mv_a.x - mv_uv.x) * out_sz.x + abs(mv_a.y - mv_uv.y) * out_sz.y;
+                    float tol_a = max(14.0, 0.28 * mv_px);
+                    if (any(bvec2(err_cyc_a > tol_a, fa.b < 0.08))) {
+                        vis_a = false;
+                    }
+                }
+                if (in_b) {
+                    vec4  fb    = sample_fwd_bilinear(uv_b, fwd_sz, fwd_hi);
+                    vec2  mv_b  = (fb.rg * mv_scale) / fwd_sz;
+                    err_cyc_b   = abs(mv_b.x - mv_uv.x) * out_sz.x + abs(mv_b.y - mv_uv.y) * out_sz.y;
+                    float tol_b = max(14.0, 0.25 * mv_px);
+                    if (any(bvec2(err_cyc_b > tol_b, fb.b < 0.08))) {
+                        vis_b = false;
+                    }
+                }
+
+                // On fast turns a rejected endpoint must not re-enter the
+                // fallback below. A large relative cycle error favors one side.
+                bool turn = all(bvec2(gta_fg, mv_px > 24.0));
+                if (turn) {
+                    in_a = vis_a;
+                    in_b = vis_b;
+                }
+
+                // Bilinear endpoint sampling + inline Guard B warped-endpoint static HUD probe
+                vec3 c_a      = px_near;
+                vec3 c_b      = px_near;
+                bool static_a = false;
+                bool static_b = false;
+                bool do_hud_b = all(bvec2(hud_protect, mv_mag > 0.80));
+
+                if (in_a) {
+                    ivec2 qn_a;
+                    vec3  cn_a;
+                    c_a = sample_a_bilinear(uv_a, out_hi, qn_a, cn_a);
+                    if (do_hud_b) {
+                        vec3  b_at_a = texelFetch(t_frame_b, qn_a, 0).rgb;
+                        float eps_a  = (mx3_rgb(cn_a) > 0.45 * hs) ? (0.025 * hs) : (0.012 * hs);
+                        static_a     = (l1_rgb(cn_a - b_at_a) < eps_a);
+                    }
+                }
+                if (in_b) {
+                    ivec2 qn_b;
+                    vec3  cn_b;
+                    c_b = sample_b_bilinear(uv_b, out_hi, qn_b, cn_b);
+                    if (do_hud_b) {
+                        vec3  a_at_b = texelFetch(t_frame_a, qn_b, 0).rgb;
+                        float eps_b  = (mx3_rgb(cn_b) > 0.45 * hs) ? (0.025 * hs) : (0.012 * hs);
+                        static_b     = (l1_rgb(cn_b - a_at_b) < eps_b);
+                    }
+                }
+
+                float l1_warp = l1_rgb(c_a - c_b);
+
+                // Guard B apply: reject warped endpoints landing on static HUD
+                if (do_hud_b) {
+                    bool both_disagree = all(bvec3(vis_a, vis_b, l1_warp > 0.04 * hs));
+                    bool only_a_diff   = all(bvec3(vis_a, !vis_b, l1_rgb(c_a - px_near) > 0.08 * hs));
+                    bool only_b_diff   = all(bvec3(!vis_a, vis_b, l1_rgb(c_b - px_near) > 0.08 * hs));
+                    if (all(bvec2(static_a, any(bvec2(both_disagree, only_a_diff))))) {
+                        vis_a = false;
+                        in_a  = false;
+                    }
+                    if (all(bvec2(static_b, any(bvec2(both_disagree, only_b_diff))))) {
+                        vis_b = false;
+                        in_b  = false;
+                    }
+                }
+
+                float warp_err  = mx3_rgb(c_a - c_b);
+                float err_a     = mx3_rgb(c_a - px_near);
+                float err_b     = mx3_rgb(c_b - px_near);
+                float blend_tol = (x3 ? 0.22 : 0.25) * hs;
+
+                if (all(bvec4(turn, vis_a, vis_b, warp_err > 0.055 * hs))) {
+                    float margin = max(3.0, 0.06 * mv_px);
+                    if (err_cyc_a + margin < err_cyc_b) vis_b = false;
+                    if (err_cyc_b + margin < err_cyc_a) vis_a = false;
+                    blend_tol *= 0.45;
+                }
+
+                bool sm_both         = all(bvec3(vis_a, vis_b, warp_err > max(0.065 * hs, 2.0 * diff_p)));
+                bool sm_b            = all(bvec3(vis_b, !vis_a, err_b > 0.14 * hs));
+                bool sm_a            = all(bvec3(vis_a, !vis_b, err_a > 0.14 * hs));
+                bool static_mismatch = all(bvec2(diff_p < 0.045 * hs, any(bvec3(sm_both, sm_b, sm_a))));
+
+                // Zero-double-image bidirectional resolve:
+                //   - One-sided disocclusions & screen borders output 100% clean warped frame
+                //     (never mixing unwarped px_near back into moving regions!)
+                //   - Both visible -> photometric-guarded mix(c_a, c_b, t) falling back cleanly
+                //     to temporally nearest / lower-cycle-error single warped frame.
+                vec3 blended = px_near;
+                if (!static_mismatch) {
+                    if (all(bvec2(vis_a, vis_b))) {
+                        vec3  bidir    = mix(c_a, c_b, pc.t);
+                        vec3  single_w = (abs(pc.t - 0.5) > 0.05)
+                                             ? ((pc.t < 0.5) ? c_a : c_b)
+                                             : ((err_cyc_a <= err_cyc_b) ? c_a : c_b);
+                        // Near-equal cycle errors can flip the selected texture
+                        // at adjacent pixels. Use the newer endpoint within the
+                        // uncertainty margin, keeping consistent blends intact.
+                        if (turn && (split_edge || !x3) && abs(err_cyc_a - err_cyc_b) <= max(3.0, 0.06 * mv_px)) {
+                            single_w = c_b;
+                        }
+                        float agree_w  = 1.0 - sstep(blend_tol * 0.65, blend_tol * 1.55, l1_warp);
+                        blended        = mix(single_w, bidir, agree_w);
+                    } else if (vis_b) {
+                        blended = c_b;
+                    } else if (vis_a) {
+                        blended = c_a;
+                    } else if (all(bvec2(in_a, in_b))) {
+                        blended = (err_cyc_a <= err_cyc_b) ? c_a : c_b;
+                    } else if (in_b) {
+                        blended = c_b;
+                    } else if (in_a) {
+                        blended = c_a;
+                    }
+                }
+
+                // Guard C: Universal destination static + translucent/scrolling HUD hold
+                if (hud_protect) {
+                    float self_vs_warp = max(err_a, err_b);
+                    bool  hold_strict  = all(bvec3(l1_p < 0.022 * hs,
+                                                   mv_mag > 0.72,
+                                                   any(bvec2(self_vs_warp > 0.040 * hs, warp_err > 0.040 * hs))));
+                    bool  trans_diff   = any(bvec2(self_vs_warp > max(0.055 * hs, 2.2 * l1_p),
+                                                   warp_err > max(0.055 * hs, 1.8 * l1_p)));
+                    bool  hold_trans   = all(bvec3(l1_p < 0.060 * hs, mv_mag > 0.72, trans_diff));
+                    bool  hold_any     = any(bvec2(hold_strict, hold_trans));
+                    bool  hold_still2d = false;
+                    if (all(bvec4(!hold_any, mv_mag > 1.12, diff_p < 0.032 * hs, self_vs_warp > 0.050 * hs))) {
+                        ivec2 qL = ivec2(max(o.x - 3, 0), o.y);
+                        ivec2 qR = ivec2(min(o.x + 3, out_hi.x), o.y);
+                        vec3  aL = texelFetch(t_frame_a, qL, 0).rgb;
+                        bool  sL = (mx3_rgb(aL - texelFetch(t_frame_b, qL, 0).rgb) < 0.032 * hs);
+                        vec3  aR = texelFetch(t_frame_a, qR, 0).rgb;
+                        bool  sR = (mx3_rgb(aR - texelFetch(t_frame_b, qR, 0).rgb) < 0.032 * hs);
+                        float spX = mx3_rgb(aL - aR);
+                        if (all(bvec3(sL, sR, spX > 0.075 * hs))) {
+                            ivec2 qU = ivec2(o.x, max(o.y - 3, 0));
+                            ivec2 qD = ivec2(o.x, min(o.y + 3, out_hi.y));
+                            vec3  aU = texelFetch(t_frame_a, qU, 0).rgb;
+                            bool  sU = (mx3_rgb(aU - texelFetch(t_frame_b, qU, 0).rgb) < 0.032 * hs);
+                            vec3  aD = texelFetch(t_frame_a, qD, 0).rgb;
+                            bool  sD = (mx3_rgb(aD - texelFetch(t_frame_b, qD, 0).rgb) < 0.032 * hs);
+                            float spY = mx3_rgb(aU - aD);
+                            hold_still2d = all(bvec3(sU, sD, spY > 0.075 * hs));
+                        }
+                    }
+                    if (all(bvec4(gta_fg, !hold_any, !hold_still2d, mv_px > 3.0))) {
+                        hold_any = gta_overlay(uv, o, out_hi, px_a0, px_b0, hs);
+                    }
+                    if (any(bvec2(hold_any, hold_still2d))) {
+                        blended = px_near;
+                    }
+                }
+
+                out_rgb = gta_fg ? gta_focus_guard(blended, px_near) : blended;
+            }
+        }
+    }
+
+    imageStore(rw_gen_out, o, vec4(min(max(out_rgb, vec3(0.0)), vec3(1.0)), 1.0));
+}

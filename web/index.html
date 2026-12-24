@@ -1,0 +1,533 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#151514">
+<title>Prism5</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <h1>Prism5</h1>
+      <span class="conn" id="conn-pill">Connecting</span>
+      <span class="brand-meta mono" id="hdr-meta"></span>
+    </div>
+    <div class="top-actions">
+      <a class="btn btn-ghost btn-sm" id="btn-header-report" href="/api/report" download="prism5-report.json">Report (.json)</a>
+      <button type="button" class="btn btn-danger btn-sm" id="btn-safe-reset">Safe Reset (OFF)</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="btn-refresh">Refresh</button>
+    </div>
+  </header>
+
+  <section class="hud" aria-label="Live Telemetry">
+    <div class="hud-cell">
+      <div class="hud-label">Game</div>
+      <div class="hud-value truncate" id="hud-game">Idle</div>
+      <div class="hud-sub mono truncate" id="hud-game-sub">Waiting for game</div>
+    </div>
+
+    <div class="hud-cell">
+      <div class="hud-label">Frame Rate</div>
+      <div class="hud-value mono" id="hud-fps">0.0 FPS</div>
+      <div class="hud-sub mono" id="hud-fps-sub">Native pacing</div>
+    </div>
+
+    <div class="hud-cell">
+      <div class="hud-label">GPU Timing</div>
+      <div class="hud-value mono" id="hud-gpu">Up 0.00 ms &middot; FG 0.00 ms</div>
+      <div class="hud-sub mono truncate" id="hud-perf">-- &rarr; --</div>
+    </div>
+
+    <div class="hud-cell">
+      <div class="hud-label">Memory &amp; Console</div>
+      <div class="hud-value mono" id="hud-dmem">-- MiB free</div>
+      <div class="bar"><div class="bar-fill" id="hud-dmem-bar" style="width:0%"></div></div>
+      <div class="hud-sub truncate" id="hud-sys-sub">PS5 &middot; FW --</div>
+      <div class="hud-flags">
+        <span class="tag tag-acc hidden" id="hud-diet">Diet ON</span>
+        <span class="tag tag-bad hidden" id="hud-oom">OOM Fallback</span>
+        <span class="tag tag-warn hidden" id="hud-fg-oom">FG Auto-Off</span>
+      </div>
+    </div>
+  </section>
+
+  <div id="alert-banner" class="banner hidden" role="status"></div>
+
+  <main class="sections">
+    <!-- 1. UPSCALER -->
+    <details class="acc" id="acc-upscaler" open>
+      <summary>
+        <span class="acc-left"><span class="acc-title">Upscaler</span></span>
+        <span class="acc-meta mono" id="sum-upscaler">FSR 3.1.6</span>
+      </summary>
+      <div class="acc-body">
+        <div class="choice-grid" id="upscaler-choices">
+          <button type="button" class="choice" data-upscaler="off"><strong>OFF</strong><span>Game original</span></button>
+          <button type="button" class="choice" data-upscaler="fsr31"><strong>FSR 3.1.6</strong><span>Balanced</span></button>
+          <button type="button" class="choice" data-upscaler="fsr31_sharp"><strong id="lbl-up-fsr31_sharp">FSR 3.1.6 Sharp</strong><span id="sub-up-fsr31_sharp">High detail</span></button>
+          <button type="button" class="choice" data-upscaler="fsr4_full"><strong id="lbl-up-fsr4_full">FSR 4</strong><span id="sub-up-fsr4_full">Ultra &middot; BYO INT8</span></button>
+          <button type="button" class="choice" data-upscaler="pssr"><strong>PSSR</strong><span id="tag-up-pssr">PS5 Pro only</span></button>
+          <button type="button" class="choice" data-upscaler="dlss"><strong>DLSS (BYO)</strong><span>Preset E / K</span><em class="choice-sub" id="tag-up-dlss">BYO weights</em></button>
+        </div>
+
+        <div class="ml-panel hidden" id="dlss-preset-wrap">
+          <div class="row-between">
+            <strong class="small">DLSS (BYO) Preset</strong>
+            <span class="tag" id="dlss-pack-pill">BYO weights</span>
+          </div>
+          <div class="choice-grid choice-2 mt-sm" id="dlss-preset-choices">
+            <button type="button" class="choice" data-dlss-preset="dlss_e"><strong>Preset E &middot; CNN</strong><span>Base PS5 ~4&ndash;9 ms</span><em class="choice-sub" id="tag-dlss-e">BYO weights</em></button>
+            <button type="button" class="choice" data-dlss-preset="dlss_k"><strong>Preset K &middot; d4r Swin</strong><span>11-layer Transformer (4.13 MiB)</span><em class="choice-sub" id="tag-dlss-k">BYO weights</em></button>
+          </div>
+          <div class="ml-warn small hidden mt-sm" id="dlss-base-warn">
+            Base PS5: <code class="mono">dlss_k</code> runs ~18&ndash;24 ms @ 4K (~9&ndash;12 ms @ 1440p), ~471 MiB @ 4K. Falls back to <code class="mono">FSR 3.1.6</code> if DMEM is tight.
+          </div>
+          <div class="byo-cta hidden mt-sm" id="dlss-byo-cta">
+            <div class="small" id="dlss-missing-hint">Pack <code class="mono" id="dlss-missing-id">dlss_e</code> not uploaded yet. Generate locally:</div>
+            <code class="mono byo-cmd mt-sm" id="dlss-pack-cmd">python3 scripts/pack_dlss_byo.py --preset e --safetensors &lt;model.safetensors&gt; --out ./dlss_e</code>
+            <div class="small dim mt-sm hidden" id="dlss-d4r-dropin-note">
+              Or upload raw <code class="mono">d4r</code> files (<code class="mono">offsets.bin</code> + <code class="mono">weights.bin</code> + <code class="mono">lut.bin</code>) below or via FTP to <code class="mono">/data/prism5/backends/dlss_k/</code>.
+            </div>
+            <div class="mt-sm">
+              <button type="button" class="btn btn-primary btn-xs" id="btn-dlss-upload-jump">Upload Pack</button>
+            </div>
+          </div>
+          <div class="row-between mt-sm">
+            <div class="stat-strip mono byo-strip" id="dlss-status-strip">DLSS (BYO): Standby</div>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-dlss-manage-packs">Manage Packs</button>
+          </div>
+        </div>
+
+        <div class="ml-panel hidden" id="fsr4-byo-wrap">
+          <div class="row-between">
+            <strong class="small">FSR 4 INT8 (BYO Pack)</strong>
+            <span class="tag" id="fsr4-pack-pill">Built-in fallback</span>
+          </div>
+          <label class="toggle hidden" id="recon-row"><input type="checkbox" id="cfg-recon"><span>Reconstruction Resolution &middot; 1800p (test)</span><span class="toggle-note">Off = output size. 4K INT8 only. Disable sharpening, color grade and split view. Check active pack details.</span></label>
+          <label class="toggle hidden" id="int8-post-row"><input type="checkbox" id="cfg-int8-post"><span>Execution Mode &middot; Optimized</span><span class="toggle-note">Off = Standard. INT8 only. On = skip padded CT2D subpixel work when output width or height is not a multiple of 8 (e.g. 1366x768). Reset motion skip and padded-cell exits are always on.</span></label>
+          <div class="byo-cta hidden mt-sm" id="fsr4-byo-cta">
+            <div class="small">Pack your own <code class="mono">fsr4_model_v07_i8</code> weights locally into a single <code class="mono">129 KiB</code> <code class="mono">weights.bin</code>:</div>
+            <code class="mono byo-cmd mt-sm" id="fsr4-pack-cmd">python3 scripts/pack_fsr4_byo.py --fsr4-dir &lt;fsr4_model_v07_i8_quality&gt; --out ./fsr4_full</code>
+            <div class="small dim mt-sm">
+              Upload <code class="mono">weights.bin</code> below (auto-generates <code class="mono">manifest.ini</code>) &mdash; ~152 MiB @ 1440p, ~337 MiB @ 4K.
+            </div>
+            <div class="mt-sm">
+              <button type="button" class="btn btn-primary btn-xs" id="btn-fsr4-upload-jump">Upload FSR 4 INT8 (129 KiB)</button>
+            </div>
+          </div>
+          <div class="row-between mt-sm">
+            <div class="stat-strip mono byo-strip" id="fsr4-status-strip">Built-in FSR 4 Ultra active</div>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-fsr4-manage-packs">Manage Packs</button>
+          </div>
+        </div>
+
+        <div class="ml-panel hidden" id="custom-backend-wrap">
+          <div class="row-between">
+            <label for="cfg-custom-backend">BYO Pack ID (<code class="mono">/data/prism5/backends/&lt;id&gt;/</code>)</label>
+            <span class="tag mono" id="ml-fp16-pill">FP16: --</span>
+          </div>
+          <div class="seg-wrap mt-sm" id="ml-preset-chips">
+            <button type="button" class="seg-btn" data-ml-id="fsr4_full">fsr4_full &middot; FSR 4 INT8</button>
+            <button type="button" class="seg-btn" data-ml-id="dlss_e">dlss_e &middot; CNN</button>
+            <button type="button" class="seg-btn" data-ml-id="dlss_k">dlss_k &middot; d4r Swin</button>
+          </div>
+          <input type="text" id="cfg-custom-backend" maxlength="63" placeholder="fsr4_full, dlss_e, dlss_k">
+          <div class="ml-warn small hidden mt-sm" id="custom-ml-base-warn">
+            Base PS5: <code class="mono">dlss_k</code> takes ~18&ndash;24 ms @ 4K (~9&ndash;12 ms @ 1440p).
+          </div>
+          <div class="stat-strip mono mt-sm" id="custom-ml-status-strip">BYO Pack: Standby</div>
+          <div class="ml-mgr mt-sm" id="byo-packs">
+            <div class="row-between">
+              <strong class="small">Installed Packs</strong>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-reload-backends">Refresh</button>
+            </div>
+            <div class="ml-pack-list mt-sm" id="ml-packs-list">
+              <div class="dim small">Loading packs...</div>
+            </div>
+            <div class="ml-upload-box mt-sm">
+              <label for="ml-upload-id">Upload (<code class="mono">manifest.ini</code>, <code class="mono">offsets.bin</code>, <code class="mono">weights.bin</code>, <code class="mono">lut.bin</code>, <code class="mono">*.spv</code>)</label>
+              <div class="ml-upload-row mt-sm">
+                <input type="text" id="ml-upload-id" maxlength="48" class="mono" placeholder="Pack ID (e.g. fsr4_full)">
+                <label class="btn btn-primary btn-xs file-btn">Choose &amp; Upload<input type="file" id="ml-upload-files" multiple accept=".ini,.bin,.spv"></label>
+              </div>
+              <div class="stat-strip mono mt-sm hidden" id="ml-upload-status"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sub-block" id="quality-wrap">
+          <div class="row-between">
+            <span class="small dim">DRS Quality Preset</span>
+            <span class="mono small dim" id="val-quality-cur">Quality</span>
+          </div>
+          <p class="small dim" id="quality-live"></p>
+          <p class="small dim" id="quality-help">Checking game resolution controls...</p>
+          <div class="seg-wrap mt-sm" id="quality-choices">
+            <button type="button" class="seg-btn" data-quality="native_aa">Native AA</button>
+            <button type="button" class="seg-btn" data-quality="ultra_quality">Ultra Q</button>
+            <button type="button" class="seg-btn" data-quality="quality">Quality</button>
+            <button type="button" class="seg-btn" data-quality="balanced">Balanced</button>
+            <button type="button" class="seg-btn" data-quality="performance">Perf</button>
+            <button type="button" class="seg-btn" data-quality="ultra_perf">Ultra Perf</button>
+            <button type="button" class="seg-btn" data-quality="custom_drs">Custom DRS</button>
+          </div>
+        </div>
+
+        <div class="sub-block grid-2">
+          <div>
+            <div class="toggles">
+              <label class="toggle"><input type="checkbox" id="cfg-rcas-enabled"><span>RCAS Sharpening</span></label>
+              <label class="toggle"><input type="checkbox" id="cfg-color-grade"><span>Color Grading</span></label>
+            </div>
+            <div class="slider-field">
+              <div class="row-between">
+                <label for="cfg-rcas-sharp">Sharpness</label>
+                <span class="mono small" id="val-rcas-sharp">0.35</span>
+              </div>
+              <input type="range" id="cfg-rcas-sharp" min="0" max="1" step="0.01" value="0.35">
+            </div>
+          </div>
+          <div class="split-field">
+            <div class="row-between">
+              <label for="cfg-split-compare" class="small"><strong>Split-Screen Compare</strong></label>
+              <div class="inline-ctrl">
+                <span class="mono small" id="val-split-compare">OFF</span>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-split-off">OFF</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-split-50">50%</button>
+              </div>
+            </div>
+            <input type="range" id="cfg-split-compare" min="0" max="99" step="1" value="0">
+            <div class="small dim">Left = original, Right = upscaled.</div>
+          </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- 2. FRAME GENERATION -->
+    <details class="acc" id="acc-fg" open>
+      <summary>
+        <span class="acc-left"><span class="acc-title">Frame Generation</span></span>
+        <span class="acc-meta mono" id="sum-fg">OFF</span>
+      </summary>
+      <div class="acc-body">
+        <div class="choice-grid choice-2" id="fg-choices">
+          <button type="button" class="choice" data-fg="off"><strong>OFF</strong><span>Native pacing</span></button>
+          <button type="button" class="choice" data-fg="fsr3_fg"><strong>FSR 3.1 FG</strong><span>Optical flow</span></button>
+          <button type="button" class="choice hidden" data-fg="motion" hidden><strong>MOTION</strong><span>MV + depth</span></button>
+          <button type="button" class="choice" data-fg="lsfg4"><strong>LSFG 4</strong><span>Verified 4K pack</span></button>
+        </div>
+
+        <div class="row-between mt">
+          <span class="small dim">Multiplier</span>
+          <div class="seg" id="fg-mult-choices">
+            <button type="button" class="seg-btn" data-mult="2">2x</button>
+            <button type="button" class="seg-btn" data-mult="3" id="btn-mult-x3">3x</button>
+          </div>
+        </div>
+
+        <div class="toggles mt-sm">
+          <label class="toggle" id="fg-lag-row"><input type="checkbox" id="cfg-antilag"><span>Anti-Lag</span><span class="toggle-note">pace generated frames</span></label>
+          <label class="toggle" id="fg-hud-row"><input type="checkbox" id="cfg-hud"><span>HUD Protection</span><span class="toggle-note" id="cfg-hud-note">keep static details stable</span></label>
+          <label class="toggle hidden" id="fg-adaptive-row"><input type="checkbox" id="cfg-adaptive"><span>Adaptive FG (test)</span><span class="toggle-note">FSR FG at 120 Hz, starts at 2x. Turn off to restore manual selection.</span></label>
+          <label class="toggle hidden" id="fg-lag-test-row"><input type="checkbox" id="cfg-low-latency"><span>Low Latency</span><span class="toggle-note">FSR FG only, skip late generated frames sooner</span></label>
+          <label class="toggle hidden" id="gta-hud-row"><input type="checkbox" id="cfg-gta-hud"><span>Enhanced HUD</span><span class="toggle-note">GTA VI Base and Pro, reticle and subtitles</span></label>
+          <label class="toggle"><input type="checkbox" id="cfg-force-120hz"><span>Force 120 Hz</span><span class="toggle-note">relaunch game to revert to 60 Hz</span></label>
+        </div>
+
+        <div class="stat-strip warn mono mt-sm hidden" id="fg-lsfg-hud-note">LSFG 4: HUD Protection is not supported by the verified graph pack. The saved HUD Protection setting is preserved for other generators.</div>
+        <div class="stat-strip mono mt-sm" id="fg-pacer-strip">HDMI Scanout: standby</div>
+      </div>
+    </details>
+
+    <!-- 3. DYNAMIC RESOLUTION (AUTO-HIDDEN UNLESS GAME HAS LIVE DRS) -->
+    <details class="acc hidden" id="acc-drs">
+      <summary>
+        <span class="acc-left"><span class="acc-title">Dynamic Resolution (DRS)</span></span>
+        <span class="acc-meta mono" id="sum-drs">Off</span>
+      </summary>
+      <div class="acc-body">
+        <div class="row-between mt-sm">
+          <label class="toggle"><input type="checkbox" id="cfg-drs-override"><span>DRS Override</span></label>
+          <span class="mono small dim" id="drs-live-label">Not active on current game</span>
+        </div>
+        <div class="slider-field">
+          <div class="row-between">
+            <label for="cfg-render-scale">ScreenPercentage (33%&ndash;100%)</label>
+            <div class="inline-ctrl">
+              <span class="mono small" id="val-render-scale">Auto</span>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-drs-auto">Auto</button>
+              <button type="button" class="btn btn-primary btn-xs" id="btn-drs-apply">Apply DRS</button>
+            </div>
+          </div>
+          <input type="range" id="cfg-render-scale" min="33" max="100" step="1" value="67">
+        </div>
+        <div class="grid-2-tight">
+          <div class="slider-field">
+            <div class="row-between"><label for="cfg-drs-min">Min %</label><span class="mono small" id="val-drs-min">50%</span></div>
+            <input type="range" id="cfg-drs-min" min="25" max="100" step="1" value="50">
+          </div>
+          <div class="slider-field">
+            <div class="row-between"><label for="cfg-drs-max">Max %</label><span class="mono small" id="val-drs-max">75%</span></div>
+            <input type="range" id="cfg-drs-max" min="25" max="100" step="1" value="75">
+          </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- 4. DIAGNOSTICS & LOGS -->
+    <details class="acc" id="acc-performance">
+      <summary>
+        <span class="acc-left"><span class="acc-title">Performance Manager</span></span>
+        <span class="acc-meta mono" id="pm-summary">Manual</span>
+      </summary>
+      <div class="acc-body">
+        <label class="toggle"><input type="checkbox" id="pm-enable"><span>Budget alerts</span><span class="toggle-note">this game and tab only</span></label>
+        <div class="grid-2 mt-sm hidden" id="pm-controls">
+          <label class="small">Target real FPS <input id="pm-target" type="number" min="15" max="120" value="30" list="pm-targets"></label>
+          <datalist id="pm-targets"><option value="30"></option><option value="40"></option><option value="60"></option></datalist>
+          <label class="small">Upscaler GPU budget (ms) <input id="pm-budget" type="number" min="0" max="100" step="0.1" value="0"></label>
+        </div>
+        <p class="small dim">Alerts only. Zero disables the GPU limit. Quality, FG and HDMI stay manual.</p>
+        <p class="small" id="pm-alert" role="status"></p>
+        <div class="stat-strip mono" id="pm-active"></div>
+        <div class="stat-strip mono mt-sm" id="pm-intervals"></div>
+        <div class="stat-strip mono mt-sm" id="pm-gpu"></div>
+        <div class="stat-strip mono mt-sm" id="pm-events"></div>
+        <p class="small dim">Up to 63 sampled frame intervals. 1% low is estimated from p99. Missing samples and partial capture cannot establish latency. GPU times are last available totals.</p>
+      </div>
+    </details>
+
+    <details class="acc" id="acc-diag">
+      <summary>
+        <span class="acc-left"><span class="acc-title">Diagnostics &amp; Logs</span></span>
+        <span class="acc-meta mono" id="sum-diag">Logs &middot; Advanced &middot; Probe</span>
+      </summary>
+      <div class="acc-body">
+        <div class="diag-bar">
+          <div class="diag-lvl">
+            <label for="cfg-log-level">Log Level</label>
+            <select id="cfg-log-level">
+              <option value="error">ERROR</option>
+              <option value="warn">WARN</option>
+              <option value="info" selected>INFO</option>
+              <option value="debug">DEBUG</option>
+            </select>
+          </div>
+          <span class="mono small dim" id="patch-strip">Patches: 0 applied &middot; 0 skipped</span>
+        </div>
+
+        <div class="row-between mt-sm">
+          <div class="seg" id="log-filters">
+            <button type="button" class="seg-btn active" data-lvl="ALL">All</button>
+            <button type="button" class="seg-btn" data-lvl="[INFO]">Info</button>
+            <button type="button" class="seg-btn" data-lvl="[WARN]">Warn</button>
+            <button type="button" class="seg-btn" data-lvl="[ERROR]">Error</button>
+          </div>
+          <div class="inline-ctrl">
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-log-pause">Pause</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-log-copy">Copy</button>
+            <a class="btn btn-ghost btn-xs" href="/api/report" download="prism5-report.json">Download Report</a>
+          </div>
+        </div>
+        <pre class="log-box mono" id="log-output">Open this section to load logs.</pre>
+
+        <details class="acc-sub sub-acc" id="acc-advanced">
+          <summary>
+            <span class="acc-left"><span>Advanced / Dev</span></span>
+            <span class="acc-meta mono" id="sum-adv">MV 1.0 / 1.0</span>
+          </summary>
+          <div class="acc-sub-body">
+            <div class="row-between">
+              <label class="toggle"><input type="checkbox" id="cfg-skip-orig"><span>Skip Native Upscaler (Extra FPS)</span></label>
+              <span class="mono small dim" id="pm4-skip-label">PM4: 0 blks</span>
+            </div>
+            <div class="sub-block grid-2">
+              <div>
+                <div class="toggles">
+                  <label class="toggle"><input type="checkbox" id="cfg-jitter-x"><span>Jitter Flip X</span></label>
+                  <label class="toggle"><input type="checkbox" id="cfg-jitter-y"><span>Jitter Flip Y</span></label>
+                  <label class="toggle"><input type="checkbox" id="cfg-depth-inv"><span>Depth Inverted (Reversed-Z)</span></label>
+                  <label class="toggle"><input type="checkbox" id="cfg-mv-jit"><span>MV Jittered</span></label>
+                  <label class="toggle"><input type="checkbox" id="cfg-mv-disp"><span>MV Display Resolution</span></label>
+                </div>
+                <div class="grid-2-tight mt-sm">
+                  <div class="field">
+                    <label for="cfg-mv-x">MV Scale X</label>
+                    <input type="number" id="cfg-mv-x" min="-4" max="4" step="0.1" value="1.0">
+                  </div>
+                  <div class="field">
+                    <label for="cfg-mv-y">MV Scale Y</label>
+                    <input type="number" id="cfg-mv-y" min="-4" max="4" step="0.1" value="1.0">
+                  </div>
+                </div>
+              </div>
+              <div>
+                <div class="field">
+                  <label for="cfg-exposure-mode">Exposure Mode</label>
+                  <select id="cfg-exposure-mode">
+                    <option value="auto_smooth">Auto Smooth</option>
+                    <option value="auto_step">Auto Step</option>
+                    <option value="game">Game Supplied</option>
+                    <option value="fixed">Fixed Bias</option>
+                  </select>
+                </div>
+                <div class="slider-field">
+                  <div class="row-between"><label for="cfg-exposure-bias">Exposure Bias</label><span class="mono small" id="val-exposure-bias">1.00</span></div>
+                  <input type="range" id="cfg-exposure-bias" min="0.05" max="16" step="0.05" value="1.0">
+                </div>
+                <div class="slider-field">
+                  <div class="row-between"><label for="cfg-reactive-scale">Reactive Scale</label><span class="mono small" id="val-reactive-scale">1.00</span></div>
+                  <input type="range" id="cfg-reactive-scale" min="0" max="2" step="0.05" value="1.0">
+                </div>
+                <div class="slider-field">
+                  <div class="row-between"><label for="cfg-mip-bias">Mip LOD Bias</label><span class="mono small" id="val-mip-bias">0.00</span></div>
+                  <span class="toggle-note" id="mip-bias-status">Requires a supported Unreal Engine game.</span>
+                  <input disabled type="range" id="cfg-mip-bias" min="-4" max="4" step="0.1" value="0.0">
+                </div>
+              </div>
+            </div>
+            <div class="mt">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-history">Reset History</button>
+            </div>
+          </div>
+        </details>
+
+        <details class="acc-sub sub-acc" id="acc-graphs">
+          <summary>
+            <span class="acc-left"><span>Telemetry Graphs</span></span>
+            <span class="acc-meta mono" id="graph-sample-pill">0 / 60</span>
+          </summary>
+          <div class="acc-sub-body">
+            <div class="row-between">
+              <span class="small dim">60-sample rolling history</span>
+              <div class="inline-ctrl">
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-graph-pause">Pause</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-graph-clear">Clear</button>
+              </div>
+            </div>
+            <div class="grid-2 mt-sm">
+              <div class="chart-box">
+                <div class="row-between chart-head">
+                  <strong class="small">Frame Rate (FPS)</strong>
+                  <div class="chart-legend small">
+                    <span class="lg-item"><i class="lg-dot lg-terracotta"></i>Real</span>
+                    <span class="lg-item"><i class="lg-dot lg-sage"></i>Total</span>
+                  </div>
+                </div>
+                <div class="canvas-wrap"><canvas id="canvas-fps" height="144" aria-label="Real and Total FPS history"></canvas></div>
+                <div class="chart-stats mono small dim" id="fps-graph-stats">Real: -- &middot; Total: --</div>
+              </div>
+              <div class="chart-box">
+                <div class="row-between chart-head">
+                  <strong class="small">Timing (ms)</strong>
+                  <div class="chart-legend small">
+                    <span class="lg-item"><i class="lg-dot lg-sand"></i>Frame</span>
+                    <span class="lg-item"><i class="lg-dot lg-stone"></i>Upscaler</span>
+                    <span class="lg-item"><i class="lg-dot lg-crimson"></i>FG</span>
+                  </div>
+                </div>
+                <div class="canvas-wrap"><canvas id="canvas-ms" height="144" aria-label="Frame, Upscaler, and FG GPU timing"></canvas></div>
+                <div class="chart-stats mono small dim" id="ms-graph-stats">Frame: -- &middot; Up: -- &middot; FG: --</div>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="acc-sub sub-acc" id="acc-probe">
+          <summary>
+            <span class="acc-left"><span>Auto-Probe &amp; Profiles</span></span>
+            <span class="acc-meta mono" id="probe-status-pill">idle</span>
+          </summary>
+          <div class="acc-sub-body">
+            <div class="sub-head">
+              <h3>DCB / T# Frame Probe</h3>
+              <button type="button" class="btn btn-primary btn-xs" id="btn-run-probe">Run Frame Probe</button>
+            </div>
+            <div class="probe-stats" id="probe-summary-grid">
+              <div class="mini-stat"><span>Submits</span><strong class="mono" id="prb-submits">0</strong></div>
+              <div class="mini-stat"><span>Dispatches</span><strong class="mono" id="prb-dispatches">0</strong></div>
+              <div class="mini-stat"><span>Tables</span><strong class="mono" id="prb-tables">0</strong></div>
+              <div class="mini-stat"><span>Tech</span><strong class="mono" id="prb-tech">--</strong></div>
+              <div class="mini-stat"><span>Adapter</span><strong class="mono" id="prb-adapter">--</strong></div>
+            </div>
+            <div class="probe-msg mono small mt-sm hidden" id="probe-summary-text"></div>
+            <div class="table-wrap mt-sm">
+              <table class="tbl">
+                <thead>
+                  <tr><th>Role</th><th>Resolution</th><th>Format</th><th>Base Addr</th><th>Uses</th><th>Conf</th></tr>
+                </thead>
+                <tbody id="probe-tbody">
+                  <tr><td colspan="6" class="dim">No probe captured yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="mt-sm hidden" id="probe-ini-wrap">
+              <div class="row-between">
+                <strong class="small">Starter Profile (.ini)</strong>
+                <div class="inline-ctrl">
+                  <button type="button" class="btn btn-primary btn-xs" id="btn-probe-save-direct">Save Probe Profile</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-probe-to-editor">Open in Editor</button>
+                </div>
+              </div>
+              <pre class="code-box mono" id="probe-ini-pre"></pre>
+            </div>
+
+            <div class="sub-block">
+              <div class="sub-head">
+                <h3>Profiles (<code class="mono small" id="profiles-dir-label">/data/prism5/profiles/</code>)</h3>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-reload-profiles">Reload</button>
+              </div>
+              <div class="grid-2">
+                <div class="table-wrap">
+                  <table class="tbl">
+                    <thead><tr><th>Title / ID</th><th>Adapter</th><th>Source</th><th>Actions</th></tr></thead>
+                    <tbody id="profiles-tbody">
+                      <tr><td colspan="4" class="dim">Loading profiles...</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div>
+                  <div class="row-between">
+                    <strong class="small">Custom Override (.ini)</strong>
+                    <label class="btn btn-ghost btn-xs file-btn">Load .ini<input type="file" id="profile-file-input" accept=".ini,.txt,.toml"></label>
+                  </div>
+                  <div class="field mt-sm">
+                    <label for="prof-title-id">TitleID</label>
+                    <input type="text" id="prof-title-id" maxlength="32" placeholder="PPSA00000" class="mono">
+                  </div>
+                  <div class="field mt-sm">
+                    <label for="prof-content">INI Content</label>
+                    <textarea id="prof-content" rows="8" class="mono" spellcheck="false" placeholder="[profile]&#10;id = custom_game&#10;title_ids = PPSA00000"></textarea>
+                  </div>
+                  <div class="action-right mt-sm">
+                    <button type="button" class="btn btn-ghost btn-xs" id="btn-prof-clear">Clear</button>
+                    <button type="button" class="btn btn-primary btn-xs" id="btn-prof-save">Save Profile</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </details>
+      </div>
+    </details>
+  </main>
+
+  <div class="sticky-bar" role="region" aria-label="Save Controls">
+    <span class="dirty-state" id="dirty-state">
+      <i class="dirty-dot" aria-hidden="true"></i>
+      <span id="dirty-indicator">Synced</span>
+    </span>
+    <div class="action-right">
+      <button type="button" class="btn btn-ghost btn-sm" id="btn-reload-cfg">Revert</button>
+      <button type="button" class="btn btn-primary btn-sm" id="btn-apply-cfg">Apply</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>

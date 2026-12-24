@@ -1,0 +1,68 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 countervolts and the d4r contributors
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Preset K (countervolts/d4r) Per-Token Feature Extraction (BB213).
+// Extracts the 4-channel normalized recurrent token feature from the 40-ch
+// dec0 head buffer (mean of channels 3..7 per sub-block, L2-normalized with +1).
+// Workgroup: 8x8 on (tok_w x tok_h), 0 B LDS, 0 private arrays, 1 SSBO,
+// 1 storage image, 0 subgroup ops, 0 OpIsNan/OpIsInf/tanh.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer ActA { uint data[]; } buf_a;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_feat_cur;
+
+layout(push_constant) uniform D4rkStagePush {
+    uint  tok_w;
+    uint  tok_h;
+    uint  buf_off; // head_off in buf_a
+    uint  lut_word_off;
+    uint  lut_table_count;
+    uint  flags;
+    float sharpness;
+    uint  pad0;
+    uint  pad1;
+    uint  pad2;
+    uint  pad3;
+    uint  pad4;
+    uint  pad5;
+    uint  pad6;
+    uint  pad7;
+    uint  pad8;
+} pc;
+
+float sub_mean(uint base_w) {
+    // Sub-block channels 3..7 live in words [1].y, [2].xy, [3].xy
+    float a3  = unpackHalf2x16(buf_a.data[base_w + 1u]).y;
+    vec2  a45 = unpackHalf2x16(buf_a.data[base_w + 2u]);
+    vec2  a67 = unpackHalf2x16(buf_a.data[base_w + 3u]);
+    return 0.2 * (a3 + a45.x + a45.y + a67.x + a67.y);
+}
+
+void main() {
+    const ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    const int   tw  = int(pc.tok_w);
+    const int   th  = int(pc.tok_h);
+    if (pix.x >= tw || pix.y >= th || tw <= 0 || th <= 0) {
+        return;
+    }
+
+    const uint tb = pc.buf_off + uint(pix.y * tw + pix.x) * 20u;
+    vec4 ms = vec4(0.0);
+    if (tb + 19u < uint(buf_a.data.length())) {
+        ms = vec4(sub_mean(tb + 0u),
+                  sub_mean(tb + 5u),
+                  sub_mean(tb + 10u),
+                  sub_mean(tb + 15u));
+    }
+
+    float norm = fma(ms.x, ms.x, ms.y * ms.y);
+    norm = fma(ms.z, ms.z, norm);
+    norm = fma(ms.w, ms.w, norm);
+    norm += 1.0;
+    vec4 feat = ms * inversesqrt(max(norm, 1.0));
+    feat = clamp(feat, vec4(-65504.0), vec4(65504.0));
+    imageStore(u_feat_cur, pix, feat);
+}

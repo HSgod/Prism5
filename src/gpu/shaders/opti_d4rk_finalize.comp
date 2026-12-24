@@ -1,0 +1,131 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 countervolts and the d4r contributors
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Preset K (countervolts/d4r) Finalize Output Stage (Vulkan 1.1 / PS5 libps5vk).
+// Expands compressed YCoCg from u_hist_cur via exact d4r expandK(Nm) / expo ->
+// linear RGB, preserves output alpha, and honors live Split-Screen Compare.
+// Workgroup: 8x8, 0 B LDS, 0 private arrays, 2 raw views, 1 storage image,
+// 0 SSBOs, 0 subgroup ops, 0 OpIsNan/OpIsInf/tanh, 0 textureSize/imageSize.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D t_hist_cur;
+layout(set = 0, binding = 1) uniform texture2D t_color;
+layout(set = 0, binding = 2) uniform texture2D t_exp;
+
+layout(set = 0, binding = 3, std140) uniform OptiUpscaleConstants {
+    vec2  inv_size;
+    vec2  scale;
+    vec2  inv_scale;
+    vec2  jitter;
+    vec2  mv_scale;
+    vec2  tex_size;
+    vec2  max_render_size;
+    vec2  mv_jitter_cancel;
+    uint  width;
+    uint  height;
+    uint  reset;
+    uint  width_lr;
+    uint  height_lr;
+    float pre_exposure;
+    float prev_pre_exposure;
+    uint  rcas_flags;
+    float rcas_sharpness;
+    uint  grade_packed;
+    uint  build_tag;
+    uint  exp_step_mode;
+    uint  prep_wh;
+    float reactive_scale;
+    uint  fsr_flags;
+    uint  reserved_fsr;
+} ubo;
+
+layout(set = 0, binding = 4, rgba16f) uniform image2D rw_output;
+
+float expand_k(float v) {
+    float thr = uintBitsToFloat(0x3F7FBE88u);
+    if (v < thr) {
+        return 1.0 / max(1.0 - v, 1e-6);
+    }
+    float y = (v + uintBitsToFloat(0x3C4FAE29u)) * 9.0;
+    float ex = exp2(min(y * uintBitsToFloat(0x3FB8AA3Bu), 20.0));
+    return (ex - 1.0) / max(9.0 * v, 1e-6);
+}
+
+vec3 safe_rgb(vec3 c) {
+    float r = (c.r >= 0.0 && c.r <= 64000.0) ? c.r : (c.r > 64000.0 ? 64000.0 : 0.0);
+    float g = (c.g >= 0.0 && c.g <= 64000.0) ? c.g : (c.g > 64000.0 ? 64000.0 : 0.0);
+    float b = (c.b >= 0.0 && c.b <= 64000.0) ? c.b : (c.b > 64000.0 ? 64000.0 : 0.0);
+    return vec3(r, g, b);
+}
+
+vec3 sample_color_bilinear_lr(vec2 lr_pos, ivec2 lr_hi) {
+    vec2  f  = lr_pos - 0.5;
+    ivec2 p0 = clamp(ivec2(floor(f)), ivec2(0), lr_hi);
+    ivec2 p1 = clamp(p0 + ivec2(1, 1), ivec2(0), lr_hi);
+    vec2  a  = clamp(f - floor(f), vec2(0.0), vec2(1.0));
+    vec3 c00 = safe_rgb(texelFetch(t_color, p0, 0).rgb);
+    vec3 c10 = safe_rgb(texelFetch(t_color, ivec2(p1.x, p0.y), 0).rgb);
+    vec3 c01 = safe_rgb(texelFetch(t_color, ivec2(p0.x, p1.y), 0).rgb);
+    vec3 c11 = safe_rgb(texelFetch(t_color, p1, 0).rgb);
+    return mix(mix(c00, c10, a.x), mix(c01, c11, a.x), a.y);
+}
+
+void main() {
+    const ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    const int   ow  = int(ubo.width);
+    const int   oh  = int(ubo.height);
+    if (pix.x >= ow || pix.y >= oh || ow <= 0 || oh <= 0) {
+        return;
+    }
+
+    const bool preserve_a = (ubo.rcas_flags & 2u) != 0u;
+    const uint split_pct  = (ubo.rcas_flags >> 8u) & 0xFFu;
+    const int  split_x    = (split_pct > 0u && split_pct < 100u)
+                                ? clamp(int((ubo.width * split_pct) / 100u), 1, max(ow - 2, 1))
+                                : -1;
+    if (split_x >= 0) {
+        if (pix.x < split_x) {
+            if ((ubo.rcas_flags & 8u) != 0u && ubo.width_lr > 0u && ubo.height_lr > 0u) {
+                const float out_a = preserve_a ? imageLoad(rw_output, pix).a : 1.0;
+                const ivec2 lr_hi = ivec2(int(ubo.width_lr) - 1, int(ubo.height_lr) - 1);
+                const vec3  orig  = sample_color_bilinear_lr((vec2(pix) + 0.5) * ubo.inv_scale, lr_hi);
+                imageStore(rw_output, pix, vec4(orig, out_a));
+            }
+            return;
+        }
+        if (pix.x == split_x || pix.x == split_x + 1) {
+            const float div_a = preserve_a ? imageLoad(rw_output, pix).a : 1.0;
+            const float exp_s = (ubo.pre_exposure > 1.0 && ubo.pre_exposure <= 65504.0)
+                                    ? min(ubo.pre_exposure, 16.0)
+                                    : 1.0;
+            imageStore(rw_output, pix, vec4(vec3(2.0 * exp_s), div_a));
+            return;
+        }
+    }
+
+    const bool use_auto_exp = (ubo.fsr_flags & 2u) != 0u;
+    float expo = 1.0;
+    if (use_auto_exp) {
+        float ev = texelFetch(t_exp, ivec2(0, 0), 0).r;
+        if (ev > 1e-4 && ev <= 4096.0) {
+            expo = ev;
+        }
+    } else if (ubo.pre_exposure > 1e-4 && ubo.pre_exposure <= 4096.0) {
+        expo = ubo.pre_exposure;
+    }
+
+    const vec3  h_ycc = texelFetch(t_hist_cur, pix, 0).rgb;
+    const float Nm    = clamp(h_ycc.x, 0.0, 0.9999);
+    const vec3  yg    = h_ycc * expand_k(Nm);
+    const vec3  ycc   = yg * (1.0 / expo);
+    const vec3  rgb   = safe_rgb(vec3((ycc.x + ycc.y) - ycc.z,
+                                      ycc.z + ycc.x,
+                                      (ycc.x - ycc.y) - ycc.z));
+
+    const float out_a = preserve_a ? imageLoad(rw_output, pix).a : 1.0;
+    imageStore(rw_output, pix, vec4(rgb, out_a));
+}

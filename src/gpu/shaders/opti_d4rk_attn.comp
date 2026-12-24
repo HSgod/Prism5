@@ -1,0 +1,242 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 countervolts and the d4r contributors
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Preset K (countervolts/d4r) 8x8-Window Multi-Head Attention + RMSNorm
+// (Vulkan 1.1 / PS5 libps5vk zero-spill rewrite).
+// 1 workgroup = 64 threads (1 8x8 window x 1 head gz = h).
+//   - Exact d4r RMSNorm: x0 * inversesqrt(max(sum(x0^2), 1e-12)) (NOT LayerNorm)
+//   - POSATTN=1 fast path on enc0/enc1/dec0 skips Q, K, and softmax_exp completely
+//   - Exact d4r polynomial softmax_exp (FP16 constants via unpackHalf2x16)
+//   - Strictly 14 KiB LDS (s_v 4K + s_k 4K + s_q 4K + s_w 2K), ZERO private arrays,
+//     named vec4 o0..o7 (~44 VGPRs), 0 subgroup ops, 0 OpIsNan/OpIsInf/tanh,
+//     100% workgroup-uniform barrier().
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer ActA { uint data[]; } buf_a;
+layout(set = 0, binding = 1, std430) readonly buffer Weights { uint data[]; } buf_w;
+layout(set = 0, binding = 2, std430) writeonly buffer ActB { uint data[]; } buf_b;
+
+layout(push_constant) uniform D4rkNetPush {
+    uint layer_idx;
+    uint mode;             // 1 = POSATTN fast path, 0 = full QKV softmax attention
+    uint offsets_word_off;
+    uint w;
+    uint h;
+    int  sx;
+    int  sy;
+    uint c_dim;
+    uint heads;
+    uint x_dim;
+    uint src_off;
+    uint dst_off;
+    uint skip_off;
+    uint ao_off;
+    uint y_off;
+    uint active_wh;
+} pc;
+
+shared uint s_v[64u * 16u]; // 4096 B
+shared uint s_k[64u * 16u]; // 4096 B
+shared uint s_q[64u * 16u]; // 4096 B
+shared uint s_w[64u * 8u];  // 2048 B -> Total = 14336 B (14 KiB <= 16 KiB)
+
+uint layer_off_f16(uint slot) {
+    return buf_w.data[pc.offsets_word_off + pc.layer_idx * 108u + slot];
+}
+
+int mirror_coord(int v, int n) {
+    int a = abs(v);
+    int b = max(2 * n - 2 - a, 0);
+    return min(a, b);
+}
+
+vec2 clamp_f16(vec2 v) {
+    float x = (v.x >= -65504.0 && v.x <= 65504.0) ? v.x : (v.x > 65504.0 ? 65504.0 : (v.x < -65504.0 ? -65504.0 : 0.0));
+    float y = (v.y >= -65504.0 && v.y <= 65504.0) ? v.y : (v.y > 65504.0 ? 65504.0 : (v.y < -65504.0 ? -65504.0 : 0.0));
+    return vec2(x, y);
+}
+
+float d2(uint a_pk, uint w_pk, float acc) {
+    vec2 a = unpackHalf2x16(a_pk);
+    vec2 w = unpackHalf2x16(w_pk);
+    return fma(a.x, w.x, fma(a.y, w.y, acc));
+}
+
+// Exact d4r softmax_exp polynomial (FP16 constants: 0xCD69, 0x4D69, 0x91D5, 0xC50D)
+vec2 softmax_exp_v2(vec2 s) {
+    vec2 lim = unpackHalf2x16(0x4D69CD69u); // (-21.640625, +21.640625)
+    vec2 c2  = unpackHalf2x16(0xC50D91D5u); // (-0.0007119, -5.05078125)
+    vec2 s16 = unpackHalf2x16(packHalf2x16(clamp_f16(s)));
+    vec2 t   = clamp(s16, vec2(lim.x), vec2(lim.y));
+    vec2 v   = fma(t * t, vec2(c2.x), vec2(1.0));
+    vec2 ex  = exp2(fma(t, v, vec2(c2.y)));
+    return unpackHalf2x16(packHalf2x16(clamp_f16(ex)));
+}
+
+void main() {
+    const uint t    = gl_LocalInvocationID.x; // 0..63
+    const uint head = gl_WorkGroupID.z;
+    const uint C    = pc.c_dim;
+    const uint HC   = C >> 1u;
+    const int  W    = int(pc.w);
+    const int  Hh   = int(pc.h);
+    const int  X0   = 8 * int(gl_WorkGroupID.x) - pc.sx;
+    const int  Y0   = 8 * int(gl_WorkGroupID.y) - pc.sy;
+    const int  tx   = X0 + int(t & 7u);
+    const int  ty   = Y0 + int(t >> 3u);
+    const bool inside = (tx >= 0 && tx < W && ty >= 0 && ty < Hh && head < pc.heads);
+
+    const uint src_tok  = uint(mirror_coord(ty, Hh) * W + mirror_coord(tx, W));
+    const uint src_base = pc.src_off + src_tok * HC;
+
+    // 1. Exact d4r RMSNorm scalar factor: rs = f16(inversesqrt(max(f16(sum(x0^2)), 1e-12)))
+    float s2 = 0.0;
+    for (uint d = 0u; d < HC; ++d) {
+        vec2 f = unpackHalf2x16(buf_a.data[src_base + d]);
+        s2 = fma(f.x, f.x, fma(f.y, f.y, s2));
+    }
+    const float rs = unpackHalf2x16(packHalf2x16(vec2(inversesqrt(max(s2, 1e-12))))).x;
+
+    // 2. Project V -> s_v (and Q -> s_q, K -> s_k when !POSATTN)
+    const uint wq_base = layer_off_f16(4u + 5u * head) >> 1u;
+    const uint wk_base = layer_off_f16(5u + 5u * head) >> 1u;
+    const uint wv_base = layer_off_f16(6u + 5u * head) >> 1u;
+    const uint otab_w  = layer_off_f16(7u + 5u * head) >> 1u;
+
+    for (uint dp = 0u; dp < 16u; ++dp) {
+        const uint oc0 = dp * 2u;
+        float v0 = 0.0;
+        float v1 = 0.0;
+        for (uint kp = 0u; kp < HC; ++kp) {
+            uint x_pk = packHalf2x16(clamp_f16(unpackHalf2x16(buf_a.data[src_base + kp]) * rs));
+            v0 = d2(x_pk, buf_w.data[wv_base + kp * 32u + oc0], v0);
+            v1 = d2(x_pk, buf_w.data[wv_base + kp * 32u + oc0 + 1u], v1);
+        }
+        s_v[t * 16u + dp] = packHalf2x16(clamp_f16(vec2(v0, v1)));
+    }
+
+    if (pc.mode == 0u) {
+        for (uint dp = 0u; dp < 16u; ++dp) {
+            const uint oc0 = dp * 2u;
+            float q0 = 0.0;
+            float q1 = 0.0;
+            float k0 = 0.0;
+            float k1 = 0.0;
+            for (uint kp = 0u; kp < HC; ++kp) {
+                uint x_pk = packHalf2x16(clamp_f16(unpackHalf2x16(buf_a.data[src_base + kp]) * rs));
+                q0 = d2(x_pk, buf_w.data[wq_base + kp * 32u + oc0], q0);
+                q1 = d2(x_pk, buf_w.data[wq_base + kp * 32u + oc0 + 1u], q1);
+                k0 = d2(x_pk, buf_w.data[wk_base + kp * 32u + oc0], k0);
+                k1 = d2(x_pk, buf_w.data[wk_base + kp * 32u + oc0 + 1u], k1);
+            }
+            s_q[t * 16u + dp] = packHalf2x16(clamp_f16(vec2(q0, q1)));
+            s_k[t * 16u + dp] = packHalf2x16(clamp_f16(vec2(k0, k1)));
+        }
+    }
+
+    // 100% workgroup-uniform barrier (zero early returns above)
+    memoryBarrierShared();
+    barrier();
+
+    // 3. Attention value accumulation into 8 named vec4 accumulators (32 ch, 0 private arrays)
+    vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0.0);
+    vec4 o4 = vec4(0.0), o5 = vec4(0.0), o6 = vec4(0.0), o7 = vec4(0.0);
+
+    if (pc.mode != 0u) {
+        // POSATTN fast path (enc0, enc1, dec0): weights come directly from table[head]
+        for (uint jp = 0u; jp < 32u; ++jp) {
+            vec2 tw = unpackHalf2x16(buf_w.data[otab_w + t * 32u + jp]);
+            uint vb0 = (jp * 2u) * 16u;
+            uint vb1 = (jp * 2u + 1u) * 16u;
+
+            o0 = fma(vec4(unpackHalf2x16(s_v[vb0 + 0u]),  unpackHalf2x16(s_v[vb0 + 1u])),  vec4(tw.x), o0);
+            o1 = fma(vec4(unpackHalf2x16(s_v[vb0 + 2u]),  unpackHalf2x16(s_v[vb0 + 3u])),  vec4(tw.x), o1);
+            o2 = fma(vec4(unpackHalf2x16(s_v[vb0 + 4u]),  unpackHalf2x16(s_v[vb0 + 5u])),  vec4(tw.x), o2);
+            o3 = fma(vec4(unpackHalf2x16(s_v[vb0 + 6u]),  unpackHalf2x16(s_v[vb0 + 7u])),  vec4(tw.x), o3);
+            o4 = fma(vec4(unpackHalf2x16(s_v[vb0 + 8u]),  unpackHalf2x16(s_v[vb0 + 9u])),  vec4(tw.x), o4);
+            o5 = fma(vec4(unpackHalf2x16(s_v[vb0 + 10u]), unpackHalf2x16(s_v[vb0 + 11u])), vec4(tw.x), o5);
+            o6 = fma(vec4(unpackHalf2x16(s_v[vb0 + 12u]), unpackHalf2x16(s_v[vb0 + 13u])), vec4(tw.x), o6);
+            o7 = fma(vec4(unpackHalf2x16(s_v[vb0 + 14u]), unpackHalf2x16(s_v[vb0 + 15u])), vec4(tw.x), o7);
+
+            o0 = fma(vec4(unpackHalf2x16(s_v[vb1 + 0u]),  unpackHalf2x16(s_v[vb1 + 1u])),  vec4(tw.y), o0);
+            o1 = fma(vec4(unpackHalf2x16(s_v[vb1 + 2u]),  unpackHalf2x16(s_v[vb1 + 3u])),  vec4(tw.y), o1);
+            o2 = fma(vec4(unpackHalf2x16(s_v[vb1 + 4u]),  unpackHalf2x16(s_v[vb1 + 5u])),  vec4(tw.y), o2);
+            o3 = fma(vec4(unpackHalf2x16(s_v[vb1 + 6u]),  unpackHalf2x16(s_v[vb1 + 7u])),  vec4(tw.y), o3);
+            o4 = fma(vec4(unpackHalf2x16(s_v[vb1 + 8u]),  unpackHalf2x16(s_v[vb1 + 9u])),  vec4(tw.y), o4);
+            o5 = fma(vec4(unpackHalf2x16(s_v[vb1 + 10u]), unpackHalf2x16(s_v[vb1 + 11u])), vec4(tw.y), o5);
+            o6 = fma(vec4(unpackHalf2x16(s_v[vb1 + 12u]), unpackHalf2x16(s_v[vb1 + 13u])), vec4(tw.y), o6);
+            o7 = fma(vec4(unpackHalf2x16(s_v[vb1 + 14u]), unpackHalf2x16(s_v[vb1 + 15u])), vec4(tw.y), o7);
+        }
+    } else {
+        // Full 16-key tiled Q*K + table -> softmax_exp -> P*V
+        float w_sum = 0.0;
+        for (uint kt = 0u; kt < 4u; ++kt) {
+            const uint k_base = kt * 16u;
+            for (uint kp2 = 0u; kp2 < 8u; ++kp2) {
+                vec2 tb = unpackHalf2x16(buf_w.data[otab_w + t * 32u + kt * 8u + kp2]);
+                float s0 = tb.x;
+                float s1 = tb.y;
+                uint kb0 = (k_base + kp2 * 2u) * 16u;
+                uint kb1 = (k_base + kp2 * 2u + 1u) * 16u;
+                for (uint dp = 0u; dp < 16u; ++dp) {
+                    uint qd = s_q[t * 16u + dp];
+                    s0 = d2(qd, s_k[kb0 + dp], s0);
+                    s1 = d2(qd, s_k[kb1 + dp], s1);
+                }
+                vec2 ex = softmax_exp_v2(vec2(s0, s1));
+                w_sum += ex.x + ex.y;
+                s_w[t * 8u + kp2] = packHalf2x16(ex);
+            }
+            for (uint kp2 = 0u; kp2 < 8u; ++kp2) {
+                vec2 ew = unpackHalf2x16(s_w[t * 8u + kp2]);
+                uint vb0 = (k_base + kp2 * 2u) * 16u;
+                uint vb1 = (k_base + kp2 * 2u + 1u) * 16u;
+
+                o0 = fma(vec4(unpackHalf2x16(s_v[vb0 + 0u]),  unpackHalf2x16(s_v[vb0 + 1u])),  vec4(ew.x), o0);
+                o1 = fma(vec4(unpackHalf2x16(s_v[vb0 + 2u]),  unpackHalf2x16(s_v[vb0 + 3u])),  vec4(ew.x), o1);
+                o2 = fma(vec4(unpackHalf2x16(s_v[vb0 + 4u]),  unpackHalf2x16(s_v[vb0 + 5u])),  vec4(ew.x), o2);
+                o3 = fma(vec4(unpackHalf2x16(s_v[vb0 + 6u]),  unpackHalf2x16(s_v[vb0 + 7u])),  vec4(ew.x), o3);
+                o4 = fma(vec4(unpackHalf2x16(s_v[vb0 + 8u]),  unpackHalf2x16(s_v[vb0 + 9u])),  vec4(ew.x), o4);
+                o5 = fma(vec4(unpackHalf2x16(s_v[vb0 + 10u]), unpackHalf2x16(s_v[vb0 + 11u])), vec4(ew.x), o5);
+                o6 = fma(vec4(unpackHalf2x16(s_v[vb0 + 12u]), unpackHalf2x16(s_v[vb0 + 13u])), vec4(ew.x), o6);
+                o7 = fma(vec4(unpackHalf2x16(s_v[vb0 + 14u]), unpackHalf2x16(s_v[vb0 + 15u])), vec4(ew.x), o7);
+
+                o0 = fma(vec4(unpackHalf2x16(s_v[vb1 + 0u]),  unpackHalf2x16(s_v[vb1 + 1u])),  vec4(ew.y), o0);
+                o1 = fma(vec4(unpackHalf2x16(s_v[vb1 + 2u]),  unpackHalf2x16(s_v[vb1 + 3u])),  vec4(ew.y), o1);
+                o2 = fma(vec4(unpackHalf2x16(s_v[vb1 + 4u]),  unpackHalf2x16(s_v[vb1 + 5u])),  vec4(ew.y), o2);
+                o3 = fma(vec4(unpackHalf2x16(s_v[vb1 + 6u]),  unpackHalf2x16(s_v[vb1 + 7u])),  vec4(ew.y), o3);
+                o4 = fma(vec4(unpackHalf2x16(s_v[vb1 + 8u]),  unpackHalf2x16(s_v[vb1 + 9u])),  vec4(ew.y), o4);
+                o5 = fma(vec4(unpackHalf2x16(s_v[vb1 + 10u]), unpackHalf2x16(s_v[vb1 + 11u])), vec4(ew.y), o5);
+                o6 = fma(vec4(unpackHalf2x16(s_v[vb1 + 12u]), unpackHalf2x16(s_v[vb1 + 13u])), vec4(ew.y), o6);
+                o7 = fma(vec4(unpackHalf2x16(s_v[vb1 + 14u]), unpackHalf2x16(s_v[vb1 + 15u])), vec4(ew.y), o7);
+            }
+        }
+        const float inv_s = unpackHalf2x16(packHalf2x16(vec2(1.0 / max(w_sum, 1e-6)))).x;
+        o0 *= inv_s; o1 *= inv_s; o2 *= inv_s; o3 *= inv_s;
+        o4 *= inv_s; o5 *= inv_s; o6 *= inv_s; o7 *= inv_s;
+    }
+
+    if (inside) {
+        const uint dst_tok = uint(ty * W + tx);
+        const uint ao_base = pc.ao_off + (dst_tok * pc.heads + head) * 16u;
+        buf_b.data[ao_base + 0u]  = packHalf2x16(clamp_f16(o0.xy));
+        buf_b.data[ao_base + 1u]  = packHalf2x16(clamp_f16(o0.zw));
+        buf_b.data[ao_base + 2u]  = packHalf2x16(clamp_f16(o1.xy));
+        buf_b.data[ao_base + 3u]  = packHalf2x16(clamp_f16(o1.zw));
+        buf_b.data[ao_base + 4u]  = packHalf2x16(clamp_f16(o2.xy));
+        buf_b.data[ao_base + 5u]  = packHalf2x16(clamp_f16(o2.zw));
+        buf_b.data[ao_base + 6u]  = packHalf2x16(clamp_f16(o3.xy));
+        buf_b.data[ao_base + 7u]  = packHalf2x16(clamp_f16(o3.zw));
+        buf_b.data[ao_base + 8u]  = packHalf2x16(clamp_f16(o4.xy));
+        buf_b.data[ao_base + 9u]  = packHalf2x16(clamp_f16(o4.zw));
+        buf_b.data[ao_base + 10u] = packHalf2x16(clamp_f16(o5.xy));
+        buf_b.data[ao_base + 11u] = packHalf2x16(clamp_f16(o5.zw));
+        buf_b.data[ao_base + 12u] = packHalf2x16(clamp_f16(o6.xy));
+        buf_b.data[ao_base + 13u] = packHalf2x16(clamp_f16(o6.zw));
+        buf_b.data[ao_base + 14u] = packHalf2x16(clamp_f16(o7.xy));
+        buf_b.data[ao_base + 15u] = packHalf2x16(clamp_f16(o7.zw));
+    }
+}

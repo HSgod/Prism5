@@ -1,0 +1,500 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Clean-room RDNA2 Wave32x2 (8x8) Pass 13 (POST): Fused ConvNextBlock (16->16) +
+// ConvTranspose2D 2x2 (16->8, HWCN) + 3x3 Anisotropic Rotated Gaussian Filter +
+// Temporal Blend + Mu-Law History + Recurrent Output + Linear/RCAS/Split-Screen Output.
+// RDNA2 high-throughput optimizations:
+//  - local_size=(8,8,1) (2 Wave32s/WG -> lifts 1-wave 8w/SIMD32 cap to 16w/SIMD32!)
+//  - Channel-major SoA halo s_in[8*100] (3,200 B LDS, reused in Phase B for <=400 Mu-Law t_color texels!)
+//  - Single-sweep 16-filter Stage 1 (2x fewer halo reads)
+//  - Register-fused Stage 2 -> Stage 3 (ZERO s_mid LDS, ZERO 16-way bank conflicts!)
+//  - Contiguous tile8 weights (2 cache lines vs 8) + 100% wave-uniform buf_w loads (SMEM)
+//  - Skips redundant remove_mulaw + rw_output RMW when opti_rcas.comp decodes rw_history -> rw_output.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D t_color;
+layout(set = 0, binding = 1) uniform texture2D t_reproj;
+layout(set = 0, binding = 2) uniform texture2D t_exp;
+
+layout(set = 0, binding = 3, std140) uniform OptiUpscaleConstants {
+    vec2  inv_size;
+    vec2  scale;
+    vec2  inv_scale;
+    vec2  jitter;
+    vec2  mv_scale;
+    vec2  tex_size;
+    vec2  max_render_size;
+    vec2  mv_jitter_cancel;
+    uint  width;
+    uint  height;
+    uint  reset;
+    uint  width_lr;
+    uint  height_lr;
+    float pre_exposure;
+    float prev_pre_exposure;
+    uint  rcas_flags;
+    float rcas_sharpness;
+    uint  grade_packed;
+    uint  build_tag;
+    uint  exp_step_mode;
+    uint  prep_wh;
+    float reactive_scale;
+    uint  fsr_flags;
+    uint  reserved_fsr;
+} ubo;
+
+layout(set = 0, binding = 4, rgba16f) uniform image2D rw_output;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D rw_history;
+layout(set = 0, binding = 6, rgba8)   uniform writeonly image2D rw_rec_out;
+layout(set = 0, binding = 7, std430) readonly buffer WeightsBuf { uvec4 data[]; } buf_w;
+layout(set = 0, binding = 8, std430) readonly buffer ScratchBuf { uvec4 data[]; } buf_s;
+
+layout(push_constant) uniform Fsr4i8Push {
+    uint  in_w;
+    uint  in_h;
+    uint  out_w;
+    uint  out_h;
+    uint  src_w_off;  // uvec4 (16-byte) index
+    uint  dst_w_off;
+    uint  skip_w_off;
+    uint  flags;
+    uvec4 w_off;      // uvec4 (16-byte) indices [w0, w1, w2, ct2d_w3] (tile8 contiguous layout)
+    uvec4 b_off;      // uvec4 (16-byte) indices [b0, b1, b2, ct2d_b3]
+    vec4  s_mul;      // [128*s_in*sw0, 128*s1_in*sw1, 128*s2_in*sw2, 128*cnb_out*sw3]
+    vec4  s_aux0;     // [inv_s0, inv_s1, inv_cnb_out, s_in]
+    vec2  s_aux1;
+    vec2  s_extra;
+} pc;
+
+shared uint s_in[8u * 100u]; // 3,200 B LDS: Phase A SoA 10x10 FP16 halo; Phase B <=400 packed-FP16 Mu-Law t_color
+
+f16vec2 i8_lo(uint p) {
+    int s = int(p);
+    return f16vec2(float16_t(bitfieldExtract(s, 0, 8)),
+                   float16_t(bitfieldExtract(s, 8, 8)));
+}
+
+f16vec2 i8_hi(uint p) {
+    int s = int(p);
+    return f16vec2(float16_t(bitfieldExtract(s, 16, 8)),
+                   float16_t(bitfieldExtract(s, 24, 8)));
+}
+
+vec4 unpack_fp16_4(uint u0, uint u1) {
+    return vec4(vec2(unpackFloat2x16(u0)), vec2(unpackFloat2x16(u1)));
+}
+
+void mac8_contig(f16vec2 x0, f16vec2 x1, f16vec2 x2, f16vec2 x3,
+                 uint wb,
+                 inout f16vec2 h0, inout f16vec2 h1, inout f16vec2 h2, inout f16vec2 h3,
+                 inout f16vec2 h4, inout f16vec2 h5, inout f16vec2 h6, inout f16vec2 h7) {
+    uvec4 w;
+    w = buf_w.data[wb + 0u];
+    h0 = fma(x0, unpackFloat2x16(w.x), h0); h0 = fma(x1, unpackFloat2x16(w.y), h0);
+    h0 = fma(x2, unpackFloat2x16(w.z), h0); h0 = fma(x3, unpackFloat2x16(w.w), h0);
+    w = buf_w.data[wb + 1u];
+    h1 = fma(x0, unpackFloat2x16(w.x), h1); h1 = fma(x1, unpackFloat2x16(w.y), h1);
+    h1 = fma(x2, unpackFloat2x16(w.z), h1); h1 = fma(x3, unpackFloat2x16(w.w), h1);
+    w = buf_w.data[wb + 2u];
+    h2 = fma(x0, unpackFloat2x16(w.x), h2); h2 = fma(x1, unpackFloat2x16(w.y), h2);
+    h2 = fma(x2, unpackFloat2x16(w.z), h2); h2 = fma(x3, unpackFloat2x16(w.w), h2);
+    w = buf_w.data[wb + 3u];
+    h3 = fma(x0, unpackFloat2x16(w.x), h3); h3 = fma(x1, unpackFloat2x16(w.y), h3);
+    h3 = fma(x2, unpackFloat2x16(w.z), h3); h3 = fma(x3, unpackFloat2x16(w.w), h3);
+    w = buf_w.data[wb + 4u];
+    h4 = fma(x0, unpackFloat2x16(w.x), h4); h4 = fma(x1, unpackFloat2x16(w.y), h4);
+    h4 = fma(x2, unpackFloat2x16(w.z), h4); h4 = fma(x3, unpackFloat2x16(w.w), h4);
+    w = buf_w.data[wb + 5u];
+    h5 = fma(x0, unpackFloat2x16(w.x), h5); h5 = fma(x1, unpackFloat2x16(w.y), h5);
+    h5 = fma(x2, unpackFloat2x16(w.z), h5); h5 = fma(x3, unpackFloat2x16(w.w), h5);
+    w = buf_w.data[wb + 6u];
+    h6 = fma(x0, unpackFloat2x16(w.x), h6); h6 = fma(x1, unpackFloat2x16(w.y), h6);
+    h6 = fma(x2, unpackFloat2x16(w.z), h6); h6 = fma(x3, unpackFloat2x16(w.w), h6);
+    w = buf_w.data[wb + 7u];
+    h7 = fma(x0, unpackFloat2x16(w.x), h7); h7 = fma(x1, unpackFloat2x16(w.y), h7);
+    h7 = fma(x2, unpackFloat2x16(w.z), h7); h7 = fma(x3, unpackFloat2x16(w.w), h7);
+}
+
+vec3 safe_rgb(vec3 c) {
+    float r = (c.r > 0.0 && c.r <= 64000.0) ? c.r : (c.r > 64000.0 ? 64000.0 : 0.0);
+    float g = (c.g > 0.0 && c.g <= 64000.0) ? c.g : (c.g > 64000.0 ? 64000.0 : 0.0);
+    float b = (c.b > 0.0 && c.b <= 64000.0) ? c.b : (c.b > 64000.0 ? 64000.0 : 0.0);
+    return vec3(r, g, b);
+}
+
+vec3 apply_mulaw(vec3 lin) {
+    // 0.1174 * ln(2) = 0.08137548 (native RDNA2 v_log_f32)
+    return max(0.08137548 * log2(1.0 + 150.0 * max(lin, vec3(0.0))), vec3(0.0));
+}
+
+vec3 remove_mulaw(vec3 ml) {
+    // 8.51788 * log2(e) = 12.288703 (native RDNA2 v_exp_f32)
+    vec3 ex = exp2(clamp(ml * 12.288703, vec3(-28.8539), vec3(28.8539)));
+    return max((ex - 1.0) * (1.0 / 150.0), vec3(0.0));
+}
+
+vec3 sample_color_bilinear_lr(vec2 lr_pos, ivec2 lr_hi) {
+    vec2  f   = lr_pos - 0.5;
+    ivec2 p0  = clamp(ivec2(floor(f)), ivec2(0), lr_hi);
+    ivec2 p1  = clamp(p0 + ivec2(1, 1), ivec2(0), lr_hi);
+    vec2  a   = clamp(f - floor(f), vec2(0.0), vec2(1.0));
+    vec3  c00 = safe_rgb(texelFetch(t_color, p0, 0).rgb);
+    vec3  c10 = safe_rgb(texelFetch(t_color, ivec2(p1.x, p0.y), 0).rgb);
+    vec3  c01 = safe_rgb(texelFetch(t_color, ivec2(p0.x, p1.y), 0).rgb);
+    vec3  c11 = safe_rgb(texelFetch(t_color, p1, 0).rgb);
+    return mix(mix(c00, c10, a.x), mix(c01, c11, a.x), a.y);
+}
+
+vec3 apply_model_filter_3x3(ivec2 hi_p, vec4 filt, ivec2 lr_hi, float ev,
+                            bool use_lds_color, ivec2 lr_min, int patch_w, int patch_h) {
+    // Single-exp2 tanh(c0) = 1 - 2 / (exp2(2 * log2(e) * c0) + 1) (NO tanh() for Mesa ACO safety!)
+    const float c0   = clamp(filt.x, -8.0, 8.0);
+    const float corr = 1.0 - 2.0 / (exp2(c0 * 2.88539008) + 1.0);
+    const float sx   = 2.0 / (1.0 + exp2(clamp(filt.y, -16.0, 16.0) * -1.44269504));
+    const float sy   = 2.0 / (1.0 + exp2(clamp(filt.z, -16.0, 16.0) * -1.44269504));
+    const float sx2  = sx * sx;
+    const float sy2  = sy * sy;
+    const float sxy  = sx * sy;
+    const float k_g2 = -3.2654935; // (-0.5 / (0.47 * 0.47)) * log2(e)
+
+    const vec2  lr_pos_f = (-0.5 + 0.5 * ubo.inv_scale + vec2(hi_p) * ubo.inv_scale) - ubo.jitter;
+    const ivec2 lr_pos_i = ivec2(round(lr_pos_f));
+
+    vec3  up_col = vec3(0.0);
+    float w_sum  = 0.0;
+    if (use_lds_color) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            const int   yi  = lr_pos_i.y + dy;
+            const float yd  = (float(yi) - lr_pos_f.y) * ubo.scale.y;
+            const float yd2 = yd * yd;
+            const int   ly  = clamp(yi - lr_min.y, 0, max(patch_h - 1, 0));
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int   xi  = lr_pos_i.x + dx;
+                const float xd  = (float(xi) - lr_pos_f.x) * ubo.scale.x;
+                const float xd2 = xd * xd;
+                const float arg = k_g2 * (xd2 * sx2 + 2.0 * corr * (xd * yd) * sxy + yd2 * sy2);
+                const float gw  = exp2(clamp(arg, -28.8539, 0.0));
+                const int   lx  = clamp(xi - lr_min.x, 0, max(patch_w - 1, 0));
+                const uint  lidx = (uint(ly) * uint(patch_w) + uint(lx)) * 2u;
+                const f16vec2 rg = unpackFloat2x16(s_in[lidx + 0u]);
+                const f16vec2 b0 = unpackFloat2x16(s_in[lidx + 1u]);
+                const vec3 ml_c = vec3(float(rg.x), float(rg.y), float(b0.x));
+                up_col += ml_c * gw;
+                w_sum  += gw;
+            }
+        }
+    } else {
+        for (int dy = -1; dy <= 1; ++dy) {
+            const int   yi  = lr_pos_i.y + dy;
+            const float yd  = (float(yi) - lr_pos_f.y) * ubo.scale.y;
+            const float yd2 = yd * yd;
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int   xi  = lr_pos_i.x + dx;
+                const float xd  = (float(xi) - lr_pos_f.x) * ubo.scale.x;
+                const float xd2 = xd * xd;
+                const float arg = k_g2 * (xd2 * sx2 + 2.0 * corr * (xd * yd) * sxy + yd2 * sy2);
+                const float gw  = exp2(clamp(arg, -28.8539, 0.0));
+                const ivec2 q   = clamp(ivec2(xi, yi), ivec2(0), lr_hi);
+                const vec3  ml_c = apply_mulaw(safe_rgb(texelFetch(t_color, q, 0).rgb) * ev);
+                up_col += ml_c * gw;
+                w_sum  += gw;
+            }
+        }
+    }
+    up_col /= max(w_sum, 1e-6);
+
+    const float blend = 1.0 / (1.0 + exp2(clamp(filt.w, -16.0, 16.0) * -1.44269504));
+    const vec3  rep   = max(texelFetch(t_reproj, hi_p, 0).rgb, vec3(0.0));
+    return mix(up_col, rep, blend);
+}
+
+void main() {
+    // Strictly workgroup-uniform UBO dimensions check before all 3 barriers
+    const int ow = int(ubo.width);
+    const int oh = int(ubo.height);
+    const int rw = int(ubo.width_lr);
+    const int rh = int(ubo.height_lr);
+    if (ow <= 0 || oh <= 0 || rw <= 0 || rh <= 0) {
+        return;
+    }
+
+    const uint tx   = gl_LocalInvocationID.x;
+    const uint ty   = gl_LocalInvocationID.y;
+    const uint ltid = ty * 8u + tx; // 0..63 (no gl_LocalInvocationIndex!)
+
+    const int tile_x0 = int(gl_WorkGroupID.x * 8u) - 1;
+    const int tile_y0 = int(gl_WorkGroupID.y * 8u) - 1;
+    const int iw      = int(pc.in_w);
+    const int ih      = int(pc.in_h);
+
+    // Phase A: Cooperative 64-thread halo load unpacked ONCE to SoA FP16 in s_in[8*100]
+    for (uint idx = ltid; idx < 100u; idx += 64u) {
+        const int gx = tile_x0 + int(idx % 10u);
+        const int gy = tile_y0 + int(idx / 10u);
+        if (gx >= 0 && gx < iw && gy >= 0 && gy < ih) {
+            const uvec4 raw = buf_s.data[pc.src_w_off + (uint(gy) * pc.in_w + uint(gx))];
+            s_in[0u * 100u + idx] = packFloat2x16(i8_lo(raw.x));
+            s_in[1u * 100u + idx] = packFloat2x16(i8_hi(raw.x));
+            s_in[2u * 100u + idx] = packFloat2x16(i8_lo(raw.y));
+            s_in[3u * 100u + idx] = packFloat2x16(i8_hi(raw.y));
+            s_in[4u * 100u + idx] = packFloat2x16(i8_lo(raw.z));
+            s_in[5u * 100u + idx] = packFloat2x16(i8_hi(raw.z));
+            s_in[6u * 100u + idx] = packFloat2x16(i8_lo(raw.w));
+            s_in[7u * 100u + idx] = packFloat2x16(i8_hi(raw.w));
+        } else {
+            s_in[0u * 100u + idx] = 0u;
+            s_in[1u * 100u + idx] = 0u;
+            s_in[2u * 100u + idx] = 0u;
+            s_in[3u * 100u + idx] = 0u;
+            s_in[4u * 100u + idx] = 0u;
+            s_in[5u * 100u + idx] = 0u;
+            s_in[6u * 100u + idx] = 0u;
+            s_in[7u * 100u + idx] = 0u;
+        }
+    }
+    barrier(); // Uniform barrier #1: CNB halo ready in s_in
+
+    const uint ix        = gl_GlobalInvocationID.x;
+    const uint iy        = gl_GlobalInvocationID.y;
+    const bool in_bounds = (ix < pc.in_w && iy < pc.in_h);
+
+    // Stage 1: Single-sweep 3x3 conv (16->16) computing all 16 filters in 1 halo pass (wave-uniform buf_w!)
+    f16vec2 a0 = f16vec2(0.0hf), a1 = f16vec2(0.0hf), a2 = f16vec2(0.0hf), a3 = f16vec2(0.0hf);
+    f16vec2 a4 = f16vec2(0.0hf), a5 = f16vec2(0.0hf), a6 = f16vec2(0.0hf), a7 = f16vec2(0.0hf);
+    f16vec2 b0 = f16vec2(0.0hf), b1 = f16vec2(0.0hf), b2 = f16vec2(0.0hf), b3 = f16vec2(0.0hf);
+    f16vec2 b4 = f16vec2(0.0hf), b5 = f16vec2(0.0hf), b6 = f16vec2(0.0hf), b7 = f16vec2(0.0hf);
+
+    for (uint ky = 0u; ky < 3u; ++ky) {
+        const uint row_base = (ty + ky) * 10u + tx;
+        const uint wy_off   = ky * 6u;
+        for (uint kx = 0u; kx < 3u; ++kx) {
+            const uint p  = row_base + kx;
+            const uint k0 = (wy_off + kx * 2u) * 8u;
+            const uint k1 = k0 + 8u;
+
+            const f16vec2 x0 = unpackFloat2x16(s_in[0u * 100u + p]);
+            const f16vec2 x1 = unpackFloat2x16(s_in[1u * 100u + p]);
+            const f16vec2 x2 = unpackFloat2x16(s_in[2u * 100u + p]);
+            const f16vec2 x3 = unpackFloat2x16(s_in[3u * 100u + p]);
+            mac8_contig(x0, x1, x2, x3, pc.w_off.x + k0,        a0, a1, a2, a3, a4, a5, a6, a7);
+            mac8_contig(x0, x1, x2, x3, pc.w_off.x + 144u + k0, b0, b1, b2, b3, b4, b5, b6, b7);
+
+            const f16vec2 x4 = unpackFloat2x16(s_in[4u * 100u + p]);
+            const f16vec2 x5 = unpackFloat2x16(s_in[5u * 100u + p]);
+            const f16vec2 x6 = unpackFloat2x16(s_in[6u * 100u + p]);
+            const f16vec2 x7 = unpackFloat2x16(s_in[7u * 100u + p]);
+            mac8_contig(x4, x5, x6, x7, pc.w_off.x + k1,        a0, a1, a2, a3, a4, a5, a6, a7);
+            mac8_contig(x4, x5, x6, x7, pc.w_off.x + 144u + k1, b0, b1, b2, b3, b4, b5, b6, b7);
+        }
+    }
+
+    const vec4 s1_0 = round(clamp((vec4(float(a0.x) + float(a0.y), float(a1.x) + float(a1.y),
+                                        float(a2.x) + float(a2.y), float(a3.x) + float(a3.y)) * pc.s_mul.x +
+                                   uintBitsToFloat(buf_w.data[pc.b_off.x + 0u])) * pc.s_aux0.x,
+                                  vec4(-128.0), vec4(127.0)));
+    const vec4 s1_1 = round(clamp((vec4(float(a4.x) + float(a4.y), float(a5.x) + float(a5.y),
+                                        float(a6.x) + float(a6.y), float(a7.x) + float(a7.y)) * pc.s_mul.x +
+                                   uintBitsToFloat(buf_w.data[pc.b_off.x + 1u])) * pc.s_aux0.x,
+                                  vec4(-128.0), vec4(127.0)));
+    const vec4 s1_2 = round(clamp((vec4(float(b0.x) + float(b0.y), float(b1.x) + float(b1.y),
+                                        float(b2.x) + float(b2.y), float(b3.x) + float(b3.y)) * pc.s_mul.x +
+                                   uintBitsToFloat(buf_w.data[pc.b_off.x + 2u])) * pc.s_aux0.x,
+                                  vec4(-128.0), vec4(127.0)));
+    const vec4 s1_3 = round(clamp((vec4(float(b4.x) + float(b4.y), float(b5.x) + float(b5.y),
+                                        float(b6.x) + float(b6.y), float(b7.x) + float(b7.y)) * pc.s_mul.x +
+                                   uintBitsToFloat(buf_w.data[pc.b_off.x + 3u])) * pc.s_aux0.x,
+                                  vec4(-128.0), vec4(127.0)));
+
+    const f16vec2 q0_0 = f16vec2(s1_0.xy);
+    const f16vec2 q0_1 = f16vec2(s1_0.zw);
+    const f16vec2 q0_2 = f16vec2(s1_1.xy);
+    const f16vec2 q0_3 = f16vec2(s1_1.zw);
+    const f16vec2 q0_4 = f16vec2(s1_2.xy);
+    const f16vec2 q0_5 = f16vec2(s1_2.zw);
+    const f16vec2 q0_6 = f16vec2(s1_3.xy);
+    const f16vec2 q0_7 = f16vec2(s1_3.zw);
+
+    // Register-fused Stage 2 (16->32 + ReLU) -> Stage 3 (32->16): ZERO s_mid LDS, ZERO bank conflicts!
+    f16vec2 y0  = f16vec2(0.0hf), y1  = f16vec2(0.0hf), y2  = f16vec2(0.0hf), y3  = f16vec2(0.0hf);
+    f16vec2 y4  = f16vec2(0.0hf), y5  = f16vec2(0.0hf), y6  = f16vec2(0.0hf), y7  = f16vec2(0.0hf);
+    f16vec2 y8  = f16vec2(0.0hf), y9  = f16vec2(0.0hf), y10 = f16vec2(0.0hf), y11 = f16vec2(0.0hf);
+    f16vec2 y12 = f16vec2(0.0hf), y13 = f16vec2(0.0hf), y14 = f16vec2(0.0hf), y15 = f16vec2(0.0hf);
+
+    for (uint k = 0u; k < 4u; ++k) {
+        f16vec2 h0 = f16vec2(0.0hf), h1 = f16vec2(0.0hf), h2 = f16vec2(0.0hf), h3 = f16vec2(0.0hf);
+        f16vec2 h4 = f16vec2(0.0hf), h5 = f16vec2(0.0hf), h6 = f16vec2(0.0hf), h7 = f16vec2(0.0hf);
+        const uint w1_base = pc.w_off.y + k * 16u;
+        mac8_contig(q0_0, q0_1, q0_2, q0_3, w1_base + 0u, h0, h1, h2, h3, h4, h5, h6, h7);
+        mac8_contig(q0_4, q0_5, q0_6, q0_7, w1_base + 8u, h0, h1, h2, h3, h4, h5, h6, h7);
+
+        const uint b1_off = pc.b_off.y + k * 2u;
+        const vec4 r0 = round(clamp((vec4(float(h0.x) + float(h0.y), float(h1.x) + float(h1.y),
+                                          float(h2.x) + float(h2.y), float(h3.x) + float(h3.y)) * pc.s_mul.y +
+                                     uintBitsToFloat(buf_w.data[b1_off + 0u])) * pc.s_aux0.y,
+                                    vec4(0.0), vec4(127.0)));
+        const vec4 r1 = round(clamp((vec4(float(h4.x) + float(h4.y), float(h5.x) + float(h5.y),
+                                          float(h6.x) + float(h6.y), float(h7.x) + float(h7.y)) * pc.s_mul.y +
+                                     uintBitsToFloat(buf_w.data[b1_off + 1u])) * pc.s_aux0.y,
+                                    vec4(0.0), vec4(127.0)));
+
+        const f16vec2 m0 = f16vec2(r0.xy);
+        const f16vec2 m1 = f16vec2(r0.zw);
+        const f16vec2 m2 = f16vec2(r1.xy);
+        const f16vec2 m3 = f16vec2(r1.zw);
+
+        const uint w2_k = pc.w_off.z + k * 8u;
+        mac8_contig(m0, m1, m2, m3, w2_k,       y0, y1, y2,  y3,  y4,  y5,  y6,  y7);
+        mac8_contig(m0, m1, m2, m3, w2_k + 32u, y8, y9, y10, y11, y12, y13, y14, y15);
+    }
+
+    // Stage 3 residual add from SoA center s_in -> q2_0..q2_7 directly in f16vec2 VGPRs
+    const uint c_p = (ty + 1u) * 10u + (tx + 1u);
+    const vec4 o0 = vec4(float(y0.x)  + float(y0.y),  float(y1.x)  + float(y1.y),
+                         float(y2.x)  + float(y2.y),  float(y3.x)  + float(y3.y));
+    const vec4 o1 = vec4(float(y4.x)  + float(y4.y),  float(y5.x)  + float(y5.y),
+                         float(y6.x)  + float(y6.y),  float(y7.x)  + float(y7.y));
+    const vec4 o2 = vec4(float(y8.x)  + float(y8.y),  float(y9.x)  + float(y9.y),
+                         float(y10.x) + float(y10.y), float(y11.x) + float(y11.y));
+    const vec4 o3 = vec4(float(y12.x) + float(y12.y), float(y13.x) + float(y13.y),
+                         float(y14.x) + float(y14.y), float(y15.x) + float(y15.y));
+
+    const vec4 cnb0 = round(clamp((o0 * pc.s_mul.z + uintBitsToFloat(buf_w.data[pc.b_off.z + 0u]) +
+                                   unpack_fp16_4(s_in[0u * 100u + c_p], s_in[1u * 100u + c_p]) * pc.s_aux0.w) * pc.s_aux0.z,
+                                  vec4(-128.0), vec4(127.0)));
+    const vec4 cnb1 = round(clamp((o1 * pc.s_mul.z + uintBitsToFloat(buf_w.data[pc.b_off.z + 1u]) +
+                                   unpack_fp16_4(s_in[2u * 100u + c_p], s_in[3u * 100u + c_p]) * pc.s_aux0.w) * pc.s_aux0.z,
+                                  vec4(-128.0), vec4(127.0)));
+    const vec4 cnb2 = round(clamp((o2 * pc.s_mul.z + uintBitsToFloat(buf_w.data[pc.b_off.z + 2u]) +
+                                   unpack_fp16_4(s_in[4u * 100u + c_p], s_in[5u * 100u + c_p]) * pc.s_aux0.w) * pc.s_aux0.z,
+                                  vec4(-128.0), vec4(127.0)));
+    const vec4 cnb3 = round(clamp((o3 * pc.s_mul.z + uintBitsToFloat(buf_w.data[pc.b_off.z + 3u]) +
+                                   unpack_fp16_4(s_in[6u * 100u + c_p], s_in[7u * 100u + c_p]) * pc.s_aux0.w) * pc.s_aux0.z,
+                                  vec4(-128.0), vec4(127.0)));
+
+    const f16vec2 q2_0 = f16vec2(cnb0.xy);
+    const f16vec2 q2_1 = f16vec2(cnb0.zw);
+    const f16vec2 q2_2 = f16vec2(cnb1.xy);
+    const f16vec2 q2_3 = f16vec2(cnb1.zw);
+    const f16vec2 q2_4 = f16vec2(cnb2.xy);
+    const f16vec2 q2_5 = f16vec2(cnb2.zw);
+    const f16vec2 q2_6 = f16vec2(cnb3.xy);
+    const f16vec2 q2_7 = f16vec2(cnb3.zw);
+
+    barrier(); // Uniform barrier #2: all 64 lanes done reading CNB halo from s_in
+
+    // Phase B: Workgroup-uniform cooperative cache of low-res Mu-Law t_color patch in s_in (<=400 texels)
+    const bool auto_exp = (ubo.fsr_flags & 2u) != 0u;
+    const float ie = auto_exp ? texelFetch(t_exp, ivec2(0), 0).r : 1.0;
+    const float pre = max(ubo.pre_exposure, 1e-6);
+    const float ev = auto_exp ? max(((ie > 1e-6 && ie <= 65504.0) ? ie : 1.0) / pre, 1e-6) : pre;
+    const ivec2 lr_hi = ivec2(max(rw - 1, 0), max(rh - 1, 0));
+
+    const vec2  wg_hi0   = vec2(float(gl_WorkGroupID.x * 16u), float(gl_WorkGroupID.y * 16u));
+    const vec2  wg_hi1   = wg_hi0 + vec2(15.0, 15.0);
+    const vec2  lr_min_f = (-0.5 + 0.5 * ubo.inv_scale + wg_hi0 * ubo.inv_scale) - ubo.jitter;
+    const vec2  lr_max_f = (-0.5 + 0.5 * ubo.inv_scale + wg_hi1 * ubo.inv_scale) - ubo.jitter;
+    const ivec2 outer_min   = ivec2(floor(lr_min_f)) - ivec2(1);
+    const ivec2 outer_max   = ivec2(ceil(lr_max_f)) + ivec2(1);
+    const int   outer_w  = outer_max.x - outer_min.x + 1;
+    const int   outer_h  = outer_max.y - outer_min.y + 1;
+    const int   outer_n  = outer_w * outer_h;
+    const bool  use_lds_color = (ubo.inv_scale.x >= 0.0 && ubo.inv_scale.y >= 0.0 &&
+                                 ubo.inv_scale.x <= 2.0 && ubo.inv_scale.y <= 2.0 &&
+                                 outer_w > 0 && outer_w <= 400 &&
+                                 outer_h > 0 && outer_h <= 400 &&
+                                 outer_n <= 400);
+
+    // Keep the old LDS eligibility so the full-precision fallback is unchanged.
+    // Allow for subpixel rounding at tile boundaries and both half-tie directions.
+    const ivec2 lr_min = ivec2(ceil(lr_min_f - 0.502)) - ivec2(1);
+    const ivec2 lr_max = ivec2(floor(lr_max_f + 0.502)) + ivec2(1);
+    const int patch_w = lr_max.x - lr_min.x + 1;
+    const int patch_h = lr_max.y - lr_min.y + 1;
+    const int patch_n = patch_w * patch_h;
+    if (use_lds_color) {
+        for (uint idx = ltid; idx < uint(patch_n); idx += 64u) {
+            const int   lx = int(idx % uint(patch_w));
+            const int   ly = int(idx / uint(patch_w));
+            const ivec2 q  = clamp(ivec2(lr_min.x + lx, lr_min.y + ly), ivec2(0), lr_hi);
+            const vec3  ml = apply_mulaw(safe_rgb(texelFetch(t_color, q, 0).rgb) * ev);
+            s_in[idx * 2u + 0u] = packFloat2x16(f16vec2(ml.rg));
+            s_in[idx * 2u + 1u] = packFloat2x16(f16vec2(ml.b, 0.0));
+        }
+    }
+    barrier(); // Uniform barrier #3: low-res Mu-Law t_color patch ready in s_in
+    if (!in_bounds) return; // All shared-memory barriers have completed; padded cells have no stores.
+
+    // Stage 4: Single-pass 8-wide CT2D 2x2 (16->8, tile8 contiguous, wave-uniform buf_w) + 3x3 Anisotropic Gaussian
+    const bool preserve_a = (ubo.rcas_flags & 2u) != 0u;
+    const uint split_pct  = (ubo.rcas_flags >> 8u) & 0xFFu;
+    const int  split_x    = (split_pct > 0u && split_pct < 100u)
+                                ? clamp(int((ubo.width * split_pct) / 100u), 1, max(ow - 2, 1))
+                                : -1;
+    // Skip redundant remove_mulaw + rw_output RMW ONLY when opti_rcas.comp is BOTH recorded in
+    // this exact PM4 block (pc.flags bit 21) AND guaranteed to decode rw_history -> rw_output
+    // (rcas_sharpness > 0 AND mu-law decode bit 0). Guarantees zero blank frames during live toggles!
+    const bool rcas_takes_output = ((pc.flags & (1u << 21u)) != 0u) &&
+                                   (ubo.rcas_sharpness > 0.0) &&
+                                   ((ubo.rcas_flags & 1u) != 0u);
+
+    const vec4 b_filt = uintBitsToFloat(buf_w.data[pc.b_off.w + 0u]);
+    const vec4 b_rec  = uintBitsToFloat(buf_w.data[pc.b_off.w + 1u]);
+
+    for (uint sub = 0u; sub < 4u; ++sub) {
+        // After the final shared-memory barrier, skip padded CT2D lanes before loading weights.
+        const int px = int(ix * 2u + (sub & 1u));
+        const int py = int(iy * 2u + (sub >> 1u));
+        const bool padded = !in_bounds || px >= ow || py >= oh;
+        if ((ubo.reserved_fsr & 1u) != 0u && padded) {
+            continue;
+        }
+        const uint pk_base = pc.w_off.w + sub * 16u; // 2 chunks x 8 contiguous uvec4 = 16 uvec4/subpixel
+        f16vec2 h0 = f16vec2(0.0hf), h1 = f16vec2(0.0hf), h2 = f16vec2(0.0hf), h3 = f16vec2(0.0hf);
+        f16vec2 h4 = f16vec2(0.0hf), h5 = f16vec2(0.0hf), h6 = f16vec2(0.0hf), h7 = f16vec2(0.0hf);
+        mac8_contig(q2_0, q2_1, q2_2, q2_3, pk_base + 0u, h0, h1, h2, h3, h4, h5, h6, h7);
+        mac8_contig(q2_4, q2_5, q2_6, q2_7, pk_base + 8u, h0, h1, h2, h3, h4, h5, h6, h7);
+
+        if (padded) continue;
+        const ivec2 hi_p = ivec2(px, py);
+
+        const vec4 filt_p     = vec4(float(h0.x) + float(h0.y), float(h1.x) + float(h1.y),
+                                     float(h2.x) + float(h2.y), float(h3.x) + float(h3.y)) * pc.s_mul.w + b_filt;
+        const vec4 rec_logits = vec4(float(h4.x) + float(h4.y), float(h5.x) + float(h5.y),
+                                     float(h6.x) + float(h6.y), float(h7.x) + float(h7.y)) * pc.s_mul.w + b_rec;
+
+        // Channels 4..7 -> recurrent features (always written, even on split-left!)
+        const vec4 rec_out = clamp(1.0 / (1.0 + exp2(clamp(rec_logits, vec4(-16.0), vec4(16.0)) * -1.44269504)),
+                                   vec4(0.0), vec4(1.0));
+        imageStore(rw_rec_out, hi_p, rec_out);
+
+        // Channels 0..3 -> 3x3 rotated anisotropic Gaussian filter + temporal blend (Mu-Law space)
+        const vec3 model_col = clamp(apply_model_filter_3x3(hi_p, filt_p, lr_hi, ev,
+                                                            use_lds_color, lr_min, patch_w, patch_h),
+                                     vec3(0.0), vec3(2.3));
+
+        // Always store Mu-Law history (consumed by next frame P0 AND optional opti_rcas.comp!)
+        imageStore(rw_history, hi_p, vec4(model_col, 1.0));
+
+        // The separate 4K pass reads this history after the compute barrier.
+        if ((ubo.reserved_fsr & 2u) != 0u) continue;
+        if (split_x >= 0 && px < split_x) {
+            if ((ubo.rcas_flags & 8u) != 0u) {
+                const float out_a  = preserve_a ? imageLoad(rw_output, hi_p).a : 1.0;
+                const vec3  raw_lr = sample_color_bilinear_lr((vec2(hi_p) + 0.5) * ubo.inv_scale, lr_hi);
+                imageStore(rw_output, hi_p, vec4(raw_lr, out_a));
+            }
+            continue;
+        }
+
+        if (!rcas_takes_output) {
+            const vec3  lin_rgb = clamp(remove_mulaw(model_col) / ev, vec3(0.0), vec3(64000.0));
+            const float out_a   = preserve_a ? imageLoad(rw_output, hi_p).a : 1.0;
+            imageStore(rw_output, hi_p, vec4(lin_rgb, out_a));
+        }
+    }
+}

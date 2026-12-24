@@ -1,0 +1,486 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Advanced Micro Devices, Inc. (AMD FidelityFX SDK 2.4.0 FSR 3.1.6,
+// commit 7539ae8b6568ad29ed78a753404351daf3b5cca7, Kits/FidelityFX/upscalers/fsr3/)
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Pass 3 of Prism5 MIT AMD FSR 3.1.6 Upscaler: Accumulate & Reconstruct.
+// Features:
+//  - Exact full-render-res unrolled 5-tap cross nearest-depth MV dilation (zero 2x2 blockiness)
+//  - Native 1:1 fast clean path (1-tap linear history + 5-tap positive Gaussian, zero ringing)
+//  - True upscaling path (>1.15x): 5-tap Catmull-Rom history + 3x3 Lanczos2ApproxSq + deringing
+//  - Tight anti-ghosting YCoCg ellipsoid rectification + multi-frame anti-shimmer lock
+//  - Live Split-Screen Before/After compare support & preserve-alpha compliance
+// Strictly libps5vk / Mesa ACO zero-spill: ZERO thread-private arrays, ZERO
+// OpIsNan/OpIsInf/tanh, 0 B LDS, <= 4 raw views, <= 2 storage images, 8x8 workgroup.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D t_color;
+layout(set = 0, binding = 1) uniform texture2D t_depth;
+layout(set = 0, binding = 2) uniform texture2D t_mv;
+layout(set = 0, binding = 3) uniform sampler2D s_masks;
+layout(set = 0, binding = 4) uniform sampler2D s_hist_prev;
+layout(set = 0, binding = 5) uniform texture2D t_exp;
+
+layout(set = 0, binding = 6, std140) uniform OptiUpscaleConstants {
+    vec2  inv_size;
+    vec2  scale;
+    vec2  inv_scale;
+    vec2  jitter;
+    vec2  mv_scale;
+    vec2  tex_size;
+    vec2  max_render_size;
+    vec2  mv_jitter_cancel;
+    uint  width;
+    uint  height;
+    uint  reset;
+    uint  width_lr;
+    uint  height_lr;
+    float pre_exposure;
+    float prev_pre_exposure;
+    uint  rcas_flags;
+    float rcas_sharpness;
+    uint  grade_packed;
+    uint  build_tag;
+    uint  exp_step_mode;
+    uint  prep_wh;
+    float reactive_scale;
+    uint  fsr_flags;
+    uint  reserved_fsr;
+} ubo;
+
+layout(set = 0, binding = 7, rgba16f) uniform image2D rw_output;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D rw_history;
+
+bool is_finite_f(float x) {
+    return (x >= -65504.0) && (x <= 65504.0);
+}
+
+float safe_depth(float d, bool rev_z) {
+    if (d >= 0.0 && d <= 1.0) {
+        return d;
+    }
+    return rev_z ? 0.0 : 1.0;
+}
+
+vec3 safe_rgb(vec3 c) {
+    float r = (c.r >= 0.0 && c.r <= 64000.0) ? c.r : (c.r > 64000.0 ? 64000.0 : 0.0);
+    float g = (c.g >= 0.0 && c.g <= 64000.0) ? c.g : (c.g > 64000.0 ? 64000.0 : 0.0);
+    float b = (c.b >= 0.0 && c.b <= 64000.0) ? c.b : (c.b > 64000.0 ? 64000.0 : 0.0);
+    return vec3(r, g, b);
+}
+
+float safe_unit(float x) {
+    if (x >= 0.0 && x <= 1.0) {
+        return x;
+    }
+    return x > 1.0 ? 1.0 : 0.0;
+}
+
+vec3 tonemap_rgb(vec3 c) {
+    float m = max(c.r, max(c.g, c.b));
+    return c / (1.0 + max(m, 0.0));
+}
+
+vec3 inv_tonemap_rgb(vec3 c, float safe_peak) {
+    vec3 cc = max(c, vec3(0.0));
+    float m = max(cc.r, max(cc.g, cc.b));
+    return cc / max(1.0 - m, 1.0 / (1.0 + safe_peak));
+}
+
+vec3 rgb_to_ycocg(vec3 rgb) {
+    float y  = 0.25 * rgb.r + 0.5 * rgb.g + 0.25 * rgb.b;
+    float co = 0.5  * rgb.r - 0.5 * rgb.b;
+    float cg = -0.25 * rgb.r + 0.5 * rgb.g - 0.25 * rgb.b;
+    return vec3(y, co, cg);
+}
+
+vec3 ycocg_to_rgb(vec3 ycocg) {
+    float tmp = ycocg.x - ycocg.z;
+    return vec3(tmp + ycocg.y, ycocg.x + ycocg.z, tmp - ycocg.y);
+}
+
+// Official MIT AMD FidelityFX FSR 3.1.6 Lanczos2ApproxSq
+float lanczos2_approx_sq(float x2) {
+    float a = 0.4 * x2 - 1.0;
+    float b = 0.25 * x2 - 1.0;
+    return (1.5625 * a * a - 0.5625) * b * b;
+}
+
+void accum_native_gauss_tap(ivec2 tap_i,
+                            ivec2 lr_hi,
+                            vec2  lr_pos,
+                            float exposure,
+                            inout vec3  g_sum,
+                            inout float g_w,
+                            inout vec3  m1,
+                            inout vec3  m2,
+                            inout float mw,
+                            inout vec3  nb_min,
+                            inout vec3  nb_max,
+                            inout float nb_lin_peak) {
+    const ivec2 q = clamp(tap_i, ivec2(0), lr_hi);
+    const vec3 c_lin = safe_rgb(texelFetch(t_color, q, 0).rgb) * exposure;
+    nb_lin_peak = max(nb_lin_peak, max(c_lin.r, max(c_lin.g, c_lin.b)));
+    const vec3 c_tm = tonemap_rgb(c_lin);
+    const vec2 d = (vec2(tap_i) + 0.5) - lr_pos;
+    const float d2 = dot(d, d);
+    const float w_g = exp2(-2.2 * d2);
+    g_sum += c_tm * w_g;
+    g_w   += w_g;
+
+    const vec3 ycc = rgb_to_ycocg(c_tm);
+    const float w_m = exp2(-1.6 * d2);
+    m1 += ycc * w_m;
+    m2 += (ycc * ycc) * w_m;
+    mw += w_m;
+    nb_min = min(nb_min, ycc);
+    nb_max = max(nb_max, ycc);
+}
+
+void accum_native_diag_tap(ivec2 tap_i,
+                           ivec2 lr_hi,
+                           vec2  lr_pos,
+                           float exposure,
+                           inout vec3  m1,
+                           inout vec3  m2,
+                           inout float mw,
+                           inout vec3  nb_min,
+                           inout vec3  nb_max,
+                           inout float nb_lin_peak) {
+    const ivec2 q = clamp(tap_i, ivec2(0), lr_hi);
+    const vec3 c_lin = safe_rgb(texelFetch(t_color, q, 0).rgb) * exposure;
+    nb_lin_peak = max(nb_lin_peak, max(c_lin.r, max(c_lin.g, c_lin.b)));
+    const vec3 c_tm = tonemap_rgb(c_lin);
+    const vec2 d = (vec2(tap_i) + 0.5) - lr_pos;
+    const float d2 = dot(d, d);
+    const vec3 ycc = rgb_to_ycocg(c_tm);
+    const float w_m = exp2(-1.6 * d2);
+    m1 += ycc * w_m;
+    m2 += (ycc * ycc) * w_m;
+    mw += w_m;
+    nb_min = min(nb_min, ycc);
+    nb_max = max(nb_max, ycc);
+}
+
+vec3 sample_color_bilinear_lr(vec2 lr_pos, ivec2 lr_hi) {
+    vec2 f = lr_pos - 0.5;
+    ivec2 p0 = clamp(ivec2(floor(f)), ivec2(0), lr_hi);
+    ivec2 p1 = clamp(p0 + ivec2(1, 1), ivec2(0), lr_hi);
+    vec2 a = clamp(f - floor(f), vec2(0.0), vec2(1.0));
+    vec3 c00 = safe_rgb(texelFetch(t_color, p0, 0).rgb);
+    vec3 c10 = safe_rgb(texelFetch(t_color, ivec2(p1.x, p0.y), 0).rgb);
+    vec3 c01 = safe_rgb(texelFetch(t_color, ivec2(p0.x, p1.y), 0).rgb);
+    vec3 c11 = safe_rgb(texelFetch(t_color, p1, 0).rgb);
+    return mix(mix(c00, c10, a.x), mix(c01, c11, a.x), a.y);
+}
+
+// 5-tap hardware-bilinear Catmull-Rom bicubic history fetch + anti-negative clamp
+vec4 sample_history_catmull_rom(vec2 uv, vec2 tex_sz, vec2 inv_tex_sz) {
+    vec2 sample_pos = uv * tex_sz;
+    vec2 tc1 = floor(sample_pos - 0.5) + 0.5;
+    vec2 f   = sample_pos - tc1;
+    vec2 f2  = f * f;
+    vec2 f3  = f2 * f;
+
+    vec2 w0  = f2 - 0.5 * (f3 + f);
+    vec2 w1  = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3  = 0.5 * (f3 - f2);
+    vec2 w2  = 1.0 - w0 - w1 - w3;
+
+    vec2 w12 = w1 + w2;
+    vec2 uv_lo = 0.5 * inv_tex_sz;
+    vec2 uv_hi = 1.0 - uv_lo;
+    vec2 tc0  = clamp((tc1 - 1.0) * inv_tex_sz, uv_lo, uv_hi);
+    vec2 tc3  = clamp((tc1 + 2.0) * inv_tex_sz, uv_lo, uv_hi);
+    vec2 tc12 = clamp((tc1 + w2 / max(w12, vec2(1e-5))) * inv_tex_sz, uv_lo, uv_hi);
+
+    float wt0 = w12.x * w0.y;
+    float wt1 = w0.x  * w12.y;
+    float wt2 = w12.x * w12.y;
+    float wt3 = w3.x  * w12.y;
+    float wt4 = w12.x * w3.y;
+
+    vec4 s0 = textureLod(s_hist_prev, vec2(tc12.x, tc0.y),  0.0);
+    vec4 s1 = textureLod(s_hist_prev, vec2(tc0.x,  tc12.y), 0.0);
+    vec4 s2 = textureLod(s_hist_prev, vec2(tc12.x, tc12.y), 0.0);
+    vec4 s3 = textureLod(s_hist_prev, vec2(tc3.x,  tc12.y), 0.0);
+    vec4 s4 = textureLod(s_hist_prev, vec2(tc12.x, tc3.y),  0.0);
+
+    vec3 c0 = safe_rgb(s0.rgb);
+    vec3 c1 = safe_rgb(s1.rgb);
+    vec3 c2 = safe_rgb(s2.rgb);
+    vec3 c3 = safe_rgb(s3.rgb);
+    vec3 c4 = safe_rgb(s4.rgb);
+
+    float w_sum = wt0 + wt1 + wt2 + wt3 + wt4;
+    vec3 rgb = (c0 * wt0 + c1 * wt1 + c2 * wt2 + c3 * wt3 + c4 * wt4) / max(w_sum, 1e-5);
+    vec3 c_min = min(min(min(c0, c1), min(c2, c3)), c4);
+    vec3 c_max = max(max(max(c0, c1), max(c2, c3)), c4);
+    rgb = clamp(rgb, c_min, c_max);
+    return vec4(rgb, safe_unit(s2.a));
+}
+
+void main() {
+    const ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    const int ow = int(ubo.width);
+    const int oh = int(ubo.height);
+    if (px.x >= ow || px.y >= oh) {
+        return;
+    }
+
+    const int rw = int(ubo.width_lr);
+    const int rh = int(ubo.height_lr);
+    if (rw <= 0 || rh <= 0) {
+        return;
+    }
+
+    const ivec2 lr_hi = ivec2(rw - 1, rh - 1);
+    const vec2 uv = (vec2(px) + 0.5) * ubo.inv_size;
+    const vec2 lr_pos = (vec2(px) + 0.5) * ubo.inv_scale - ubo.jitter;
+    const bool preserve_a = (ubo.rcas_flags & 2u) != 0u;
+    const bool rev_z = (ubo.rcas_flags & 4u) != 0u;
+    const bool mv_display_res = (ubo.fsr_flags & 1u) != 0u;
+    const bool use_auto_exp = (ubo.fsr_flags & 2u) != 0u;
+    const uint profile = (ubo.fsr_flags >> 2u) & 3u;
+
+    const uint split_pct = (ubo.rcas_flags >> 8u) & 0xFFu;
+    const int  split_x   = (split_pct > 0u && split_pct < 100u)
+                               ? clamp(int((ubo.width * split_pct) / 100u), 1, max(ow - 2, 1))
+                               : -1;
+    const bool split_left = (split_x >= 0 && px.x < split_x);
+
+    float exposure = 1.0;
+    if (use_auto_exp) {
+        const float ev = texelFetch(t_exp, ivec2(0, 0), 0).r;
+        if (ev > 1e-4 && ev <= 4096.0) {
+            exposure = ev;
+        }
+    } else if (ubo.pre_exposure > 1e-4 && ubo.pre_exposure <= 4096.0) {
+        exposure = ubo.pre_exposure;
+    }
+
+    // Exact full-render-res unrolled 5-tap cross nearest-depth MV dilation (zero 2x2 blockiness!)
+    const ivec2 base_i = ivec2(floor(lr_pos));
+    const ivec2 lr_c   = clamp(base_i, ivec2(0), lr_hi);
+    float best_d = safe_depth(texelFetch(t_depth, lr_c, 0).r, rev_z);
+    ivec2 best_lr = lr_c;
+    const ivec2 dqL = ivec2(max(lr_c.x - 1, 0), lr_c.y);
+    const ivec2 dqR = ivec2(min(lr_c.x + 1, lr_hi.x), lr_c.y);
+    const ivec2 dqU = ivec2(lr_c.x, max(lr_c.y - 1, 0));
+    const ivec2 dqD = ivec2(lr_c.x, min(lr_c.y + 1, lr_hi.y));
+    const float ddL = safe_depth(texelFetch(t_depth, dqL, 0).r, rev_z);
+    if (rev_z ? (ddL > best_d) : (ddL < best_d)) { best_d = ddL; best_lr = dqL; }
+    const float ddR = safe_depth(texelFetch(t_depth, dqR, 0).r, rev_z);
+    if (rev_z ? (ddR > best_d) : (ddR < best_d)) { best_d = ddR; best_lr = dqR; }
+    const float ddU = safe_depth(texelFetch(t_depth, dqU, 0).r, rev_z);
+    if (rev_z ? (ddU > best_d) : (ddU < best_d)) { best_d = ddU; best_lr = dqU; }
+    const float ddD = safe_depth(texelFetch(t_depth, dqD, 0).r, rev_z);
+    if (rev_z ? (ddD > best_d) : (ddD < best_d)) { best_d = ddD; best_lr = dqD; }
+
+    ivec2 mv_p = best_lr;
+    if (mv_display_res) {
+        mv_p = clamp(ivec2(floor((vec2(best_lr) + 0.5) * ubo.scale)),
+                     ivec2(0),
+                     ivec2(ow - 1, oh - 1));
+    }
+    vec2 raw_mv = texelFetch(t_mv, mv_p, 0).xy;
+    if ((ubo.fsr_flags & 32u) != 0u) {
+        const bool mv_unorm = (raw_mv.x >= 0.0 && raw_mv.x <= 1.0 &&
+                               raw_mv.y >= 0.0 && raw_mv.y <= 1.0);
+        raw_mv = (mv_unorm && (raw_mv.x + raw_mv.y >= 1e-4))
+                     ? ((raw_mv - vec2(32767.0 / 65535.0)) * (1.0 / (0.499 * 0.5)))
+                     : vec2(0.0);
+    }
+    const float max_mv_abs = float(max(max(rw, rh), max(ow, oh)));
+    const bool  mv_ok      = (raw_mv.x >= -max_mv_abs && raw_mv.x <= max_mv_abs &&
+                              raw_mv.y >= -max_mv_abs && raw_mv.y <= max_mv_abs);
+    const vec2  mv         = clamp(mv_ok ? (raw_mv * ubo.mv_scale - ubo.mv_jitter_cancel) : vec2(0.0),
+                                   vec2(-2.0), vec2(2.0));
+
+    // Bilinearly sampled half-res masks for gentle anti-shimmer & accumulation tracking
+    const vec4 masks = textureLod(s_masks, uv, 0.0);
+    const float reactive    = safe_unit(masks.r);
+    const float disocc      = safe_unit(masks.g);
+    const float luma_instab = safe_unit(masks.b);
+    const float accum       = safe_unit(masks.a);
+
+    // Spatial reconstruction + YCoCg neighborhood moments:
+    //  - Native 1:1 AA (upsc_ratio <= 1.15): unrolled 5-tap cross Gaussian (strictly positive
+    //    weights, zero Lanczos2 ringing/jitter amplification, ~44% fewer color fetches)
+    //  - True upscaling (upsc_ratio > 1.15): streaming 3x3 Lanczos2ApproxSq + deringing
+    const float upsc_ratio = max(ubo.scale.x, ubo.scale.y);
+
+    vec3  m1 = vec3(0.0);
+    vec3  m2 = vec3(0.0);
+    float mw = 0.0;
+    vec3  nb_min = vec3(1e9);
+    vec3  nb_max = vec3(-1e9);
+    float nb_lin_peak = 0.0;
+    vec3  cur_tm;
+
+    if (upsc_ratio <= 1.15) {
+        vec3  g_sum = vec3(0.0);
+        float g_w   = 0.0;
+        accum_native_gauss_tap(base_i,                  lr_hi, lr_pos, exposure, g_sum, g_w, m1, m2, mw, nb_min, nb_max, nb_lin_peak);
+        accum_native_gauss_tap(base_i + ivec2(-1,  0),  lr_hi, lr_pos, exposure, g_sum, g_w, m1, m2, mw, nb_min, nb_max, nb_lin_peak);
+        accum_native_gauss_tap(base_i + ivec2( 1,  0),  lr_hi, lr_pos, exposure, g_sum, g_w, m1, m2, mw, nb_min, nb_max, nb_lin_peak);
+        accum_native_gauss_tap(base_i + ivec2( 0, -1),  lr_hi, lr_pos, exposure, g_sum, g_w, m1, m2, mw, nb_min, nb_max, nb_lin_peak);
+        accum_native_gauss_tap(base_i + ivec2( 0,  1),  lr_hi, lr_pos, exposure, g_sum, g_w, m1, m2, mw, nb_min, nb_max, nb_lin_peak);
+        accum_native_diag_tap(base_i + ivec2(-1, -1),   lr_hi, lr_pos, exposure, m1, m2, mw, nb_min, nb_max, nb_lin_peak);
+        accum_native_diag_tap(base_i + ivec2( 1, -1),   lr_hi, lr_pos, exposure, m1, m2, mw, nb_min, nb_max, nb_lin_peak);
+        accum_native_diag_tap(base_i + ivec2(-1,  1),   lr_hi, lr_pos, exposure, m1, m2, mw, nb_min, nb_max, nb_lin_peak);
+        accum_native_diag_tap(base_i + ivec2( 1,  1),   lr_hi, lr_pos, exposure, m1, m2, mw, nb_min, nb_max, nb_lin_peak);
+        cur_tm = clamp(g_sum / max(g_w, 1e-5), vec3(0.0), vec3(1.0));
+    } else {
+        float k_bias = clamp(upsc_ratio, 1.0, 1.99);
+        if (profile == 1u) {
+            k_bias = min(1.99, k_bias * 1.08);
+        } else if (profile == 2u) {
+            k_bias = max(1.0, k_bias * 0.94);
+        }
+        const float kernel_tight = mix(1.0, 1.35, clamp((k_bias - 1.0) * (1.0 / 0.99), 0.0, 1.0));
+
+        vec3  lanczos_sum = vec3(0.0);
+        float lanczos_w   = 0.0;
+        vec3  dering_min  = vec3(1e9);
+        vec3  dering_max  = vec3(-1e9);
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                const ivec2 q = clamp(base_i + ivec2(dx, dy), ivec2(0), lr_hi);
+                const vec3 c_lin = safe_rgb(texelFetch(t_color, q, 0).rgb) * exposure;
+                nb_lin_peak = max(nb_lin_peak, max(c_lin.r, max(c_lin.g, c_lin.b)));
+                const vec3 c_tm = tonemap_rgb(c_lin);
+                const vec2 d = (vec2(base_i + ivec2(dx, dy)) + 0.5) - lr_pos;
+                const float d2 = dot(d, d);
+                const float x2 = min(4.0, d2 * kernel_tight);
+                const float w_l = lanczos2_approx_sq(x2);
+
+                lanczos_sum += c_tm * w_l;
+                lanczos_w   += w_l;
+
+                dering_min = min(dering_min, c_tm);
+                dering_max = max(dering_max, c_tm);
+
+                const vec3 ycc = rgb_to_ycocg(c_tm);
+                const float w_m = exp2(-1.6 * d2);
+                m1 += ycc * w_m;
+                m2 += (ycc * ycc) * w_m;
+                mw += w_m;
+                nb_min = min(nb_min, ycc);
+                nb_max = max(nb_max, ycc);
+            }
+        }
+
+        cur_tm = (abs(lanczos_w) > 1e-4)
+                     ? clamp(lanczos_sum / lanczos_w, dering_min, dering_max)
+                     : clamp(0.5 * (dering_min + dering_max), vec3(0.0), vec3(1.0));
+    }
+    const vec3  cur_ycocg = rgb_to_ycocg(cur_tm);
+    const float safe_peak = clamp(nb_lin_peak * 1.25, 4.0, 65000.0);
+
+    vec3  out_rgb;
+    float new_lock = 0.0;
+
+    const vec2 prev_uv = uv + mv;
+    const bool oob = (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0);
+
+    // First-frame / camera-cut guard: NEVER sample s_hist_prev when ubo.reset != 0u
+    if (ubo.reset != 0u || oob) {
+        out_rgb  = clamp(inv_tonemap_rgb(cur_tm, safe_peak) / exposure, vec3(0.0), vec3(64000.0));
+        new_lock = 0.0;
+    } else {
+        const float cur_pre  = (ubo.pre_exposure > 1e-6 && ubo.pre_exposure <= 65504.0)
+                                   ? ubo.pre_exposure
+                                   : 1.0;
+        const float prev_pre = (ubo.prev_pre_exposure > 1e-6 && ubo.prev_pre_exposure <= 65504.0)
+                                   ? ubo.prev_pre_exposure
+                                   : cur_pre;
+        const float delta_pre_exp = use_auto_exp
+                                        ? clamp(cur_pre / prev_pre, 0.125, 8.0)
+                                        : 1.0;
+
+        // Native 1:1 uses 1-tap hardware bilinear history (zero Catmull-Rom ringing/vibration &
+        // 5x fewer fetches); true upscaling (>1.15x) uses 5-tap bicubic Catmull-Rom.
+        vec4 hist_raw;
+        if (upsc_ratio <= 1.15) {
+            const vec4 hs = textureLod(s_hist_prev, prev_uv, 0.0);
+            hist_raw = vec4(safe_rgb(hs.rgb), safe_unit(hs.a));
+        } else {
+            hist_raw = sample_history_catmull_rom(prev_uv, ubo.tex_size, ubo.inv_size);
+        }
+        const vec3 hist_tm = tonemap_rgb(hist_raw.rgb * delta_pre_exp * exposure);
+        vec3 hist_ycocg = rgb_to_ycocg(hist_tm);
+
+        const float vel_px = length(mv * ubo.tex_size);
+
+        // Tight anti-ghosting YCoCg ellipsoid rectification (matches 385877d stability)
+        const vec3 mean  = m1 / max(mw, 1e-5);
+        const vec3 sigma = sqrt(max(m2 / max(mw, 1e-5) - mean * mean, vec3(0.0)));
+        const float thin_conf = clamp((abs(cur_ycocg.x - mean.x) - 0.035) * 4.0, 0.0, 1.0);
+        const float lock_decay = max(disocc, max(reactive, clamp(vel_px * 0.08, 0.0, 0.85)));
+        new_lock = clamp(max(hist_raw.a * (1.0 - lock_decay) * 0.88,
+                             thin_conf * (1.0 - disocc) * (1.0 - reactive)),
+                         0.0, 1.0);
+        const float lock_contrib = new_lock * (1.0 - disocc) * (1.0 - reactive);
+
+        const float box_hi = (profile == 2u) ? 1.30 : ((profile == 1u) ? 1.05 : 1.15);
+        const float box_lo = (profile == 2u) ? 0.85 : ((profile == 1u) ? 0.70 : 0.75);
+        const float motion_tight = clamp(vel_px * 0.30 + reactive * 1.4 + disocc * 2.5, 0.0, 1.0);
+        const float relax = max(luma_instab, lock_contrib * 0.45) * accum * (1.0 - disocc) * (1.0 - reactive);
+        const float f_box_scale = mix(box_hi, box_lo, motion_tight) + relax * 0.25;
+        const vec3 box_vec = max(sigma * vec3(1.15, 1.0, 1.0) * f_box_scale,
+                                 vec3(0.008, 0.004, 0.004));
+
+        const vec3 hist_off = hist_ycocg - mean;
+        const float ellip_len = length(hist_off / box_vec);
+        if (ellip_len > 1.0) {
+            hist_ycocg = mean + hist_off / ellip_len;
+        }
+        // Hard 3x3 neighborhood YCoCg AABB clamp on motion / disocclusion (eliminates texture trails!)
+        const float aabb_w = clamp(max(disocc, max(reactive, clamp((vel_px - 0.25) * 0.5, 0.0, 1.0))), 0.0, 1.0);
+        if (aabb_w > 0.01) {
+            hist_ycocg = mix(hist_ycocg, clamp(hist_ycocg, nb_min, nb_max), aabb_w);
+        }
+        // Always bound temporal luma to 3x3 neighborhood [nb_min.x, nb_max.x] (stops static-camera HDR firefly ratcheting)
+        hist_ycocg.x = clamp(hist_ycocg.x, nb_min.x, nb_max.x);
+
+        // Responsive temporal blend (alpha_min = 0.16 on Balanced, immediate reset on disocc)
+        const float alpha_min = (profile == 2u) ? 0.120 : ((profile == 1u) ? 0.180 : 0.160);
+        float alpha = (profile == 2u) ? mix(0.24, 0.14, accum)
+                                      : ((profile == 1u) ? mix(0.32, 0.18, accum)
+                                                         : mix(0.28, 0.16, accum));
+        const float stab_w = clamp(max(luma_instab, lock_contrib * 0.45) *
+                                   (1.0 - disocc) * (1.0 - reactive),
+                                   0.0, 1.0);
+        alpha = mix(alpha, alpha_min, stab_w);
+        float vel_boost = clamp(vel_px * 0.050, 0.0, 0.45);
+        if (upsc_ratio <= 1.15) {
+            vel_boost *= mix(0.25, 1.0, clamp((ellip_len - 0.75) * 1.25, 0.0, 1.0));
+        }
+        alpha = max(alpha, vel_boost);
+        alpha = max(alpha, reactive * 0.55);
+        alpha = max(alpha, disocc * 0.90);
+        alpha = clamp(alpha, alpha_min, 1.0);
+
+        const vec3 blended_tm = max(ycocg_to_rgb(mix(hist_ycocg, cur_ycocg, alpha)), vec3(0.0));
+        out_rgb = clamp(inv_tonemap_rgb(blended_tm, safe_peak) / exposure, vec3(0.0), vec3(64000.0));
+    }
+
+    imageStore(rw_history, px, vec4(out_rgb, new_lock));
+
+    if (split_left) {
+        if ((ubo.rcas_flags & 8u) != 0u) {
+            const float out_a = preserve_a ? imageLoad(rw_output, px).a : 1.0;
+            const vec3 before_rgb = sample_color_bilinear_lr((vec2(px) + 0.5) * ubo.inv_scale, lr_hi);
+            imageStore(rw_output, px, vec4(before_rgb, out_a));
+        }
+        return;
+    }
+
+    const float out_a = preserve_a ? imageLoad(rw_output, px).a : 1.0;
+    imageStore(rw_output, px, vec4(out_rgb, out_a));
+}

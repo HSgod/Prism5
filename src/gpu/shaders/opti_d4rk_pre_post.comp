@@ -1,0 +1,174 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 countervolts and the d4r contributors
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Preset K (countervolts/d4r) Pre/Post Layer Transformations (Vulkan 1.1 / libps5vk):
+//   mode 0 (EMBED)      : enc0 16 -> 32 + ReLU
+//   mode 1 (EXPAND_SKP) : dec4..dec0 X -> 4C (sub-token q) + residual skip add
+//   mode 2 (MERGE)      : enc0..enc4 2x2 tokens (4C) -> KMerged[layer]
+//   mode 3 (HEAD)       : dec0 32 -> 40 (weight stride 48 cols)
+// Workgroup: 64x1, 0 B LDS, 0 private arrays, < 24 VGPRs, 0 OpIsNan/OpIsInf/tanh.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer ActA { uint data[]; } buf_a;
+layout(set = 0, binding = 1, std430) readonly buffer Weights { uint data[]; } buf_w;
+layout(set = 0, binding = 2, std430) buffer ActB { uint data[]; } buf_b;
+
+layout(push_constant) uniform D4rkNetPush {
+    uint layer_idx;
+    uint mode;
+    uint offsets_word_off;
+    uint w;
+    uint h;
+    int  sx;
+    int  sy;
+    uint c_dim;
+    uint heads;
+    uint x_dim;
+    uint src_off;
+    uint dst_off;
+    uint skip_off;
+    uint ao_off;
+    uint y_off;
+    uint active_wh;
+} pc;
+
+uint layer_off_f16(uint slot) {
+    return buf_w.data[pc.offsets_word_off + pc.layer_idx * 108u + slot];
+}
+
+float d2(uint a_pk, uint w_pk, float acc) {
+    vec2 a = unpackHalf2x16(a_pk);
+    vec2 w = unpackHalf2x16(w_pk);
+    return fma(a.x, w.x, fma(a.y, w.y, acc));
+}
+
+vec2 clamp_f16(vec2 v) {
+    float x = (v.x >= -65504.0 && v.x <= 65504.0) ? v.x : (v.x > 65504.0 ? 65504.0 : (v.x < -65504.0 ? -65504.0 : 0.0));
+    float y = (v.y >= -65504.0 && v.y <= 65504.0) ? v.y : (v.y > 65504.0 ? 65504.0 : (v.y < -65504.0 ? -65504.0 : 0.0));
+    return vec2(x, y);
+}
+
+void main() {
+    const uint act_w = pc.active_wh & 0xFFFFu;
+    const uint act_h = (pc.active_wh >> 16u) & 0xFFFFu;
+    const uint idx   = gl_GlobalInvocationID.x;
+    if (act_w == 0u || act_h == 0u || idx >= act_w * act_h) {
+        return;
+    }
+
+    const uint tx  = idx % act_w;
+    const uint ty  = idx / act_w;
+    const uint tok = ty * pc.w + tx;
+    const uint C   = pc.c_dim;
+    const uint HC  = C >> 1u;
+
+    if (pc.mode == 0u) {
+        // EMBED (enc0): 16 (8 dwords) -> C (32) + ReLU
+        const uint w_base = layer_off_f16(106u) >> 1u;
+        const uint b_base = layer_off_f16(107u) >> 1u;
+        const uint src_t  = pc.src_off + tok * 8u;
+        const uint dst_t  = pc.dst_off + tok * HC;
+        for (uint dp = 0u; dp < HC; ++dp) {
+            const uint oc0 = dp * 2u;
+            vec2 bv = unpackHalf2x16(buf_w.data[b_base + dp]);
+            float a0 = bv.x;
+            float a1 = bv.y;
+            for (uint kp = 0u; kp < 8u; ++kp) {
+                uint xv = buf_a.data[src_t + kp];
+                a0 = d2(xv, buf_w.data[w_base + kp * C + oc0], a0);
+                a1 = d2(xv, buf_w.data[w_base + kp * C + oc0 + 1u], a1);
+            }
+            vec2 out_v = max(clamp_f16(vec2(a0, a1)), vec2(0.0));
+            buf_a.data[dst_t + dp] = packHalf2x16(out_v);
+        }
+    } else if (pc.mode == 1u) {
+        // EXPAND + SKIP (dec4..dec0): low-res token (tx>>1, ty>>1) [x_dim] -> sub-token q [C] + skip
+        const uint w_base = layer_off_f16(104u) >> 1u;
+        const uint b_base = layer_off_f16(105u) >> 1u;
+        const uint lo_w   = pc.w >> 1u;
+        const uint lo_tok = (ty >> 1u) * lo_w + (tx >> 1u);
+        const uint q      = ((ty & 1u) << 1u) | (tx & 1u);
+        const uint XH     = pc.x_dim >> 1u;
+        const uint N4C    = C * 4u;
+        const uint src_t  = pc.src_off + lo_tok * XH;
+        const uint dst_t  = pc.dst_off + tok * HC;
+        const uint skp_t  = pc.skip_off + tok * HC;
+        for (uint dp = 0u; dp < HC; ++dp) {
+            const uint col0 = q * C + dp * 2u;
+            vec2 bv = unpackHalf2x16(buf_w.data[b_base + (col0 >> 1u)]);
+            float a0 = bv.x;
+            float a1 = bv.y;
+            for (uint kp = 0u; kp < XH; ++kp) {
+                uint xv = buf_a.data[src_t + kp];
+                a0 = d2(xv, buf_w.data[w_base + kp * N4C + col0], a0);
+                a1 = d2(xv, buf_w.data[w_base + kp * N4C + col0 + 1u], a1);
+            }
+            vec2 exp_f16 = unpackHalf2x16(packHalf2x16(clamp_f16(vec2(a0, a1))));
+            vec2 sk_f16  = unpackHalf2x16(buf_a.data[skp_t + dp]);
+            buf_a.data[dst_t + dp] = packHalf2x16(clamp_f16(exp_f16 + sk_f16));
+        }
+    } else if (pc.mode == 2u) {
+        // PATCH MERGE (enc0..enc4): 2x2 high-res tokens (4C) -> x_dim (weight stride mn = align16(x_dim))
+        const uint w_base = layer_off_f16(104u) >> 1u;
+        const uint b_base = layer_off_f16(105u) >> 1u;
+        const uint hi_w   = pc.w * 2u;
+        const uint XH     = pc.x_dim >> 1u;
+        const uint mn     = (pc.x_dim + 15u) & ~15u;
+        const uint dst_t  = pc.dst_off + tok * XH;
+        const uint t00    = pc.src_off + ((ty * 2u) * hi_w + (tx * 2u)) * HC;
+        const uint t01    = pc.src_off + ((ty * 2u) * hi_w + (tx * 2u + 1u)) * HC;
+        const uint t10    = pc.src_off + ((ty * 2u + 1u) * hi_w + (tx * 2u)) * HC;
+        const uint t11    = pc.src_off + ((ty * 2u + 1u) * hi_w + (tx * 2u + 1u)) * HC;
+        for (uint dp = 0u; dp < XH; ++dp) {
+            const uint oc0 = dp * 2u;
+            vec2 bv = unpackHalf2x16(buf_w.data[b_base + dp]);
+            float a0 = bv.x;
+            float a1 = bv.y;
+            for (uint kp = 0u; kp < HC; ++kp) {
+                uint v0 = buf_a.data[t00 + kp];
+                a0 = d2(v0, buf_w.data[w_base + kp * mn + oc0], a0);
+                a1 = d2(v0, buf_w.data[w_base + kp * mn + oc0 + 1u], a1);
+            }
+            for (uint kp = 0u; kp < HC; ++kp) {
+                uint v1 = buf_a.data[t01 + kp];
+                uint rw = (HC + kp) * mn;
+                a0 = d2(v1, buf_w.data[w_base + rw + oc0], a0);
+                a1 = d2(v1, buf_w.data[w_base + rw + oc0 + 1u], a1);
+            }
+            for (uint kp = 0u; kp < HC; ++kp) {
+                uint v2 = buf_a.data[t10 + kp];
+                uint rw = (2u * HC + kp) * mn;
+                a0 = d2(v2, buf_w.data[w_base + rw + oc0], a0);
+                a1 = d2(v2, buf_w.data[w_base + rw + oc0 + 1u], a1);
+            }
+            for (uint kp = 0u; kp < HC; ++kp) {
+                uint v3 = buf_a.data[t11 + kp];
+                uint rw = (3u * HC + kp) * mn;
+                a0 = d2(v3, buf_w.data[w_base + rw + oc0], a0);
+                a1 = d2(v3, buf_w.data[w_base + rw + oc0 + 1u], a1);
+            }
+            buf_a.data[dst_t + dp] = packHalf2x16(clamp_f16(vec2(a0, a1)));
+        }
+    } else {
+        // HEAD (dec0): C (32) -> 40 (20 dwords; weight matrix has stride 48 cols)
+        const uint w_base = layer_off_f16(106u) >> 1u;
+        const uint b_base = layer_off_f16(107u) >> 1u;
+        const uint src_t  = pc.src_off + tok * HC;
+        const uint dst_t  = pc.dst_off + tok * 20u;
+        for (uint dp = 0u; dp < 20u; ++dp) {
+            const uint oc0 = dp * 2u;
+            vec2 bv = unpackHalf2x16(buf_w.data[b_base + dp]);
+            float a0 = bv.x;
+            float a1 = bv.y;
+            for (uint kp = 0u; kp < HC; ++kp) {
+                uint xv = buf_a.data[src_t + kp];
+                a0 = d2(xv, buf_w.data[w_base + kp * 48u + oc0], a0);
+                a1 = d2(xv, buf_w.data[w_base + kp * 48u + oc0 + 1u], a1);
+            }
+            buf_a.data[dst_t + dp] = packHalf2x16(clamp_f16(vec2(a0, a1)));
+        }
+    }
+}

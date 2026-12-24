@@ -1,0 +1,173 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 Advanced Micro Devices, Inc. (AMD FidelityFX SDK 2.4.0 FSR 3.1.6,
+// commit 7539ae8b6568ad29ed78a753404351daf3b5cca7, Kits/FidelityFX/upscalers/fsr3/)
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Pass 2 of Prism5 MIT AMD FSR 3.1.6 Upscaler: Depth Disocclusion, MV Divergence
+// Reactivity, Multi-Frame Luma Instability Anti-Shimmer & Temporal Accumulation State.
+// Runs over explicit prep grid (ubo.prep_wh). Uses texelFetch ONLY on R32F depth
+// (never linear-filtered), skips all previous-frame reads when ubo.reset != 0u
+// (first-frame uninitialized-VRAM protection), 0 arrays, 0 OpIsNan/OpIsInf/tanh, 0 B LDS.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D t_dilated_mv_luma;
+layout(set = 0, binding = 1) uniform texture2D t_dilated_depth_cur;
+layout(set = 0, binding = 2) uniform texture2D t_dilated_depth_prev;
+layout(set = 0, binding = 3) uniform sampler2D s_luma_accum_prev;
+
+layout(set = 0, binding = 4, std140) uniform OptiUpscaleConstants {
+    vec2  inv_size;
+    vec2  scale;
+    vec2  inv_scale;
+    vec2  jitter;
+    vec2  mv_scale;
+    vec2  tex_size;
+    vec2  max_render_size;
+    vec2  mv_jitter_cancel;
+    uint  width;
+    uint  height;
+    uint  reset;
+    uint  width_lr;
+    uint  height_lr;
+    float pre_exposure;
+    float prev_pre_exposure;
+    uint  rcas_flags;
+    float rcas_sharpness;
+    uint  grade_packed;
+    uint  build_tag;
+    uint  exp_step_mode;
+    uint  prep_wh;
+    float reactive_scale;
+    uint  fsr_flags;
+    uint  reserved_fsr;
+} ubo;
+
+layout(set = 0, binding = 5, rgba8) uniform writeonly image2D u_masks;
+layout(set = 0, binding = 6, rgba8) uniform writeonly image2D u_luma_accum_cur;
+
+float safe_depth(float d, bool rev_z) {
+    if (d >= 0.0 && d <= 1.0) {
+        return d;
+    }
+    return rev_z ? 0.0 : 1.0;
+}
+
+float safe_unit(float x) {
+    if (x >= 0.0 && x <= 1.0) {
+        return x;
+    }
+    return x > 1.0 ? 1.0 : 0.0;
+}
+
+void main() {
+    const int prep_w = int(ubo.prep_wh & 0xFFFFu);
+    const int prep_h = int((ubo.prep_wh >> 16u) & 0xFFFFu);
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (prep_w <= 0 || prep_h <= 0 || p.x >= prep_w || p.y >= prep_h) {
+        return;
+    }
+
+    const vec4 dml = texelFetch(t_dilated_mv_luma, p, 0);
+    const vec2 mv = clamp(dml.xy, vec2(-2.0), vec2(2.0));
+    const float cur_luma = safe_unit(dml.z);
+
+    // First-frame / camera-cut guard: NEVER sample previous-frame VRAM before initialization
+    if (ubo.reset != 0u) {
+        imageStore(u_masks, p, vec4(0.0, 1.0, 0.0, 0.0));
+        imageStore(u_luma_accum_cur, p, vec4(cur_luma, cur_luma, cur_luma, 0.0));
+        return;
+    }
+
+    const bool  rev_z   = (ubo.rcas_flags & 4u) != 0u;
+    const uint  profile = (ubo.fsr_flags >> 2u) & 3u;
+    const float r_scale = (ubo.reactive_scale >= 0.0 && ubo.reactive_scale <= 2.0)
+                              ? ubo.reactive_scale
+                              : 1.0;
+    const ivec2 hi = ivec2(prep_w - 1, prep_h - 1);
+    const vec2  prep_sz = vec2(float(prep_w), float(prep_h));
+    const vec2  uv = (vec2(p) + 0.5) / prep_sz;
+    const vec2  prev_uv = uv + mv;
+    const bool  oob = (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0);
+
+    // 4-tap MV divergence & local luma span (streaming scalars, zero arrays)
+    const vec4 sL = texelFetch(t_dilated_mv_luma, clamp(p + ivec2(-1, 0), ivec2(0), hi), 0);
+    const vec4 sR = texelFetch(t_dilated_mv_luma, clamp(p + ivec2(1, 0),  ivec2(0), hi), 0);
+    const vec4 sU = texelFetch(t_dilated_mv_luma, clamp(p + ivec2(0, -1), ivec2(0), hi), 0);
+    const vec4 sD = texelFetch(t_dilated_mv_luma, clamp(p + ivec2(0, 1),  ivec2(0), hi), 0);
+
+    const float mv_div = 0.5 * (length((sR.xy - sL.xy) * ubo.tex_size) +
+                                length((sD.xy - sU.xy) * ubo.tex_size));
+    const float mv_reactive = clamp((mv_div - 1.5) * 0.14, 0.0, 1.0);
+
+    const float l_min = min(cur_luma, min(min(safe_unit(sL.z), safe_unit(sR.z)),
+                                          min(safe_unit(sU.z), safe_unit(sD.z))));
+    const float l_max = max(cur_luma, max(max(safe_unit(sL.z), safe_unit(sR.z)),
+                                          max(safe_unit(sU.z), safe_unit(sD.z))));
+    const float local_luma_span = l_max - l_min;
+
+    if (oob) {
+        const float reactive_oob = clamp(mv_reactive * r_scale, 0.0, 1.0);
+        imageStore(u_masks, p, vec4(reactive_oob, 1.0, 0.0, 0.0));
+        imageStore(u_luma_accum_cur, p, vec4(cur_luma, cur_luma, cur_luma, 0.0));
+        return;
+    }
+
+    // 2x2 texelFetch previous-frame depth disocclusion (reversed-Z aware, velocity-gated)
+    const float cur_d = safe_depth(texelFetch(t_dilated_depth_cur, p, 0).r, rev_z);
+    const vec2 prev_coord = prev_uv * prep_sz - 0.5;
+    const ivec2 p0 = clamp(ivec2(floor(prev_coord)), ivec2(0), hi);
+    const ivec2 p1 = clamp(p0 + ivec2(1, 1), ivec2(0), hi);
+
+    const float d00 = safe_depth(texelFetch(t_dilated_depth_prev, p0, 0).r, rev_z);
+    const float d10 = safe_depth(texelFetch(t_dilated_depth_prev, ivec2(p1.x, p0.y), 0).r, rev_z);
+    const float d01 = safe_depth(texelFetch(t_dilated_depth_prev, ivec2(p0.x, p1.y), 0).r, rev_z);
+    const float d11 = safe_depth(texelFetch(t_dilated_depth_prev, p1, 0).r, rev_z);
+
+    float d_closest = d00;
+    float best_diff = abs(cur_d - d00);
+    float diff_t = abs(cur_d - d10);
+    if (diff_t < best_diff) { best_diff = diff_t; d_closest = d10; }
+    diff_t = abs(cur_d - d01);
+    if (diff_t < best_diff) { best_diff = diff_t; d_closest = d01; }
+    diff_t = abs(cur_d - d11);
+    if (diff_t < best_diff) { best_diff = diff_t; d_closest = d11; }
+
+    const float d_ref = rev_z
+                            ? max(min(cur_d, d_closest), 1e-5)
+                            : max(min(1.0 - cur_d, 1.0 - d_closest), 1e-5);
+    const float rel_jump = best_diff / (d_ref + 0.004);
+    // Keep depth-jump disocclusion active even when vel_px == 0 (static background
+    // newly uncovered behind a moving object MUST reset history immediately!)
+    const float disocc   = clamp((rel_jump - 0.20) * 2.2, 0.0, 1.0);
+
+    // Multi-frame luma history [L_{n-1}, L_{n-2}, L_{n-3}] & prior accumulation weight
+    const vec4 hist_la = textureLod(s_luma_accum_prev, prev_uv, 0.0);
+    const float l1 = safe_unit(hist_la.r);
+    const float l2 = safe_unit(hist_la.g);
+    const float l3 = safe_unit(hist_la.b);
+    const float prev_accum = safe_unit(hist_la.a);
+
+    // Shading-change detector (dynamic shadows, reflections, muzzle flash; slow-zoom jitter safe)
+    const float luma_diff = abs(cur_luma - l1);
+    const float shading_change = clamp((luma_diff - max(local_luma_span * 0.85, 0.075)) * 2.0, 0.0, 0.65);
+
+    // Official MIT FSR 3.1.6 alternating-sign luma instability anti-shimmer detector
+    const float diff01 = cur_luma - l1;
+    const float diff12 = l1 - l2;
+    const float diff23 = l2 - l3;
+    const float osc1 = (diff01 * diff12 < 0.0) ? min(abs(diff01), abs(diff12)) : 0.0;
+    const float osc2 = (diff12 * diff23 < 0.0) ? min(abs(diff12), abs(diff23)) : 0.0;
+    const float instab_gain = (profile == 2u) ? 7.5 : ((profile == 1u) ? 4.0 : 5.5);
+    const float luma_instab = clamp((max(osc1, osc2) - 0.015) * instab_gain, 0.0, 1.0) * (1.0 - disocc);
+
+    // Reactive mask & official FSR 3.1.6 UpdateAccumulation (+0.333/frame, reset on disocc)
+    const float reactive = clamp(max(mv_reactive, shading_change * 0.85) * r_scale, 0.0, 1.0);
+    const float acc_decay = max(disocc, max(shading_change * 0.75, reactive * 0.5));
+    const float new_accum = clamp(prev_accum * (1.0 - acc_decay) + (1.0 / 3.0) * (1.0 - disocc), 0.0, 1.0);
+
+    imageStore(u_masks, p, vec4(reactive, disocc, luma_instab, new_accum));
+    imageStore(u_luma_accum_cur, p, vec4(cur_luma, l1, l2, new_accum));
+}

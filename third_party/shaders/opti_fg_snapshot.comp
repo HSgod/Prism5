@@ -1,0 +1,28 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Lightweight GPU-only frame snapshot pass: copies the current upscaled RGBA16F
+// output surface into our ping-pong previous-frame history image so Frame
+// Generation has true Frame N-1 and Frame N without any CPU copy.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D t_src;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D rw_dst;
+
+layout(push_constant) uniform OptiFgSnapPc {
+    uint width;
+    uint height;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+void main() {
+    ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= int(pc.width) || o.y >= int(pc.height)) {
+        return;
+    }
+    imageStore(rw_dst, o, texelFetch(t_src, o, 0));
+}

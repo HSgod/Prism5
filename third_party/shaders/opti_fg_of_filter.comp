@@ -1,0 +1,121 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Pass 3 of Prism5 Standalone Swapchain Optical-Flow Frame Generation:
+// Edge-preserving 3x3 outlier-rejecting median-guided bilateral flow filter +
+// neighborhood flow-variance confidence attenuation + packed spatial edge / scene-cut
+// channel on 480x270 RGBA16F (.rg = flow, .b = confidence, .a = 2.0 on global cut else
+// spatial flow-discontinuity edge mask [0.0, 1.0]).
+// Zero OpIsNan/OpIsInf, zero arrays, < 24 VGPRs (zero spill).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform OptiFgOfPc {
+    uint  src_wh;    // low16: flow_w, high16: flow_h
+    uint  dst_wh;    // low16: flow_w, high16: flow_h
+    uint  flags;     // bit 0: is_coarse (L4..L0 intermediate), bit 1: is_bwd_fine (240x135 final bwd)
+    uint  level;
+    float scale_x;
+    float scale_y;
+    uint  coarse_wh;
+    uint  _pad;
+} pc;
+
+layout(set = 0, binding = 0) uniform texture2D t_flow_in;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D rw_flow_out;
+
+vec2 med3(vec2 a, vec2 b, vec2 c) {
+    return max(min(a, b), min(max(a, b), c));
+}
+
+vec2 load_mv(ivec2 p, ivec2 hi) {
+    vec2 v = texelFetch(t_flow_in, clamp(p, ivec2(0), hi), 0).rg;
+    return all(bvec2(abs(v.x) < 256.0, abs(v.y) < 256.0)) ? v : vec2(0.0);
+}
+
+vec3 load_flow_conf(ivec2 p, ivec2 hi) {
+    vec4  s = texelFetch(t_flow_in, clamp(p, ivec2(0), hi), 0);
+    vec2  v = all(bvec2(abs(s.x) < 256.0, abs(s.y) < 256.0)) ? s.xy : vec2(0.0);
+    float c = all(bvec2(s.z >= 0.0, s.z <= 1.0)) ? s.z : 0.0;
+    return vec3(v, c);
+}
+
+void main() {
+    uint  dst_w = max(pc.dst_wh & 0xFFFFu, 1u);
+    uint  dst_h = max(pc.dst_wh >> 16u, 1u);
+    ivec2 o     = ivec2(gl_GlobalInvocationID.xy);
+    if (any(bvec2(o.x >= int(dst_w), o.y >= int(dst_h)))) {
+        return;
+    }
+
+    bool is_coarse   = (pc.flags & 1u) != 0u;
+    bool is_bwd_fine = (pc.flags & 2u) != 0u;
+    vec4 c11         = texelFetch(t_flow_in, o, 0);
+    if (c11.a > 0.5) {
+        imageStore(rw_flow_out, o, vec4(0.0, 0.0, 0.0, 2.0));
+        return;
+    }
+
+    ivec2 hi     = ivec2(int(dst_w) - 1, int(dst_h) - 1);
+    float c_conf = all(bvec2(c11.z >= 0.0, c11.z <= 1.0)) ? c11.z : 0.0;
+
+    // Pass 1: separable 3x3 median-of-medians anchor (kills isolated spike blocks)
+    vec2 r0 = med3(load_mv(o + ivec2(-1, -1), hi),
+                   load_mv(o + ivec2( 0, -1), hi),
+                   load_mv(o + ivec2( 1, -1), hi));
+    vec2 r1 = med3(load_mv(o + ivec2(-1,  0), hi),
+                   load_mv(o,                 hi),
+                   load_mv(o + ivec2( 1,  0), hi));
+    vec2 r2 = med3(load_mv(o + ivec2(-1,  1), hi),
+                   load_mv(o + ivec2( 0,  1), hi),
+                   load_mv(o + ivec2( 1,  1), hi));
+    vec2 med = med3(r0, r1, r2);
+
+    // Pass 2: outlier-rejecting confidence-weighted rational bilateral smooth around med
+    // (L1-resident 3x3 fetches; preserves sharp foreground silhouettes while removing cell steps)
+    float wr_k     = is_coarse ? 0.50 : (is_bwd_fine ? 5.0 : 1.4);
+    vec2  mv_sum   = vec2(0.0);
+    float w_sum    = 0.0;
+    float conf_sum = 0.0;
+    float spread   = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec3  s  = load_flow_conf(o + ivec2(dx, dy), hi);
+            vec2  dv = abs(s.xy - med);
+            float d  = dv.x + dv.y;
+            float sp = all(bvec2(dx == 0, dy == 0))
+                           ? 2.0
+                           : (any(bvec2(dx == 0, dy == 0)) ? 1.25 : 0.75);
+            float wr = 1.0 / (1.0 + d * d * wr_k);
+            float wc = max(s.z, 0.08);
+            float w  = sp * wr * wc;
+            mv_sum   += s.xy * w;
+            w_sum    += w;
+            conf_sum += s.z * sp;
+            spread   += d;
+        }
+    }
+
+    vec2  out_mv    = (w_sum > 1e-4) ? (mv_sum / w_sum) : med;
+    float avg_conf  = conf_sum * (1.0 / 10.0);
+    float mean_dev  = spread * (1.0 / 9.0);
+    float base_conf = mix(c_conf, avg_conf, 0.5);
+    float mv_l1     = abs(out_mv.x) + abs(out_mv.y);
+    float edge_base = is_bwd_fine ? 0.40 : 0.80;
+    float edge_span = is_bwd_fine ? 1.20 : 2.40;
+    float e0        = max(edge_base, 0.05 * mv_l1);
+    float var_att   = 1.0 - clamp((mean_dev - (is_bwd_fine ? 0.75 : 1.50)) * 0.16, 0.0, 0.45);
+    float out_conf  = clamp(base_conf * var_att, 0.0, 1.0);
+    float out_edge  = is_coarse ? 0.0 : clamp((mean_dev - e0) * (1.0 / edge_span), 0.0, 1.0);
+
+    float max_mv    = is_coarse ? 144.0 : (is_bwd_fine ? 36.0 : 72.0);
+    float snap_eps  = is_bwd_fine ? 0.025 : 0.05;
+    if (all(bvec2(!is_coarse, mv_l1 < snap_eps))) {
+        out_mv = vec2(0.0);
+    }
+    out_mv = clamp(out_mv, vec2(-max_mv), vec2(max_mv));
+
+    imageStore(rw_flow_out, o, vec4(out_mv, out_conf, out_edge));
+}

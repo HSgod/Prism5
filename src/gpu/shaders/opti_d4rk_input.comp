@@ -1,0 +1,297 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 countervolts and the d4r contributors
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Preset K (countervolts/d4r) Input Stage ported to Vulkan 1.1 / PS5 libps5vk.
+// Produces 16 packed FP16 channels (8 uint32 words) per 4x4-pixel token:
+//   4 x (sRGB compressed current luma, sRGB compressed history luma,
+//        reprojected token feature avg, 3x3 neighbourhood history mismatch).
+// Workgroup: 8x8 (64 invocations = 4x4 tokens, 4 threads per token).
+// Zero-spill compliance: 1 KiB LDS (s_feat[64]), 0 private arrays, 0 subgroup
+// ops, 0 OpIsNan/OpIsInf/tanh, 0 textureSize/imageSize, 100% uniform barrier.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D t_color;
+layout(set = 0, binding = 1) uniform texture2D t_depth;
+layout(set = 0, binding = 2) uniform texture2D t_mv;
+layout(set = 0, binding = 3) uniform sampler2D s_hist_prev;
+layout(set = 0, binding = 4) uniform sampler2D s_feat_prev;
+layout(set = 0, binding = 5) uniform texture2D t_exp;
+
+layout(set = 0, binding = 6, std140) uniform OptiUpscaleConstants {
+    vec2  inv_size;
+    vec2  scale;
+    vec2  inv_scale;
+    vec2  jitter;
+    vec2  mv_scale;
+    vec2  tex_size;
+    vec2  max_render_size;
+    vec2  mv_jitter_cancel;
+    uint  width;
+    uint  height;
+    uint  reset;
+    uint  width_lr;
+    uint  height_lr;
+    float pre_exposure;
+    float prev_pre_exposure;
+    uint  rcas_flags;
+    float rcas_sharpness;
+    uint  grade_packed;
+    uint  build_tag;
+    uint  exp_step_mode;
+    uint  prep_wh;
+    float reactive_scale;
+    uint  fsr_flags;
+    uint  reserved_fsr;
+} ubo;
+
+layout(set = 0, binding = 7, std430) writeonly buffer ActA { uint data[]; } buf_a;
+
+layout(push_constant) uniform D4rkStagePush {
+    uint  tok_w;
+    uint  tok_h;
+    uint  buf_off;
+    uint  lut_word_off;
+    uint  lut_table_count;
+    uint  flags;
+    float sharpness;
+    uint  pad0;
+    uint  pad1;
+    uint  pad2;
+    uint  pad3;
+    uint  pad4;
+    uint  pad5;
+    uint  pad6;
+    uint  pad7;
+    uint  pad8;
+} pc;
+
+shared vec4 s_feat[64];
+
+bool is_finite_f(float x) {
+    return (x >= -65504.0) && (x <= 65504.0);
+}
+
+float safe_f(float x) {
+    return is_finite_f(x) ? x : 0.0;
+}
+
+float round_half_away(float x) {
+    float t = trunc(x);
+    return (abs(x - t) >= 0.5) ? (t + sign(x)) : t;
+}
+
+float expand_k(float v) {
+    float thr = uintBitsToFloat(0x3F7FBE88u); // ~0.99900102
+    if (v < thr) {
+        return 1.0 / max(1.0 - v, 1e-6);
+    }
+    float y = (v + uintBitsToFloat(0x3C4FAE29u)) * 9.0;
+    float ex = exp2(min(y * uintBitsToFloat(0x3FB8AA3Bu), 20.0));
+    return (ex - 1.0) / max(9.0 * v, 1e-6);
+}
+
+float log_k(float y) {
+    float m = max(y, 0.0);
+    return (log2(fma(m, 12.0, 1.0)) * uintBitsToFloat(0x3F317218u)) / (m + 1e-6);
+}
+
+float srgb_enc(float v) {
+    float x = clamp(v, 0.0, 1.0);
+    return (x > 0.0031308) ? fma(exp2(log2(x) * (1.0 / 2.4)), 1.055, -0.055) : (12.92 * x);
+}
+
+vec3 rgb_to_ycocg(vec3 c) {
+    return vec3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+                0.5 * c.r - 0.5 * c.b,
+                0.5 * c.g - 0.25 * c.r - 0.25 * c.b);
+}
+
+ivec2 nearest_lr(vec2 pix_centre, vec2 out2rnd, vec2 rnd_offs) {
+    vec2 r = pix_centre * out2rnd - 0.5 + rnd_offs;
+    return ivec2(int(round_half_away(r.x)), int(round_half_away(r.y)));
+}
+
+float fetch_depth(ivec2 t, ivec2 lr_hi, bool rev_z) {
+    ivec2 q = clamp(t, ivec2(0), lr_hi);
+    float d = texelFetch(t_depth, q, 0).r;
+    if (!is_finite_f(d)) {
+        d = rev_z ? 0.0 : 1.0;
+    }
+    return rev_z ? d : -d;
+}
+
+vec2 fetch_motion_px(ivec2 t, ivec2 mv_hi) {
+    ivec2 q = clamp(t, ivec2(0), mv_hi);
+    vec2 raw = texelFetch(t_mv, q, 0).xy;
+    if ((ubo.fsr_flags & 32u) != 0u) {
+        const bool valid_mv = all(greaterThanEqual(raw, vec2(0.0))) &&
+                              all(lessThanEqual(raw, vec2(1.0))) && raw.x + raw.y >= 1e-4;
+        raw = valid_mv ? (raw - vec2(32767.0 / 65535.0)) / (0.499 * 0.5) : vec2(0.0);
+    }
+    vec2 mv_uv = vec2(safe_f(raw.x), safe_f(raw.y)) * ubo.mv_scale - ubo.mv_jitter_cancel;
+    return clamp(mv_uv, vec2(-2.0), vec2(2.0)) * ubo.tex_size;
+}
+
+vec2 motion_of(ivec2 t, ivec2 lr_hi, ivec2 mv_hi, bool rev_z, bool disp_mv) {
+    if (disp_mv) {
+        return fetch_motion_px(t, mv_hi);
+    }
+    float d0  = fetch_depth(t, lr_hi, rev_z);
+    float dmm = fetch_depth(t + ivec2(-1, -1), lr_hi, rev_z);
+    float dpm = fetch_depth(t + ivec2(1, -1), lr_hi, rev_z);
+    float dmp = fetch_depth(t + ivec2(-1, 1), lr_hi, rev_z);
+    float dpp = fetch_depth(t + ivec2(1, 1), lr_hi, rev_z);
+    ivec2 off = ivec2(0);
+    if (d0 < 0.5 * (dmm + dpp) - 0.001 * abs(d0) ||
+        d0 < 0.5 * (dpm + dmp) - 0.001 * abs(d0)) {
+        float m = d0;
+        if (dmm > m) { m = dmm; off = ivec2(-1, -1); }
+        if (dpm > m) { m = dpm; off = ivec2(1, -1); }
+        if (dmp > m) { m = dmp; off = ivec2(-1, 1); }
+        if (dpp > m) { off = ivec2(1, 1); }
+    }
+    return fetch_motion_px(t + off, mv_hi);
+}
+
+vec3 fetch_colour(ivec2 t, ivec2 lr_hi, float expo) {
+    ivec2 q = clamp(t, ivec2(0), lr_hi);
+    vec3 c = texelFetch(t_color, q, 0).rgb;
+    float r = (c.r > 0.0 && c.r <= 64000.0) ? c.r : (c.r > 64000.0 ? 64000.0 : 0.0);
+    float g = (c.g > 0.0 && c.g <= 64000.0) ? c.g : (c.g > 64000.0 ? 64000.0 : 0.0);
+    float b = (c.b > 0.0 && c.b <= 64000.0) ? c.b : (c.b > 64000.0 ? 64000.0 : 0.0);
+    return vec3(r, g, b) * expo;
+}
+
+void main() {
+    const ivec2 tok = ivec2(gl_GlobalInvocationID.xy) >> 1;
+    const ivec2 sub = ivec2(gl_GlobalInvocationID.xy) & 1;
+    const int   s   = sub.x + 2 * sub.y;
+    const uint  tid = gl_LocalInvocationIndex;
+    const int   tw  = int(pc.tok_w);
+    const int   th  = int(pc.tok_h);
+    const bool  in_b = (tok.x < tw && tok.y < th && tw > 0 && th > 0);
+
+    vec4 feat_local = vec4(0.0);
+    vec4 res_local  = vec4(0.0);
+
+    if (in_b && ubo.width > 0u && ubo.height > 0u && ubo.width_lr > 0u && ubo.height_lr > 0u) {
+        const bool rev_z        = (ubo.rcas_flags & 4u) != 0u;
+        const bool disp_mv      = (ubo.fsr_flags & 1u) != 0u;
+        const bool use_auto_exp = (ubo.fsr_flags & 2u) != 0u;
+
+        float expo = 1.0;
+        if (use_auto_exp) {
+            float ev = texelFetch(t_exp, ivec2(0, 0), 0).r;
+            if (ev > 1e-4 && ev <= 4096.0) {
+                expo = ev;
+            }
+        } else if (ubo.pre_exposure > 1e-4 && ubo.pre_exposure <= 4096.0) {
+            expo = ubo.pre_exposure;
+        }
+        const float cur_pre    = (ubo.pre_exposure > 1e-6 && ubo.pre_exposure <= 65504.0) ? ubo.pre_exposure : 1.0;
+        const float prev_pre   = (ubo.prev_pre_exposure > 1e-6 && ubo.prev_pre_exposure <= 65504.0) ? ubo.prev_pre_exposure : cur_pre;
+        const float expo_ratio = use_auto_exp ? clamp(cur_pre / prev_pre, 0.125, 8.0) : 1.0;
+
+        const ivec2 lr_hi = ivec2(int(ubo.width_lr) - 1, int(ubo.height_lr) - 1);
+        const ivec2 mv_hi = disp_mv ? ivec2(int(ubo.width) - 1, int(ubo.height) - 1) : lr_hi;
+        const vec2  out2rnd  = ubo.inv_scale;
+        const vec2  rnd_offs = -ubo.jitter;
+        const vec2  tok_ctr  = (vec2(tok) + 0.5) * 4.0;
+        const vec2  tok2uv   = vec2(1.0 / (4.0 * float(tw)), 1.0 / (4.0 * float(th)));
+        const ivec2 X        = tok * 4 + sub * 2;
+        const float min_w    = 1e-4;
+
+        // 3x3 current neighbourhood statistics (range-compressed YCoCg + log-compressed min/max)
+        const ivec2 c0 = nearest_lr(vec2(X) + 1.0, out2rnd, rnd_offs);
+        vec3 S  = vec3(0.0);
+        vec3 lo = vec3(1e30);
+        vec3 hi = vec3(-1e30);
+        for (int ky = -1; ky <= 1; ++ky) {
+            for (int kx = -1; kx <= 1; ++kx) {
+                vec3 c = rgb_to_ycocg(fetch_colour(c0 + ivec2(kx, ky), lr_hi, expo));
+                S = fma(vec3(max(1.0 / (c.x + 1.0), min_w)), c, S);
+                vec3 L = c * log_k(c.x);
+                lo = min(lo, L);
+                hi = max(hi, L);
+            }
+        }
+        const vec3 m     = S * (1.0 / 9.0);
+        const vec3 avg   = m / max(1.0 - m.x, min_w);
+        const vec3 A     = avg * log_k(avg.x);
+        const vec3 halfr = 0.5 * (hi - lo);
+        const vec3 den   = 8.0 * (hi - lo) + 1.0;
+
+        const int jr = 2 * sub.x + (1 - sub.y);
+        bool  invalid  = (ubo.reset != 0u);
+        float mismatch = 0.0;
+        vec2  dqr      = vec2(0.0);
+        float Yh_raw   = 0.0;
+
+        for (int j = 0; j < 4; ++j) {
+            ivec2 pj = X + ivec2(j & 1, j >> 1);
+            vec2  pc_px = vec2(pj) + 0.5;
+            vec2  dqj = motion_of(disp_mv ? pj : nearest_lr(pc_px, out2rnd, rnd_offs),
+                                  lr_hi, mv_hi, rev_z, disp_mv);
+            vec2  q   = pc_px + dqj;
+            vec2  qv  = q * ubo.inv_size;
+            if (qv.x < 0.0 || qv.x > 1.0 || qv.y < 0.0 || qv.y > 1.0) {
+                invalid = true;
+            }
+            if (!invalid) {
+                vec3 h = textureLod(s_hist_prev, qv, 0.0).rgb;
+                h = vec3(safe_f(h.x), safe_f(h.y), safe_f(h.z));
+                vec3 lj = (h * expand_k(clamp(h.x, 0.0, 0.9999))) * expo_ratio;
+                vec3 Hl = lj * log_k(lj.x);
+                vec3 d  = max(abs(A - Hl) - halfr, 0.0) / den;
+                float e = fma(d.z, 0.5, fma(d.x, 2.0, d.y * 0.5));
+                mismatch += min(e, 1.0);
+                if (j == jr) {
+                    dqr    = dqj;
+                    Yh_raw = lj.x;
+                }
+            }
+        }
+        mismatch *= 0.25;
+
+        const ivec2 pr = X + ivec2(1 - sub.y, sub.x);
+        const vec3  cr = fetch_colour(nearest_lr(vec2(pr) + 0.5, out2rnd, rnd_offs), lr_hi, expo);
+        const float Yc = 0.25 * cr.r + 0.5 * cr.g + 0.25 * cr.b;
+        if (!invalid) {
+            vec2 fuv = clamp((tok_ctr + dqr) * tok2uv, vec2(0.0), vec2(1.0));
+            feat_local = textureLod(s_feat_prev, fuv, 0.0);
+        } else {
+            feat_local = vec4(0.0);
+            mismatch   = 0.0;
+        }
+        const float Yh = invalid ? Yc : Yh_raw;
+        res_local = vec4(srgb_enc(Yc * max(1.0 / (Yc + 1.0), min_w)),
+                         srgb_enc(Yh * max(1.0 / (Yh + 1.0), min_w)),
+                         0.0,
+                         safe_f(mismatch));
+    }
+
+    // 100% workgroup-uniform barrier for 4-subblock token feature average
+    s_feat[tid] = feat_local;
+    memoryBarrierShared();
+    barrier();
+
+    if (!in_b) {
+        return;
+    }
+
+    const uint t0 = (gl_LocalInvocationID.y & ~1u) * 8u + (gl_LocalInvocationID.x & ~1u);
+    const vec4 f_avg = 0.25 * (s_feat[t0] + s_feat[t0 + 1u] + s_feat[t0 + 8u] + s_feat[t0 + 9u]);
+    float fv = (s == 0) ? f_avg.x : ((s == 1) ? f_avg.y : ((s == 2) ? f_avg.z : f_avg.w));
+    fv = safe_f(fv);
+    float mm = safe_f(res_local.w);
+
+    const uint base = pc.buf_off + uint(tok.y * tw + tok.x) * 8u + uint(s) * 2u;
+    if (base + 1u < uint(buf_a.data.length())) {
+        buf_a.data[base]      = packHalf2x16(clamp(vec2(res_local.x, res_local.y), vec2(-65504.0), vec2(65504.0)));
+        buf_a.data[base + 1u] = packHalf2x16(clamp(vec2(fv, mm), vec2(-65504.0), vec2(65504.0)));
+    }
+}

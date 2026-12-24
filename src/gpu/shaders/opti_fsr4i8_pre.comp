@@ -1,0 +1,495 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Clean-room RDNA2 Wave32 (8x4) Pass 0 (PRE) shader for AMD FSR 4 INT8 BYO packs:
+//  - Cooperative LDS cache for low-res Mu-Law t_color + safe_depth t_depth (3,072 B LDS, 8-19x fewer fetches!)
+//  - 4-tap Gaussian Mu-Law input upscale + 9-tap nearest-depth MV dilation
+//  - 5-tap cross Catmull-Rom history reprojection (-44% RGBA16F history TMU fetches, exact DC=1.0)
+//  - BT.709 YCbCr + unnormalized CbCr distance + fused Conv2D_k2s2b (7(pad8)->16, tile8 contiguous FP16-PkFMA)
+//  - 100% wave-uniform buf_w loads (SMEM), 0 private arrays, 0 gl_LocalInvocationIndex, 0 OpIsNan/OpIsInf/tanh, 0 DP4a.
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D t_color;
+layout(set = 0, binding = 1) uniform texture2D t_depth;
+layout(set = 0, binding = 2) uniform texture2D t_mv;
+layout(set = 0, binding = 3) uniform sampler2D s_hist_prev;
+layout(set = 0, binding = 4) uniform sampler2D s_rec_prev;
+layout(set = 0, binding = 5) uniform texture2D t_exp;
+
+layout(set = 0, binding = 6, std140) uniform OptiUpscaleConstants {
+    vec2  inv_size;
+    vec2  scale;
+    vec2  inv_scale;
+    vec2  jitter;
+    vec2  mv_scale;
+    vec2  tex_size;
+    vec2  max_render_size;
+    vec2  mv_jitter_cancel;
+    uint  width;
+    uint  height;
+    uint  reset;
+    uint  width_lr;
+    uint  height_lr;
+    float pre_exposure;
+    float prev_pre_exposure;
+    uint  rcas_flags;
+    float rcas_sharpness;
+    uint  grade_packed;
+    uint  build_tag;
+    uint  exp_step_mode;
+    uint  prep_wh;
+    float reactive_scale;
+    uint  fsr_flags;
+    uint  reserved_fsr;
+} ubo;
+
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D rw_reproj;
+layout(set = 0, binding = 8, std430) readonly buffer WeightsBuf { uvec4 data[]; } buf_w;
+layout(set = 0, binding = 9, std430) buffer ScratchBuf { uvec4 data[]; } buf_s;
+
+layout(push_constant) uniform Fsr4i8Push {
+    uint  in_w;
+    uint  in_h;
+    uint  out_w;
+    uint  out_h;
+    uint  src_w_off;
+    uint  dst_w_off;  // uvec4 (16-byte) index
+    uint  skip_w_off;
+    uint  flags;
+    uvec4 w_off;      // uvec4 (16-byte) indices (tile8 contiguous layout)
+    uvec4 b_off;      // uvec4 (16-byte) indices
+    vec4  s_mul;
+    vec4  s_aux0;
+    vec2  s_aux1;
+    vec2  s_extra;
+} pc;
+
+shared uint  s_col[256u * 2u]; // 2,048 B LDS: <=256 low-res packed-FP16 Mu-Law t_color texels
+shared float s_dep[256u];      // 1,024 B LDS: <=256 low-res safe_depth texels (total 3,072 B -> 8w/SIMD32!)
+
+#define OPTI_DILATE_LDS_TAP(QRX, QRY) {                                   \
+        const ivec2 q_raw = ivec2((QRX), (QRY));                                    \
+        const ivec2 q     = clamp(q_raw, ivec2(0), lr_hi);                          \
+        const int   lx    = clamp(q_raw.x - lr_min.x, 0, max_w);                    \
+        const int   ly    = clamp(q_raw.y - lr_min.y, 0, max_h);                    \
+        const float d     = s_dep[uint(ly) * uint(patch_w) + uint(lx)];             \
+        if (rev_z ? (d > best_d) : (d < best_d)) { best_d = d; best_p = q; }        \
+    }
+
+#define OPTI_DILATE_TEX_TAP(QRX, QRY) {                                   \
+        const ivec2 q_raw = ivec2((QRX), (QRY));                                    \
+        const ivec2 q     = clamp(q_raw, ivec2(0), lr_hi);                          \
+        const float d     = safe_depth(texelFetch(t_depth, q, 0).r, rev_z);         \
+        if (rev_z ? (d > best_d) : (d < best_d)) { best_d = d; best_p = q; }        \
+    }
+
+vec3 safe_rgb(vec3 c) {
+    float r = (c.r > 0.0 && c.r <= 64000.0) ? c.r : (c.r > 64000.0 ? 64000.0 : 0.0);
+    float g = (c.g > 0.0 && c.g <= 64000.0) ? c.g : (c.g > 64000.0 ? 64000.0 : 0.0);
+    float b = (c.b > 0.0 && c.b <= 64000.0) ? c.b : (c.b > 64000.0 ? 64000.0 : 0.0);
+    return vec3(r, g, b);
+}
+
+float safe_depth(float d, bool rev_z) {
+    if (d >= 0.0 && d <= 1.0) {
+        return d;
+    }
+    return rev_z ? 0.0 : 1.0;
+}
+
+vec3 apply_mulaw(vec3 lin) {
+    // 0.1174 * ln(2) = 0.08137548 (native RDNA2 v_log_f32)
+    return max(0.08137548 * log2(1.0 + 150.0 * max(lin, vec3(0.0))), vec3(0.0));
+}
+
+vec3 rgb_to_ycbcr_bt709(vec3 rgb) {
+    float y  = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
+    float cb = (rgb.b - y) * (1.0 / 1.8556);
+    float cr = (rgb.r - y) * (1.0 / 1.5748);
+    return vec3(y, cb, cr);
+}
+
+float gauss_w(float dist, float sc) {
+    float x = dist * sc;
+    // (-0.5 / (0.47 * 0.47)) * log2(e) = -3.2654935 (native RDNA2 v_exp_f32)
+    return exp2(clamp(x * x * -3.2654935, -28.8539, 0.0));
+}
+
+vec2 tap_weights(float f, float scale) {
+    float base = floor(f);
+    return vec2(gauss_w(abs(base - f), scale), gauss_w(abs((base + 1.0) - f), scale));
+}
+
+vec4 input_upscale_4tap(ivec2 p0, vec2 wx_pair, vec2 wy_pair, ivec2 lr_hi, float ev,
+                        bool use_lds, ivec2 lr_min, int patch_w, int patch_h) {
+    const float wx0 = wx_pair.x;
+    const float wx1 = wx_pair.y;
+    const float wy0 = wy_pair.x;
+    const float wy1 = wy_pair.y;
+    const float w00 = wx0 * wy0;
+    const float w01 = wx1 * wy0;
+    const float w10 = wx0 * wy1;
+    const float w11 = wx1 * wy1;
+    const int   ly0 = clamp(p0.y - lr_min.y, 0, max(patch_h - 1, 0));
+    const int   ly1 = clamp((p0.y + 1) - lr_min.y, 0, max(patch_h - 1, 0));
+    vec3        sum = vec3(0.0);
+    float       w_sum = 0.0;
+    float       c_w = 0.0;
+
+    if (use_lds) {
+        const int  lx0 = clamp(p0.x - lr_min.x, 0, max(patch_w - 1, 0));
+        const int  lx1 = clamp((p0.x + 1) - lr_min.x, 0, max(patch_w - 1, 0));
+        const uint i00 = (uint(ly0) * uint(patch_w) + uint(lx0)) * 2u;
+        const uint i01 = (uint(ly0) * uint(patch_w) + uint(lx1)) * 2u;
+        const uint i10 = (uint(ly1) * uint(patch_w) + uint(lx0)) * 2u;
+        const uint i11 = (uint(ly1) * uint(patch_w) + uint(lx1)) * 2u;
+        f16vec2    rg;
+        f16vec2    b0;
+
+        rg = unpackFloat2x16(s_col[i00 + 0u]);
+        b0 = unpackFloat2x16(s_col[i00 + 1u]);
+        sum   += vec3(float(rg.x), float(rg.y), float(b0.x)) * w00;
+        w_sum += w00;
+        c_w    = max(c_w, w00);
+
+        rg = unpackFloat2x16(s_col[i01 + 0u]);
+        b0 = unpackFloat2x16(s_col[i01 + 1u]);
+        sum   += vec3(float(rg.x), float(rg.y), float(b0.x)) * w01;
+        w_sum += w01;
+        c_w    = max(c_w, w01);
+
+        rg = unpackFloat2x16(s_col[i10 + 0u]);
+        b0 = unpackFloat2x16(s_col[i10 + 1u]);
+        sum   += vec3(float(rg.x), float(rg.y), float(b0.x)) * w10;
+        w_sum += w10;
+        c_w    = max(c_w, w10);
+
+        rg = unpackFloat2x16(s_col[i11 + 0u]);
+        b0 = unpackFloat2x16(s_col[i11 + 1u]);
+        sum   += vec3(float(rg.x), float(rg.y), float(b0.x)) * w11;
+        w_sum += w11;
+        c_w    = max(c_w, w11);
+    } else {
+        const ivec2 q00 = clamp(p0, ivec2(0), lr_hi);
+        const ivec2 q01 = clamp(p0 + ivec2(1, 0), ivec2(0), lr_hi);
+        const ivec2 q10 = clamp(p0 + ivec2(0, 1), ivec2(0), lr_hi);
+        const ivec2 q11 = clamp(p0 + ivec2(1, 1), ivec2(0), lr_hi);
+
+        sum   += apply_mulaw(safe_rgb(texelFetch(t_color, q00, 0).rgb) * ev) * w00;
+        w_sum += w00;
+        c_w    = max(c_w, w00);
+
+        sum   += apply_mulaw(safe_rgb(texelFetch(t_color, q01, 0).rgb) * ev) * w01;
+        w_sum += w01;
+        c_w    = max(c_w, w01);
+
+        sum   += apply_mulaw(safe_rgb(texelFetch(t_color, q10, 0).rgb) * ev) * w10;
+        w_sum += w10;
+        c_w    = max(c_w, w10);
+
+        sum   += apply_mulaw(safe_rgb(texelFetch(t_color, q11, 0).rgb) * ev) * w11;
+        w_sum += w11;
+        c_w    = max(c_w, w11);
+    }
+    return vec4(sum / max(w_sum, 1e-6), c_w);
+}
+
+ivec2 dilate_mv_9tap(ivec2 hi_p, ivec2 lr_hi, bool rev_z, bool mv_disp,
+                     bool use_lds, ivec2 lr_min, int patch_w, int patch_h) {
+    if (mv_disp) {
+        if ((ubo.reserved_fsr & 2u) != 0u)
+            return (hi_p * 6 + ivec2(3)) / 5;
+        return hi_p;
+    }
+    const vec2  origin_off = 0.5 * ubo.inv_scale - 0.5;
+    const ivec2 p_raw0     = ivec2(round(vec2(hi_p) * ubo.inv_scale + origin_off));
+    const ivec2 pm = ivec2(round(vec2(hi_p - ivec2(1)) * ubo.inv_scale + origin_off));
+    const ivec2 pp = ivec2(round(vec2(hi_p + ivec2(1)) * ubo.inv_scale + origin_off));
+    ivec2       best_p     = clamp(p_raw0, ivec2(0), lr_hi);
+    float       best_d;
+    const int   max_w = max(patch_w - 1, 0);
+    const int   max_h = max(patch_h - 1, 0);
+
+    if (use_lds) {
+        const int lx0 = clamp(p_raw0.x - lr_min.x, 0, max_w);
+        const int ly0 = clamp(p_raw0.y - lr_min.y, 0, max_h);
+        best_d = s_dep[uint(ly0) * uint(patch_w) + uint(lx0)];
+
+        OPTI_DILATE_LDS_TAP(pm.x,     pm.y);
+        OPTI_DILATE_LDS_TAP(p_raw0.x, pm.y);
+        OPTI_DILATE_LDS_TAP(pp.x,     pm.y);
+        OPTI_DILATE_LDS_TAP(pm.x,     p_raw0.y);
+        OPTI_DILATE_LDS_TAP(pp.x,     p_raw0.y);
+        OPTI_DILATE_LDS_TAP(pm.x,     pp.y);
+        OPTI_DILATE_LDS_TAP(p_raw0.x, pp.y);
+        OPTI_DILATE_LDS_TAP(pp.x,     pp.y);
+    } else {
+        best_d = safe_depth(texelFetch(t_depth, best_p, 0).r, rev_z);
+
+        OPTI_DILATE_TEX_TAP(pm.x,     pm.y);
+        OPTI_DILATE_TEX_TAP(p_raw0.x, pm.y);
+        OPTI_DILATE_TEX_TAP(pp.x,     pm.y);
+        OPTI_DILATE_TEX_TAP(pm.x,     p_raw0.y);
+        OPTI_DILATE_TEX_TAP(pp.x,     p_raw0.y);
+        OPTI_DILATE_TEX_TAP(pm.x,     pp.y);
+        OPTI_DILATE_TEX_TAP(p_raw0.x, pp.y);
+        OPTI_DILATE_TEX_TAP(pp.x,     pp.y);
+    }
+    return best_p;
+}
+
+// 5-tap cross Catmull-Rom reprojection (drops <=0.4% corner taps, exact DC sum = 1.0, -44% TMU fetches)
+vec3 sample_hist_catmull_5tap(vec2 uv, vec2 tex_sz, vec2 inv_sz) {
+    const vec2 sp  = uv * tex_sz;
+    const vec2 tc1 = floor(sp - 0.5) + 0.5;
+    const vec2 f   = sp - tc1;
+    const vec2 f2  = f * f;
+
+    const vec2 w0  = f * (-0.5 + f * (1.0 - 0.5 * f));
+    const vec2 w1  = 1.0 + f2 * (-2.5 + 1.5 * f);
+    const vec2 w2  = f * (0.5 + f * (2.0 - 1.5 * f));
+    const vec2 w3  = f2 * (-0.5 + 0.5 * f);
+
+    const vec2 w12  = w1 + w2;
+    const vec2 tc0  = (tc1 - 1.0) * inv_sz;
+    const vec2 tc3  = (tc1 + 2.0) * inv_sz;
+    const vec2 tc12 = (tc1 + w2 / max(w12, vec2(1e-5))) * inv_sz;
+
+    const float wt_t = w12.x * w0.y;
+    const float wt_l = w0.x  * w12.y;
+    const float wt_c = w12.x * w12.y;
+    const float wt_r = w3.x  * w12.y;
+    const float wt_b = w12.x * w3.y;
+    const float wt_s = max(wt_t + wt_l + wt_c + wt_r + wt_b, 1e-5);
+
+    vec3 res = textureLod(s_hist_prev, vec2(tc12.x, tc0.y),  0.0).rgb * wt_t
+             + textureLod(s_hist_prev, vec2(tc0.x,  tc12.y), 0.0).rgb * wt_l
+             + textureLod(s_hist_prev, vec2(tc12.x, tc12.y), 0.0).rgb * wt_c
+             + textureLod(s_hist_prev, vec2(tc3.x,  tc12.y), 0.0).rgb * wt_r
+             + textureLod(s_hist_prev, vec2(tc12.x, tc3.y),  0.0).rgb * wt_b;
+    return safe_rgb(res / wt_s);
+}
+
+// Contiguous 8-filter tile8 MAC (8 adjacent uvec4 = 2 cache lines, keeps accumulation in f16vec2)
+void mac8_contig(f16vec2 x0, f16vec2 x1, f16vec2 x2, f16vec2 x3,
+                 uint wb,
+                 inout f16vec2 h0, inout f16vec2 h1, inout f16vec2 h2, inout f16vec2 h3,
+                 inout f16vec2 h4, inout f16vec2 h5, inout f16vec2 h6, inout f16vec2 h7) {
+    uvec4 w;
+    w = buf_w.data[wb + 0u];
+    h0 = fma(x0, unpackFloat2x16(w.x), h0); h0 = fma(x1, unpackFloat2x16(w.y), h0);
+    h0 = fma(x2, unpackFloat2x16(w.z), h0); h0 = fma(x3, unpackFloat2x16(w.w), h0);
+    w = buf_w.data[wb + 1u];
+    h1 = fma(x0, unpackFloat2x16(w.x), h1); h1 = fma(x1, unpackFloat2x16(w.y), h1);
+    h1 = fma(x2, unpackFloat2x16(w.z), h1); h1 = fma(x3, unpackFloat2x16(w.w), h1);
+    w = buf_w.data[wb + 2u];
+    h2 = fma(x0, unpackFloat2x16(w.x), h2); h2 = fma(x1, unpackFloat2x16(w.y), h2);
+    h2 = fma(x2, unpackFloat2x16(w.z), h2); h2 = fma(x3, unpackFloat2x16(w.w), h2);
+    w = buf_w.data[wb + 3u];
+    h3 = fma(x0, unpackFloat2x16(w.x), h3); h3 = fma(x1, unpackFloat2x16(w.y), h3);
+    h3 = fma(x2, unpackFloat2x16(w.z), h3); h3 = fma(x3, unpackFloat2x16(w.w), h3);
+    w = buf_w.data[wb + 4u];
+    h4 = fma(x0, unpackFloat2x16(w.x), h4); h4 = fma(x1, unpackFloat2x16(w.y), h4);
+    h4 = fma(x2, unpackFloat2x16(w.z), h4); h4 = fma(x3, unpackFloat2x16(w.w), h4);
+    w = buf_w.data[wb + 5u];
+    h5 = fma(x0, unpackFloat2x16(w.x), h5); h5 = fma(x1, unpackFloat2x16(w.y), h5);
+    h5 = fma(x2, unpackFloat2x16(w.z), h5); h5 = fma(x3, unpackFloat2x16(w.w), h5);
+    w = buf_w.data[wb + 6u];
+    h6 = fma(x0, unpackFloat2x16(w.x), h6); h6 = fma(x1, unpackFloat2x16(w.y), h6);
+    h6 = fma(x2, unpackFloat2x16(w.z), h6); h6 = fma(x3, unpackFloat2x16(w.w), h6);
+    w = buf_w.data[wb + 7u];
+    h7 = fma(x0, unpackFloat2x16(w.x), h7); h7 = fma(x1, unpackFloat2x16(w.y), h7);
+    h7 = fma(x2, unpackFloat2x16(w.z), h7); h7 = fma(x3, unpackFloat2x16(w.w), h7);
+}
+
+uint pack_s8x4(vec4 v) {
+    ivec4 q = ivec4(round(clamp(v, vec4(-128.0), vec4(127.0))));
+    return (uint(q.x) & 0xFFu) |
+           ((uint(q.y) & 0xFFu) << 8u) |
+           ((uint(q.z) & 0xFFu) << 16u) |
+           ((uint(q.w) & 0xFFu) << 24u);
+}
+
+void main() {
+    // Strictly workgroup-uniform UBO dimensions check before cooperative LDS load + barrier()
+    const int ow = int(ubo.width);
+    const int oh = int(ubo.height);
+    const int rw = int(ubo.width_lr);
+    const int rh = int(ubo.height_lr);
+    if (ow <= 0 || oh <= 0 || rw <= 0 || rh <= 0) {
+        return;
+    }
+
+    const uint  tx      = gl_LocalInvocationID.x;
+    const uint  ty      = gl_LocalInvocationID.y;
+    const uint  ltid    = ty * 8u + tx; // 0..31 (no gl_LocalInvocationIndex!)
+    const ivec2 out_dim = ivec2(ow, oh);
+    const ivec2 lr_hi   = ivec2(rw - 1, rh - 1);
+    const bool  rev_z   = (ubo.rcas_flags & 4u) != 0u;
+    const bool  mv_disp = (ubo.fsr_flags & 1u) != 0u;
+
+    const bool auto_exp = (ubo.fsr_flags & 2u) != 0u;
+    const float ie = auto_exp ? texelFetch(t_exp, ivec2(0), 0).r : 1.0;
+    const float pre = max(ubo.pre_exposure, 1e-6);
+    const float ev = auto_exp ? max(((ie > 1e-6 && ie <= 65504.0) ? ie : 1.0) / pre, 1e-6) : pre;
+
+    // Workgroup-uniform cooperative cache of low-res Mu-Law t_color & safe_depth in LDS (<=256 texels)
+    const vec2  wg_hi0     = vec2(float(gl_WorkGroupID.x * 16u), float(gl_WorkGroupID.y * 8u));
+    const vec2  wg_hi1     = wg_hi0 + vec2(15.0, 7.0);
+    const vec2  origin_off = 0.5 * ubo.inv_scale - 0.5;
+    const vec2  lr_c_min   = (-0.5 + 0.5 * ubo.inv_scale + wg_hi0 * ubo.inv_scale) - ubo.jitter;
+    const vec2  lr_c_max   = (-0.5 + 0.5 * ubo.inv_scale + wg_hi1 * ubo.inv_scale) - ubo.jitter;
+    const vec2  lr_d_min   = (wg_hi0 - vec2(1.0)) * ubo.inv_scale + origin_off;
+    const vec2  lr_d_max   = (wg_hi1 + vec2(1.0)) * ubo.inv_scale + origin_off;
+    const ivec2 outer_min     = min(ivec2(floor(lr_c_min)), ivec2(floor(lr_d_min))) - ivec2(1);
+    const ivec2 outer_max     = max(ivec2(ceil(lr_c_max)),  ivec2(ceil(lr_d_max)))  + ivec2(1);
+    const int   outer_w    = outer_max.x - outer_min.x + 1;
+    const int   outer_h    = outer_max.y - outer_min.y + 1;
+    const int   outer_n    = outer_w * outer_h;
+    const bool  use_lds    = (ubo.inv_scale.x >= 0.0 && ubo.inv_scale.y >= 0.0 &&
+                              ubo.inv_scale.x <= 2.0 && ubo.inv_scale.y <= 2.0 &&
+                              outer_w > 0 && outer_w <= 256 &&
+                              outer_h > 0 && outer_h <= 256 &&
+                              outer_n <= 256);
+
+    // Keep the old LDS eligibility so the full-precision fallback is unchanged.
+    // Allow for subpixel rounding at tile boundaries and both half-tie directions.
+    // Above a two-thirds render ratio the wider rows were faster on GFX10.
+    const bool compact_tile = all(lessThanEqual(ubo.inv_scale, vec2(2.0 / 3.0)));
+    const ivec2 lr_min = compact_tile
+        ? min(ivec2(floor(lr_c_min - 0.002)), ivec2(floor(lr_d_min))) : outer_min;
+    const ivec2 lr_max = compact_tile
+        ? max(ivec2(floor(lr_c_max + 0.002)) + ivec2(1), ivec2(ceil(lr_d_max))) : outer_max;
+    const int patch_w = lr_max.x - lr_min.x + 1;
+    const int patch_h = lr_max.y - lr_min.y + 1;
+    const int patch_n = patch_w * patch_h;
+    const bool skip_motion = (ubo.reset != 0u); // history falls back to current color, so MV/depth are unused
+    if (use_lds) {
+        for (uint idx = ltid; idx < uint(patch_n); idx += 32u) {
+            const int   lx = int(idx % uint(patch_w));
+            const int   ly = int(idx / uint(patch_w));
+            const ivec2 q  = clamp(ivec2(lr_min.x + lx, lr_min.y + ly), ivec2(0), lr_hi);
+            const vec3  ml = apply_mulaw(safe_rgb(texelFetch(t_color, q, 0).rgb) * ev);
+            s_col[idx * 2u + 0u] = packFloat2x16(f16vec2(ml.rg));
+            s_col[idx * 2u + 1u] = packFloat2x16(f16vec2(ml.b, 0.0));
+            if (!mv_disp && !skip_motion) {
+                s_dep[idx] = safe_depth(texelFetch(t_depth, q, 0).r, rev_z);
+            }
+        }
+    }
+    barrier(); // Uniform barrier: low-res Mu-Law color & depth patch ready in LDS
+
+    const ivec2 cell    = ivec2(gl_GlobalInvocationID.xy);
+    const bool  cell_ok = (cell.x < int(pc.out_w) && cell.y < int(pc.out_h));
+    if (!cell_ok) return; // Last barrier has completed; padded cells have no stores.
+    const ivec2 base_hi = cell * 2;
+    // The four subpixels share two x and two y positions. Preserve the
+    // original coordinate expression and accumulation order for every tap.
+    const vec2 f0 = (-0.5 + 0.5 * ubo.inv_scale + vec2(base_hi) * ubo.inv_scale) - ubo.jitter;
+    const vec2 f1 = (-0.5 + 0.5 * ubo.inv_scale + vec2(base_hi + ivec2(1)) * ubo.inv_scale) - ubo.jitter;
+    const vec2 wx0 = tap_weights(f0.x, ubo.scale.x);
+    const vec2 wx1 = tap_weights(f1.x, ubo.scale.x);
+    const vec2 wy0 = tap_weights(f0.y, ubo.scale.y);
+    const vec2 wy1 = tap_weights(f1.y, ubo.scale.y);
+
+    f16vec2 a0 = f16vec2(0.0hf), a1 = f16vec2(0.0hf), a2 = f16vec2(0.0hf), a3 = f16vec2(0.0hf);
+    f16vec2 a4 = f16vec2(0.0hf), a5 = f16vec2(0.0hf), a6 = f16vec2(0.0hf), a7 = f16vec2(0.0hf);
+    f16vec2 b0 = f16vec2(0.0hf), b1 = f16vec2(0.0hf), b2 = f16vec2(0.0hf), b3 = f16vec2(0.0hf);
+    f16vec2 b4 = f16vec2(0.0hf), b5 = f16vec2(0.0hf), b6 = f16vec2(0.0hf), b7 = f16vec2(0.0hf);
+
+    for (uint sub = 0u; sub < 4u; ++sub) {
+        const ivec2 hi_p  = base_hi + ivec2(int(sub & 1u), int(sub >> 1u));
+        const bool  hi_ok = cell_ok && (hi_p.x < out_dim.x && hi_p.y < out_dim.y);
+
+        f16vec2 x01 = f16vec2(0.0hf);
+        f16vec2 x23 = f16vec2(0.0hf);
+        f16vec2 x45 = f16vec2(0.0hf);
+        f16vec2 x67 = f16vec2(0.0hf);
+
+        if (hi_ok) {
+            const bool right = (sub & 1u) != 0u;
+            const bool lower = sub >= 2u;
+            const ivec2 p0 = ivec2(floor(vec2(right ? f1.x : f0.x, lower ? f1.y : f0.y)));
+            const vec4 up_in = input_upscale_4tap(p0, right ? wx1 : wx0, lower ? wy1 : wy0,
+                                                  lr_hi, ev, use_lds, lr_min, patch_w, patch_h);
+            const float temp_w = up_in.a * 0.1;
+
+            // Initialize to current upscaled color (NEVER pitch-black vec3(0.0) on sky/offscreen/disocc!)
+            vec3 hist = up_in.rgb;
+            vec4 rec  = vec4(0.0);
+
+            if (!skip_motion) {
+                const ivec2 mv_p = dilate_mv_9tap(hi_p, lr_hi, rev_z, mv_disp, use_lds, lr_min, patch_w, patch_h);
+                // Depth dilation returns a render-grid pixel. Only the MV lookup uses the smaller grid.
+                const ivec2 mv_texel = (ubo.fsr_flags & 64u) != 0u ? mv_p / 2 : mv_p;
+                vec2 raw_mv = texelFetch(t_mv, mv_texel, 0).xy;
+                if ((ubo.fsr_flags & 32u) != 0u) {
+                    const bool mv_unorm = (raw_mv.x >= 0.0 && raw_mv.x <= 1.0 &&
+                                           raw_mv.y >= 0.0 && raw_mv.y <= 1.0);
+                    raw_mv = (mv_unorm && (raw_mv.x + raw_mv.y >= 1e-4))
+                                 ? ((raw_mv - vec2(32767.0 / 65535.0)) * (1.0 / (0.499 * 0.5)))
+                                 : vec2(0.0);
+                }
+                const float max_mv_abs = float(max(max(rw, rh), max(ow, oh)));
+                const bool  mv_bad     = !(raw_mv.x >= -max_mv_abs && raw_mv.x <= max_mv_abs) ||
+                                         !(raw_mv.y >= -max_mv_abs && raw_mv.y <= max_mv_abs);
+                const vec2  vel        = mv_bad ? vec2(0.0) : (raw_mv * ubo.mv_scale - ubo.mv_jitter_cancel);
+                const bool  disocc     = mv_bad || !(vel.x >= -2.0 && vel.x <= 2.0) ||
+                                         !(vel.y >= -2.0 && vel.y <= 2.0);
+
+                if (!disocc && ubo.reset == 0u) {
+                    const vec2 h_xy     = vec2(hi_p) + vel * ubo.tex_size;
+                    const bool onscreen = (h_xy.x >= 0.0 && h_xy.x <= float(out_dim.x - 1) &&
+                                           h_xy.y >= 0.0 && h_xy.y <= float(out_dim.y - 1));
+                    if (onscreen) {
+                        const vec2 h_uv = (h_xy + 0.5) * ubo.inv_size;
+                        hist = max(sample_hist_catmull_5tap(h_uv, ubo.tex_size, ubo.inv_size), vec3(0.0));
+                        rec  = clamp(textureLod(s_rec_prev, h_uv, 0.0), vec4(0.0), vec4(1.0));
+                        hist = mix(hist, up_in.rgb, temp_w);
+                    }
+                }
+            }
+
+            imageStore(rw_reproj, hi_p, vec4(hist, 1.0));
+
+            const vec3  in_ycc    = rgb_to_ycbcr_bt709(up_in.rgb);
+            const vec3  h_ycc     = rgb_to_ycbcr_bt709(hist);
+            const vec2  d_cc      = in_ycc.yz - h_ycc.yz;
+            const float cbcr_dist = sqrt(dot(d_cc, d_cc) + 1e-6);
+
+            x01 = f16vec2(float16_t(2.0 * in_ycc.x - 1.0), float16_t(2.0 * h_ycc.x - 1.0));
+            x23 = f16vec2(float16_t(cbcr_dist),            float16_t(2.0 * rec.x - 1.0));
+            x45 = f16vec2(float16_t(2.0 * rec.y - 1.0),    float16_t(2.0 * rec.z - 1.0));
+            x67 = f16vec2(float16_t(2.0 * rec.w - 1.0),    0.0hf);
+        }
+
+        // Wave-uniform contiguous tile8 P0 weights (out-of-bounds lanes have x=0 -> zero contribution)
+        const uint wb = pc.w_off.x + sub * 8u;
+        mac8_contig(x01, x23, x45, x67, wb,       a0, a1, a2, a3, a4, a5, a6, a7);
+        mac8_contig(x01, x23, x45, x67, wb + 32u, b0, b1, b2, b3, b4, b5, b6, b7);
+    }
+
+    const vec4 acc0 = vec4(float(a0.x) + float(a0.y), float(a1.x) + float(a1.y),
+                           float(a2.x) + float(a2.y), float(a3.x) + float(a3.y));
+    const vec4 acc1 = vec4(float(a4.x) + float(a4.y), float(a5.x) + float(a5.y),
+                           float(a6.x) + float(a6.y), float(a7.x) + float(a7.y));
+    const vec4 acc2 = vec4(float(b0.x) + float(b0.y), float(b1.x) + float(b1.y),
+                           float(b2.x) + float(b2.y), float(b3.x) + float(b3.y));
+    const vec4 acc3 = vec4(float(b4.x) + float(b4.y), float(b5.x) + float(b5.y),
+                           float(b6.x) + float(b6.y), float(b7.x) + float(b7.y));
+
+    const float inv_out = pc.s_mul.x;
+    const uvec4 out_v4  = uvec4(
+        pack_s8x4((acc0 + uintBitsToFloat(buf_w.data[pc.b_off.x + 0u])) * inv_out),
+        pack_s8x4((acc1 + uintBitsToFloat(buf_w.data[pc.b_off.x + 1u])) * inv_out),
+        pack_s8x4((acc2 + uintBitsToFloat(buf_w.data[pc.b_off.x + 2u])) * inv_out),
+        pack_s8x4((acc3 + uintBitsToFloat(buf_w.data[pc.b_off.x + 3u])) * inv_out));
+
+    if (cell_ok) {
+        buf_s.data[pc.dst_w_off + (uint(cell.y) * pc.out_w + uint(cell.x))] = out_v4;
+    }
+}

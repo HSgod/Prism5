@@ -1,0 +1,188 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 HSgod & Prism5 Contributors
+
+name: Build and Test Prism5
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prism5-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PS5_SDK_VERSION: v0.50
+  PS5_SDK_CRT_REV: dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
+  VICEFX_COMMIT: 6ef7e96c6f3733ac6304fe1ac84f8ce6361bd5a9
+
+jobs:
+  host-tests:
+    name: Host Unit Tests & Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host compilers
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends gcc g++ clang python3
+
+      - name: Test PS5 SDK and CRT setup cache flow
+        run: bash tests/host/test_setup_ps5_sdk.sh
+
+      - name: Repository hygiene, license, and script syntax checks
+        run: bash scripts/check_licenses.sh
+
+      - name: Verify embedded Web UI and profile headers are up to date
+        run: make check-embed
+
+      - name: Run host unit tests (GCC + ASan/UBSan)
+        run: |
+          set -o pipefail
+          if ! make test CC=gcc CXX=g++ 2>&1 | tee /tmp/test_gcc.log; then
+            MSG="$(tail -n 35 /tmp/test_gcc.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=GCC host-tests failed::${MSG}"
+            exit 1
+          fi
+
+      - name: Run host unit tests (Clang + ASan/UBSan)
+        run: |
+          set -o pipefail
+          if ! make test CC=clang CXX=clang++ 2>&1 | tee /tmp/test_clang.log; then
+            MSG="$(tail -n 35 /tmp/test_clang.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=Clang host-tests failed::${MSG}"
+            exit 1
+          fi
+
+      - name: Build host daemon binary (GCC)
+        run: |
+          set -o pipefail
+          if ! make host CC=gcc 2>&1 | tee /tmp/host_gcc.log; then
+            MSG="$(tail -n 35 /tmp/host_gcc.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=GCC host build failed::${MSG}"
+            exit 1
+          fi
+
+      - name: Build host daemon binary (Clang)
+        run: |
+          set -o pipefail
+          if ! make host CC=clang 2>&1 | tee /tmp/host_clang.log; then
+            MSG="$(tail -n 35 /tmp/host_clang.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=Clang host build failed::${MSG}"
+            exit 1
+          fi
+
+  build-ps5:
+    name: Cross-Compile PS5 Standalone ELF
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      elf_built: ${{ steps.build_elf.outputs.elf_built }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install PS5 cross-compilation toolchain and SPIR-V tools
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends clang-18 lld-18 llvm-18 glslang-tools spirv-tools libvulkan-dev zlib1g-dev binutils file curl unzip python3 make
+
+      - name: Cache ps5-payload-sdk (${{ env.PS5_SDK_VERSION }} + CRT ${{ env.PS5_SDK_CRT_REV }})
+        uses: actions/cache@v4
+        with:
+          path: .toolchain/ps5-payload-sdk
+          key: ps5-payload-sdk-${{ env.PS5_SDK_VERSION }}-crt-${{ env.PS5_SDK_CRT_REV }}-ubuntu-v1
+
+      - name: Cache GPL-3.0 libps5vk & GPU build deps
+        uses: actions/cache@v4
+        with:
+          path: .toolchain/gpu-deps
+          key: prism5-gpu-deps-${{ env.VICEFX_COMMIT }}-ubuntu-v1
+
+      - name: Setup ps5-payload-sdk and AGC stubs
+        run: |
+          set -o pipefail
+          export LLVM_CONFIG="$(command -v llvm-config-18 || echo /usr/lib/llvm-18/bin/llvm-config)"
+          if ! bash scripts/setup_ps5_sdk.sh 2>&1 | tee /tmp/setup_sdk.log; then
+            MSG="$(tail -n 25 /tmp/setup_sdk.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=setup_ps5_sdk failed::${MSG}"
+            exit 1
+          fi
+
+      - name: Fetch and SHA-256 verify GPL-3.0 libps5vk & ps5-native-tool
+        run: |
+          set -o pipefail
+          export CXX=clang++-18
+          if ! bash scripts/fetch_gpu_deps.sh 2>&1 | tee /tmp/gpu_deps.log; then
+            MSG="$(tail -n 25 /tmp/gpu_deps.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=fetch_gpu_deps failed::${MSG}"
+            exit 1
+          fi
+
+      - name: Compile and validate SPIR-V compute shaders
+        run: |
+          set -o pipefail
+          if ! bash scripts/build_shaders.sh 2>&1 | tee /tmp/shaders.log; then
+            MSG="$(tail -n 25 /tmp/shaders.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=build_shaders failed::${MSG}"
+            exit 1
+          fi
+
+      - name: Verify embedded Web UI and game profiles
+        run: make embed && make check-embed
+
+      - name: Cross-compile prism5.elf
+        id: build_elf
+        run: |
+          set -o pipefail
+          export LLVM_CONFIG="$(command -v llvm-config-18 || echo /usr/lib/llvm-18/bin/llvm-config)"
+          export PATH="/usr/lib/llvm-18/bin:${PATH}"
+          export PS5_PAYLOAD_SDK="${PWD}/.toolchain/ps5-payload-sdk"
+          export GPU_DEPS_DIR="${PWD}/.toolchain/gpu-deps"
+          if ! make ps5 PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK}" GPU_DEPS_DIR="${GPU_DEPS_DIR}" 2>&1 | tee /tmp/ps5_build.log; then
+            MSG="$(tail -n 40 /tmp/ps5_build.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=make ps5 failed::${MSG}"
+            exit 1
+          fi
+          echo "elf_built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Write GitHub Actions build summary
+        run: |
+          {
+            echo "## Prism5 Standalone ELF Build"
+            echo ""
+            echo "- **Commit:** \`${GITHUB_SHA}\`"
+            echo "- **PS5 SDK:** \`ps5-payload-sdk ${PS5_SDK_VERSION} + CRT ${PS5_SDK_CRT_REV}\`"
+            echo "- **ELF Size:** \`$(stat -c %s dist/prism5.elf)\` bytes"
+            if [ -f build/prism5_module.elf ]; then
+              echo "- **Embedded In-Process GPU Module (\`libps5vk\`):** \`$(stat -c %s build/prism5_module.elf)\` bytes (uncompressed)"
+            fi
+            if [ -f build/prism5_module.p5mz ]; then
+              echo "- **Compressed GPU Module (\`P5MZ\` deflate-9):** \`$(stat -c %s build/prism5_module.p5mz)\` bytes"
+            fi
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+            echo ""
+            echo "### ELF Verification"
+            echo '```'
+            file dist/prism5.elf
+            readelf -h dist/prism5.elf
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload prism5.elf artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: prism5-elf
+          path: dist/prism5.elf
+          if-no-files-found: error

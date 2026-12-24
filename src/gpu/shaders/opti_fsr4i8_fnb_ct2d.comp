@@ -1,0 +1,468 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Clean-room RDNA2 Wave32 (8x4) Fused FasterNetBlock + ConvTranspose2D 2x2 (HWCN) + Skip Add:
+//   - P9  (64->32, G=2) + enc3_skip Add -> H/4 x W/4 (dual-half output quant)
+//   - P11 (32->16, G=1) + enc2_skip Add -> H/2 x W/2 (unified output quant)
+// RDNA2 high-throughput optimizations:
+//  - Single 4,096 B LDS array s_buf[1024] (down from 12,288 B -> 3.2x occupancy: 2.5->8.0w/SIMD32!)
+//  - Phase 1 halo in channel-major SoA s_buf[ch_pair*60 + pix] (<=2-way vs 8/16-way conflicts)
+//  - Single-sweep 16-filter Stage 1 per group (2x fewer halo reads)
+//  - Stage 1 outputs, residuals & Stage 3 FNB outputs held in VGPRs (ZERO s_fnb LDS, ZERO Stage 3/4 LDS reads!)
+//  - Stage 2 -> Stage 3 in 0-bank-conflict SoA packed UINT8 s_buf[u*32 + ltid] (0-way vs 32-way!)
+//  - 16-wide filter blocks + contiguous tile8 weights (2 cache lines vs 8) + wave-uniform buf_w (SMEM)
+//  - 0 private arrays, 0 gl_LocalInvocationIndex, 0 OpIsNan/OpIsInf/tanh, 0 DP4a.
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer WeightsBuf { uvec4 data[]; } buf_w;
+layout(set = 0, binding = 1, std430) buffer ScratchBuf { uvec4 data[]; } buf_s;
+
+layout(push_constant) uniform Fsr4i8Push {
+    uint  in_w;
+    uint  in_h;
+    uint  out_w;
+    uint  out_h;
+    uint  src_w_off;  // uvec4 (16-byte) index
+    uint  dst_w_off;  // uvec4 (16-byte) index
+    uint  skip_w_off; // uvec4 (16-byte) index
+    uint  flags;      // bits 0..7=c_in(32/64), 8..15=c_out(16/32), 16..19=groups(1/2)
+    uvec4 w_off;      // uvec4 (16-byte) indices [w0, w1, w2, ct2d_w3] (tile8 contiguous layout)
+    uvec4 b_off;      // uvec4 (16-byte) indices [b0, b1, b2, ct2d_b3]
+    vec4  s_mul;      // [128*s_in0*sw0, 128*s_in1*sw1, 128*s_act*sw2, 128*fnb_out*sw3]
+    vec4  s_aux0;     // [inv_s_in1, inv_s_act, inv_fnb_out, inv_out0]
+    vec2  s_aux1;     // [inv_out1, s_in0]
+    vec2  s_extra;    // [s_in1, skip_scale]
+} pc;
+
+shared uint s_buf[1024u]; // 4,096 B LDS: Phase 1 SoA halo [0..959], Phase 2 SoA UINT8 ReLU [act_base + u*32 + ltid]
+
+f16vec2 i8_lo(uint p) {
+    int s = int(p);
+    return f16vec2(float16_t(bitfieldExtract(s, 0, 8)),
+                   float16_t(bitfieldExtract(s, 8, 8)));
+}
+
+f16vec2 i8_hi(uint p) {
+    int s = int(p);
+    return f16vec2(float16_t(bitfieldExtract(s, 16, 8)),
+                   float16_t(bitfieldExtract(s, 24, 8)));
+}
+
+f16vec2 u8_lo(uint p) {
+    return f16vec2(float16_t(bitfieldExtract(p, 0, 8)),
+                   float16_t(bitfieldExtract(p, 8, 8)));
+}
+
+f16vec2 u8_hi(uint p) {
+    return f16vec2(float16_t(bitfieldExtract(p, 16, 8)),
+                   float16_t(bitfieldExtract(p, 24, 8)));
+}
+
+vec4 unpack_s8x4_f32(uint p) {
+    int s = int(p);
+    return vec4(float(bitfieldExtract(s,  0, 8)),
+                float(bitfieldExtract(s,  8, 8)),
+                float(bitfieldExtract(s, 16, 8)),
+                float(bitfieldExtract(s, 24, 8)));
+}
+
+uint pack_s8x4(vec4 v) {
+    ivec4 q = ivec4(round(clamp(v, vec4(-128.0), vec4(127.0))));
+    return (uint(q.x) & 0xFFu) |
+           ((uint(q.y) & 0xFFu) << 8u) |
+           ((uint(q.z) & 0xFFu) << 16u) |
+           ((uint(q.w) & 0xFFu) << 24u);
+}
+
+uint pack_relu_u8x4(vec4 v) {
+    uvec4 q = uvec4(round(clamp(v, vec4(0.0), vec4(127.0))));
+    return q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
+}
+
+void mac8_contig(f16vec2 x0, f16vec2 x1, f16vec2 x2, f16vec2 x3,
+                 uint wb,
+                 inout f16vec2 h0, inout f16vec2 h1, inout f16vec2 h2, inout f16vec2 h3,
+                 inout f16vec2 h4, inout f16vec2 h5, inout f16vec2 h6, inout f16vec2 h7) {
+    uvec4 w;
+    w = buf_w.data[wb + 0u];
+    h0 = fma(x0, unpackFloat2x16(w.x), h0); h0 = fma(x1, unpackFloat2x16(w.y), h0);
+    h0 = fma(x2, unpackFloat2x16(w.z), h0); h0 = fma(x3, unpackFloat2x16(w.w), h0);
+    w = buf_w.data[wb + 1u];
+    h1 = fma(x0, unpackFloat2x16(w.x), h1); h1 = fma(x1, unpackFloat2x16(w.y), h1);
+    h1 = fma(x2, unpackFloat2x16(w.z), h1); h1 = fma(x3, unpackFloat2x16(w.w), h1);
+    w = buf_w.data[wb + 2u];
+    h2 = fma(x0, unpackFloat2x16(w.x), h2); h2 = fma(x1, unpackFloat2x16(w.y), h2);
+    h2 = fma(x2, unpackFloat2x16(w.z), h2); h2 = fma(x3, unpackFloat2x16(w.w), h2);
+    w = buf_w.data[wb + 3u];
+    h3 = fma(x0, unpackFloat2x16(w.x), h3); h3 = fma(x1, unpackFloat2x16(w.y), h3);
+    h3 = fma(x2, unpackFloat2x16(w.z), h3); h3 = fma(x3, unpackFloat2x16(w.w), h3);
+    w = buf_w.data[wb + 4u];
+    h4 = fma(x0, unpackFloat2x16(w.x), h4); h4 = fma(x1, unpackFloat2x16(w.y), h4);
+    h4 = fma(x2, unpackFloat2x16(w.z), h4); h4 = fma(x3, unpackFloat2x16(w.w), h4);
+    w = buf_w.data[wb + 5u];
+    h5 = fma(x0, unpackFloat2x16(w.x), h5); h5 = fma(x1, unpackFloat2x16(w.y), h5);
+    h5 = fma(x2, unpackFloat2x16(w.z), h5); h5 = fma(x3, unpackFloat2x16(w.w), h5);
+    w = buf_w.data[wb + 6u];
+    h6 = fma(x0, unpackFloat2x16(w.x), h6); h6 = fma(x1, unpackFloat2x16(w.y), h6);
+    h6 = fma(x2, unpackFloat2x16(w.z), h6); h6 = fma(x3, unpackFloat2x16(w.w), h6);
+    w = buf_w.data[wb + 7u];
+    h7 = fma(x0, unpackFloat2x16(w.x), h7); h7 = fma(x1, unpackFloat2x16(w.y), h7);
+    h7 = fma(x2, unpackFloat2x16(w.z), h7); h7 = fma(x3, unpackFloat2x16(w.w), h7);
+}
+
+uvec4 pack_residual_out16(f16vec2 h0, f16vec2 h1, f16vec2 h2, f16vec2 h3,
+                          f16vec2 h4, f16vec2 h5, f16vec2 h6, f16vec2 h7,
+                          f16vec2 h8, f16vec2 h9, f16vec2 h10, f16vec2 h11,
+                          f16vec2 h12, f16vec2 h13, f16vec2 h14, f16vec2 h15,
+                          uvec4 res_raw, float res_s, float inv_q, uint b0) {
+    const vec4 s0 = vec4(float(h0.x)  + float(h0.y),  float(h1.x)  + float(h1.y),
+                         float(h2.x)  + float(h2.y),  float(h3.x)  + float(h3.y));
+    const vec4 s1 = vec4(float(h4.x)  + float(h4.y),  float(h5.x)  + float(h5.y),
+                         float(h6.x)  + float(h6.y),  float(h7.x)  + float(h7.y));
+    const vec4 s2 = vec4(float(h8.x)  + float(h8.y),  float(h9.x)  + float(h9.y),
+                         float(h10.x) + float(h10.y), float(h11.x) + float(h11.y));
+    const vec4 s3 = vec4(float(h12.x) + float(h12.y), float(h13.x) + float(h13.y),
+                         float(h14.x) + float(h14.y), float(h15.x) + float(h15.y));
+    return uvec4(
+        pack_s8x4((s0 * pc.s_mul.z + uintBitsToFloat(buf_w.data[b0 + 0u]) + unpack_s8x4_f32(res_raw.x) * res_s) * inv_q),
+        pack_s8x4((s1 * pc.s_mul.z + uintBitsToFloat(buf_w.data[b0 + 1u]) + unpack_s8x4_f32(res_raw.y) * res_s) * inv_q),
+        pack_s8x4((s2 * pc.s_mul.z + uintBitsToFloat(buf_w.data[b0 + 2u]) + unpack_s8x4_f32(res_raw.z) * res_s) * inv_q),
+        pack_s8x4((s3 * pc.s_mul.z + uintBitsToFloat(buf_w.data[b0 + 3u]) + unpack_s8x4_f32(res_raw.w) * res_s) * inv_q));
+}
+
+void accum_uvec4_16(uvec4 a, uint w_g0, uint w_g1,
+                    inout f16vec2 h0,  inout f16vec2 h1,  inout f16vec2 h2,  inout f16vec2 h3,
+                    inout f16vec2 h4,  inout f16vec2 h5,  inout f16vec2 h6,  inout f16vec2 h7,
+                    inout f16vec2 h8,  inout f16vec2 h9,  inout f16vec2 h10, inout f16vec2 h11,
+                    inout f16vec2 h12, inout f16vec2 h13, inout f16vec2 h14, inout f16vec2 h15) {
+    const f16vec2 x0 = i8_lo(a.x);
+    const f16vec2 x1 = i8_hi(a.x);
+    const f16vec2 x2 = i8_lo(a.y);
+    const f16vec2 x3 = i8_hi(a.y);
+    mac8_contig(x0, x1, x2, x3, w_g0 + 0u, h0, h1, h2,  h3,  h4,  h5,  h6,  h7);
+    mac8_contig(x0, x1, x2, x3, w_g1 + 0u, h8, h9, h10, h11, h12, h13, h14, h15);
+
+    const f16vec2 x4 = i8_lo(a.z);
+    const f16vec2 x5 = i8_hi(a.z);
+    const f16vec2 x6 = i8_lo(a.w);
+    const f16vec2 x7 = i8_hi(a.w);
+    mac8_contig(x4, x5, x6, x7, w_g0 + 8u, h0, h1, h2,  h3,  h4,  h5,  h6,  h7);
+    mac8_contig(x4, x5, x6, x7, w_g1 + 8u, h8, h9, h10, h11, h12, h13, h14, h15);
+}
+
+void main() {
+    const uint tx       = gl_LocalInvocationID.x;
+    const uint ty       = gl_LocalInvocationID.y;
+    const uint ltid     = ty * 8u + tx; // 0..31 (no gl_LocalInvocationIndex!)
+    const uint C        = pc.flags & 0xFFu;         // 32 (P11) or 64 (P9)
+    const uint c_out    = (pc.flags >> 8u) & 0xFFu; // 16 (P11) or 32 (P9)
+    const uint c_v4     = C >> 4u;                  // 2 or 4 uvec4/pixel
+    const uint half_v4  = C >> 5u;                  // 1 or 2 uvec4
+    const uint half_u16 = C >> 2u;                  // 8 or 16 packed-FP16 uints/pixel
+    const uint cout_v4  = c_out >> 4u;              // 1 or 2 uvec4/output pixel
+
+    const int tile_x0 = int(gl_WorkGroupID.x * 8u) - 1;
+    const int tile_y0 = int(gl_WorkGroupID.y * 4u) - 1;
+    const int iw      = int(pc.in_w);
+    const int ih      = int(pc.in_h);
+
+    // Phase 1: Cooperative Wave32 halo load (first C/2 ch) unpacked ONCE to SoA FP16 in s_buf[0..959]
+    for (uint idx = ltid; idx < 60u; idx += 32u) {
+        const int gx = tile_x0 + int(idx % 10u);
+        const int gy = tile_y0 + int(idx / 10u);
+        if (gx >= 0 && gx < iw && gy >= 0 && gy < ih) {
+            const uint src = pc.src_w_off + (uint(gy) * pc.in_w + uint(gx)) * c_v4;
+            for (uint vi = 0u; vi < half_v4; ++vi) {
+                const uvec4 raw = buf_s.data[src + vi];
+                const uint  cb  = vi * 8u;
+                s_buf[(cb + 0u) * 60u + idx] = packFloat2x16(i8_lo(raw.x));
+                s_buf[(cb + 1u) * 60u + idx] = packFloat2x16(i8_hi(raw.x));
+                s_buf[(cb + 2u) * 60u + idx] = packFloat2x16(i8_lo(raw.y));
+                s_buf[(cb + 3u) * 60u + idx] = packFloat2x16(i8_hi(raw.y));
+                s_buf[(cb + 4u) * 60u + idx] = packFloat2x16(i8_lo(raw.z));
+                s_buf[(cb + 5u) * 60u + idx] = packFloat2x16(i8_hi(raw.z));
+                s_buf[(cb + 6u) * 60u + idx] = packFloat2x16(i8_lo(raw.w));
+                s_buf[(cb + 7u) * 60u + idx] = packFloat2x16(i8_hi(raw.w));
+            }
+        } else {
+            for (uint cb = 0u; cb < half_u16; ++cb) {
+                s_buf[cb * 60u + idx] = 0u;
+            }
+        }
+    }
+    barrier(); // Uniform barrier #1: halo ready in s_buf
+
+    const uint ix        = gl_GlobalInvocationID.x;
+    const uint iy        = gl_GlobalInvocationID.y;
+    const bool in_bounds = (ix < pc.in_w && iy < pc.in_h);
+    const uint cx        = min(ix, pc.in_w - 1u);
+    const uint cy        = min(iy, pc.in_h - 1u);
+    const uint src_pix   = pc.src_w_off + (cy * pc.in_w + cx) * c_v4;
+
+    // Stage 1: Single-sweep 16-filter partial 3x3 conv per group -> s1_0, s1_1 VGPRs (100% wave-uniform buf_w!)
+    uvec4 s1_0 = uvec4(0u);
+    uvec4 s1_1 = uvec4(0u);
+    for (uint g = 0u; g < half_v4; ++g) {
+        f16vec2 a0 = f16vec2(0.0hf), a1 = f16vec2(0.0hf), a2 = f16vec2(0.0hf), a3 = f16vec2(0.0hf);
+        f16vec2 a4 = f16vec2(0.0hf), a5 = f16vec2(0.0hf), a6 = f16vec2(0.0hf), a7 = f16vec2(0.0hf);
+        f16vec2 b0 = f16vec2(0.0hf), b1 = f16vec2(0.0hf), b2 = f16vec2(0.0hf), b3 = f16vec2(0.0hf);
+        f16vec2 b4 = f16vec2(0.0hf), b5 = f16vec2(0.0hf), b6 = f16vec2(0.0hf), b7 = f16vec2(0.0hf);
+        const uint ch_base = g * 8u;
+        const uint w_g0    = pc.w_off.x + g * 288u;
+        const uint w_g1    = w_g0 + 144u;
+
+        for (uint ky = 0u; ky < 3u; ++ky) {
+            const uint row_base = (ty + ky) * 10u + tx;
+            const uint wy_off   = ky * 6u;
+            for (uint kx = 0u; kx < 3u; ++kx) {
+                const uint p  = row_base + kx;
+                const uint k0 = (wy_off + kx * 2u) * 8u;
+                const uint k1 = k0 + 8u;
+
+                const f16vec2 x0 = unpackFloat2x16(s_buf[(ch_base + 0u) * 60u + p]);
+                const f16vec2 x1 = unpackFloat2x16(s_buf[(ch_base + 1u) * 60u + p]);
+                const f16vec2 x2 = unpackFloat2x16(s_buf[(ch_base + 2u) * 60u + p]);
+                const f16vec2 x3 = unpackFloat2x16(s_buf[(ch_base + 3u) * 60u + p]);
+                mac8_contig(x0, x1, x2, x3, w_g0 + k0, a0, a1, a2, a3, a4, a5, a6, a7);
+                mac8_contig(x0, x1, x2, x3, w_g1 + k0, b0, b1, b2, b3, b4, b5, b6, b7);
+
+                const f16vec2 x4 = unpackFloat2x16(s_buf[(ch_base + 4u) * 60u + p]);
+                const f16vec2 x5 = unpackFloat2x16(s_buf[(ch_base + 5u) * 60u + p]);
+                const f16vec2 x6 = unpackFloat2x16(s_buf[(ch_base + 6u) * 60u + p]);
+                const f16vec2 x7 = unpackFloat2x16(s_buf[(ch_base + 7u) * 60u + p]);
+                mac8_contig(x4, x5, x6, x7, w_g0 + k1, a0, a1, a2, a3, a4, a5, a6, a7);
+                mac8_contig(x4, x5, x6, x7, w_g1 + k1, b0, b1, b2, b3, b4, b5, b6, b7);
+            }
+        }
+
+        const uint b_off = pc.b_off.x + g * 4u;
+        const vec4 s0 = vec4(float(a0.x) + float(a0.y), float(a1.x) + float(a1.y),
+                             float(a2.x) + float(a2.y), float(a3.x) + float(a3.y));
+        const vec4 s1 = vec4(float(a4.x) + float(a4.y), float(a5.x) + float(a5.y),
+                             float(a6.x) + float(a6.y), float(a7.x) + float(a7.y));
+        const vec4 s2 = vec4(float(b0.x) + float(b0.y), float(b1.x) + float(b1.y),
+                             float(b2.x) + float(b2.y), float(b3.x) + float(b3.y));
+        const vec4 s3 = vec4(float(b4.x) + float(b4.y), float(b5.x) + float(b5.y),
+                             float(b6.x) + float(b6.y), float(b7.x) + float(b7.y));
+        const uvec4 q_g = uvec4(
+            pack_s8x4((s0 * pc.s_mul.x + uintBitsToFloat(buf_w.data[b_off + 0u])) * pc.s_aux0.x),
+            pack_s8x4((s1 * pc.s_mul.x + uintBitsToFloat(buf_w.data[b_off + 1u])) * pc.s_aux0.x),
+            pack_s8x4((s2 * pc.s_mul.x + uintBitsToFloat(buf_w.data[b_off + 2u])) * pc.s_aux0.x),
+            pack_s8x4((s3 * pc.s_mul.x + uintBitsToFloat(buf_w.data[b_off + 3u])) * pc.s_aux0.x));
+        if (g == 0u) {
+            s1_0 = q_g;
+        } else {
+            s1_1 = q_g;
+        }
+    }
+
+    // Cache passthrough concat for Stage 2. Residual low-half reads are deferred until
+    // after Stage 2 so they do not extend their VGPR lifetime through the expand loop.
+    const uvec4 res_hi0 = buf_s.data[src_pix + half_v4];
+    const uvec4 res_hi1 = (half_v4 > 1u) ? buf_s.data[src_pix + half_v4 + 1u] : uvec4(0u);
+    // C=32 halo uses s_buf[0..479]; its 16 activation uints/lane fit in
+    // s_buf[512..1023] without overlap, so Stage 2/3 only need a barrier when
+    // C=64 reuses the halo region.
+    const uint  act_base = (half_v4 == 1u) ? 512u : 0u;
+
+    if (half_v4 > 1u) {
+        barrier(); // Uniform barrier #2: all lanes done reading s_buf halo before Stage 2 reuses it
+    }
+    // Halo reads have finished. All remaining shared accesses use this lane's ltid.
+    if (!in_bounds) return;
+
+    // Stage 2: 1x1 PW expand (C -> 2C) + ReLU (reads VGPRs -> writes 0-bank-conflict SoA UINT8 to s_buf)
+    const uint w1_str = C >> 3u; // 4 or 8 uvec4 per filter
+    if (half_v4 == 1u) {
+        // C=32: pre-unpack the two 16-channel inputs once instead of repeating
+        // the INT8->FP16 conversion for each of the four activation groups.
+        const f16vec2 ax0 = i8_lo(s1_0.x), ax1 = i8_hi(s1_0.x), ax2 = i8_lo(s1_0.y), ax3 = i8_hi(s1_0.y);
+        const f16vec2 ax4 = i8_lo(s1_0.z), ax5 = i8_hi(s1_0.z), ax6 = i8_lo(s1_0.w), ax7 = i8_hi(s1_0.w);
+        const f16vec2 bx0 = i8_lo(res_hi0.x), bx1 = i8_hi(res_hi0.x), bx2 = i8_lo(res_hi0.y), bx3 = i8_hi(res_hi0.y);
+        const f16vec2 bx4 = i8_lo(res_hi0.z), bx5 = i8_hi(res_hi0.z), bx6 = i8_lo(res_hi0.w), bx7 = i8_hi(res_hi0.w);
+        for (uint fg = 0u; fg < C * 2u; fg += 16u) {
+            f16vec2 h0  = f16vec2(0.0hf), h1  = f16vec2(0.0hf), h2  = f16vec2(0.0hf), h3  = f16vec2(0.0hf);
+            f16vec2 h4  = f16vec2(0.0hf), h5  = f16vec2(0.0hf), h6  = f16vec2(0.0hf), h7  = f16vec2(0.0hf);
+            f16vec2 h8  = f16vec2(0.0hf), h9  = f16vec2(0.0hf), h10 = f16vec2(0.0hf), h11 = f16vec2(0.0hf);
+            f16vec2 h12 = f16vec2(0.0hf), h13 = f16vec2(0.0hf), h14 = f16vec2(0.0hf), h15 = f16vec2(0.0hf);
+            const uint w_g0 = pc.w_off.y + fg * w1_str;
+            const uint w_g1 = w_g0 + 8u * w1_str;
+            mac8_contig(ax0, ax1, ax2, ax3, w_g0 + 0u,  h0, h1, h2,  h3,  h4,  h5,  h6,  h7);
+            mac8_contig(ax0, ax1, ax2, ax3, w_g1 + 0u,  h8, h9, h10, h11, h12, h13, h14, h15);
+            mac8_contig(ax4, ax5, ax6, ax7, w_g0 + 8u,  h0, h1, h2,  h3,  h4,  h5,  h6,  h7);
+            mac8_contig(ax4, ax5, ax6, ax7, w_g1 + 8u,  h8, h9, h10, h11, h12, h13, h14, h15);
+            mac8_contig(bx0, bx1, bx2, bx3, w_g0 + 16u, h0, h1, h2,  h3,  h4,  h5,  h6,  h7);
+            mac8_contig(bx0, bx1, bx2, bx3, w_g1 + 16u, h8, h9, h10, h11, h12, h13, h14, h15);
+            mac8_contig(bx4, bx5, bx6, bx7, w_g0 + 24u, h0, h1, h2,  h3,  h4,  h5,  h6,  h7);
+            mac8_contig(bx4, bx5, bx6, bx7, w_g1 + 24u, h8, h9, h10, h11, h12, h13, h14, h15);
+            const uint b0     = pc.b_off.y + (fg >> 2u);
+            const uint u_base = fg >> 2u;
+            const vec4 s0 = vec4(float(h0.x)  + float(h0.y),  float(h1.x)  + float(h1.y),
+                                 float(h2.x)  + float(h2.y),  float(h3.x)  + float(h3.y));
+            const vec4 s1 = vec4(float(h4.x)  + float(h4.y),  float(h5.x)  + float(h5.y),
+                                 float(h6.x)  + float(h6.y),  float(h7.x)  + float(h7.y));
+            const vec4 s2 = vec4(float(h8.x)  + float(h8.y),  float(h9.x)  + float(h9.y),
+                                 float(h10.x) + float(h10.y), float(h11.x) + float(h11.y));
+            const vec4 s3 = vec4(float(h12.x) + float(h12.y), float(h13.x) + float(h13.y),
+                                 float(h14.x) + float(h14.y), float(h15.x) + float(h15.y));
+            s_buf[act_base + (u_base + 0u) * 32u + ltid] = pack_relu_u8x4((s0 * pc.s_mul.y + uintBitsToFloat(buf_w.data[b0 + 0u])) * pc.s_aux0.y);
+            s_buf[act_base + (u_base + 1u) * 32u + ltid] = pack_relu_u8x4((s1 * pc.s_mul.y + uintBitsToFloat(buf_w.data[b0 + 1u])) * pc.s_aux0.y);
+            s_buf[act_base + (u_base + 2u) * 32u + ltid] = pack_relu_u8x4((s2 * pc.s_mul.y + uintBitsToFloat(buf_w.data[b0 + 2u])) * pc.s_aux0.y);
+            s_buf[act_base + (u_base + 3u) * 32u + ltid] = pack_relu_u8x4((s3 * pc.s_mul.y + uintBitsToFloat(buf_w.data[b0 + 3u])) * pc.s_aux0.y);
+        }
+    } else {
+        for (uint fg = 0u; fg < C * 2u; fg += 16u) {
+            f16vec2 h0  = f16vec2(0.0hf), h1  = f16vec2(0.0hf), h2  = f16vec2(0.0hf), h3  = f16vec2(0.0hf);
+            f16vec2 h4  = f16vec2(0.0hf), h5  = f16vec2(0.0hf), h6  = f16vec2(0.0hf), h7  = f16vec2(0.0hf);
+            f16vec2 h8  = f16vec2(0.0hf), h9  = f16vec2(0.0hf), h10 = f16vec2(0.0hf), h11 = f16vec2(0.0hf);
+            f16vec2 h12 = f16vec2(0.0hf), h13 = f16vec2(0.0hf), h14 = f16vec2(0.0hf), h15 = f16vec2(0.0hf);
+
+            const uint w_g0 = pc.w_off.y + fg * w1_str;
+            const uint w_g1 = w_g0 + 8u * w1_str;
+            accum_uvec4_16(s1_0,    w_g0 + 0u,  w_g1 + 0u,  h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15);
+            accum_uvec4_16(s1_1,    w_g0 + 16u, w_g1 + 16u, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15);
+            accum_uvec4_16(res_hi0, w_g0 + 32u, w_g1 + 32u, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15);
+            accum_uvec4_16(res_hi1, w_g0 + 48u, w_g1 + 48u, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15);
+
+            const uint b0     = pc.b_off.y + (fg >> 2u);
+            const uint u_base = fg >> 2u;
+            const vec4 s0 = vec4(float(h0.x)  + float(h0.y),  float(h1.x)  + float(h1.y),
+                                 float(h2.x)  + float(h2.y),  float(h3.x)  + float(h3.y));
+            const vec4 s1 = vec4(float(h4.x)  + float(h4.y),  float(h5.x)  + float(h5.y),
+                                 float(h6.x)  + float(h6.y),  float(h7.x)  + float(h7.y));
+            const vec4 s2 = vec4(float(h8.x)  + float(h8.y),  float(h9.x)  + float(h9.y),
+                                 float(h10.x) + float(h10.y), float(h11.x) + float(h11.y));
+            const vec4 s3 = vec4(float(h12.x) + float(h12.y), float(h13.x) + float(h13.y),
+                                 float(h14.x) + float(h14.y), float(h15.x) + float(h15.y));
+
+            s_buf[act_base + (u_base + 0u) * 32u + ltid] = pack_relu_u8x4((s0 * pc.s_mul.y + uintBitsToFloat(buf_w.data[b0 + 0u])) * pc.s_aux0.y);
+            s_buf[act_base + (u_base + 1u) * 32u + ltid] = pack_relu_u8x4((s1 * pc.s_mul.y + uintBitsToFloat(buf_w.data[b0 + 1u])) * pc.s_aux0.y);
+            s_buf[act_base + (u_base + 2u) * 32u + ltid] = pack_relu_u8x4((s2 * pc.s_mul.y + uintBitsToFloat(buf_w.data[b0 + 2u])) * pc.s_aux0.y);
+            s_buf[act_base + (u_base + 3u) * 32u + ltid] = pack_relu_u8x4((s3 * pc.s_mul.y + uintBitsToFloat(buf_w.data[b0 + 3u])) * pc.s_aux0.y);
+        }
+    }
+
+    // Stage 3: 1x1 PW contract (2C -> C) + VGPR-cached residual add -> fnb0..fnb3 VGPRs (ZERO s_fnb LDS!)
+    const uvec4 res_lo0 = buf_s.data[src_pix + 0u];
+    const uvec4 res_lo1 = (half_v4 > 1u) ? buf_s.data[src_pix + 1u] : uvec4(0u);
+    const uint w2_str = C >> 2u; // 8 or 16 uvec4 per filter
+    uvec4 fnb0 = uvec4(0u);
+    uvec4 fnb1 = uvec4(0u);
+    uvec4 fnb2 = uvec4(0u);
+    uvec4 fnb3 = uvec4(0u);
+
+    // Two 16-channel output groups share each u8 LDS read/unpack. Accumulation
+    // order per output filter is unchanged (same k sequence and x vectors).
+    for (uint vi = 0u; vi < c_v4; vi += 2u) {
+        const uint fg   = vi * 16u;
+        const uint w_a0 = pc.w_off.z + fg * w2_str;
+        const uint w_a1 = w_a0 + 8u * w2_str;
+        const uint w_b0 = w_a0 + 16u * w2_str;
+        const uint w_b1 = w_b0 + 8u * w2_str;
+        f16vec2 h0  = f16vec2(0.0hf), h1  = f16vec2(0.0hf), h2  = f16vec2(0.0hf), h3  = f16vec2(0.0hf);
+        f16vec2 h4  = f16vec2(0.0hf), h5  = f16vec2(0.0hf), h6  = f16vec2(0.0hf), h7  = f16vec2(0.0hf);
+        f16vec2 h8  = f16vec2(0.0hf), h9  = f16vec2(0.0hf), h10 = f16vec2(0.0hf), h11 = f16vec2(0.0hf);
+        f16vec2 h12 = f16vec2(0.0hf), h13 = f16vec2(0.0hf), h14 = f16vec2(0.0hf), h15 = f16vec2(0.0hf);
+        f16vec2 g0  = f16vec2(0.0hf), g1  = f16vec2(0.0hf), g2  = f16vec2(0.0hf), g3  = f16vec2(0.0hf);
+        f16vec2 g4  = f16vec2(0.0hf), g5  = f16vec2(0.0hf), g6  = f16vec2(0.0hf), g7  = f16vec2(0.0hf);
+        f16vec2 g8  = f16vec2(0.0hf), g9  = f16vec2(0.0hf), g10 = f16vec2(0.0hf), g11 = f16vec2(0.0hf);
+        f16vec2 g12 = f16vec2(0.0hf), g13 = f16vec2(0.0hf), g14 = f16vec2(0.0hf), g15 = f16vec2(0.0hf);
+
+        for (uint k = 0u; k < w2_str; ++k) {
+            const uint u0 = s_buf[act_base + (k * 2u + 0u) * 32u + ltid];
+            const uint u1 = s_buf[act_base + (k * 2u + 1u) * 32u + ltid];
+            const f16vec2 x0 = u8_lo(u0);
+            const f16vec2 x1 = u8_hi(u0);
+            const f16vec2 x2 = u8_lo(u1);
+            const f16vec2 x3 = u8_hi(u1);
+            mac8_contig(x0, x1, x2, x3, w_a0 + k * 8u, h0, h1, h2,  h3,  h4,  h5,  h6,  h7);
+            mac8_contig(x0, x1, x2, x3, w_a1 + k * 8u, h8, h9, h10, h11, h12, h13, h14, h15);
+            mac8_contig(x0, x1, x2, x3, w_b0 + k * 8u, g0, g1, g2,  g3,  g4,  g5,  g6,  g7);
+            mac8_contig(x0, x1, x2, x3, w_b1 + k * 8u, g8, g9, g10, g11, g12, g13, g14, g15);
+        }
+
+        const uint  vi_b    = vi + 1u;
+        const bool  hi_a    = (vi >= half_v4);
+        const bool  hi_b    = (vi_b >= half_v4);
+        const float res_s_a = hi_a ? pc.s_extra.x : pc.s_aux1.y;
+        const float res_s_b = hi_b ? pc.s_extra.x : pc.s_aux1.y;
+        const bool  pair_hi = (vi >= 2u);
+        const uvec4 res_a   = (half_v4 == 1u) ? res_lo0 : (pair_hi ? res_hi0 : res_lo0);
+        const uvec4 res_b   = (half_v4 == 1u) ? res_hi0 : (pair_hi ? res_hi1 : res_lo1);
+        const uint  b_a     = pc.b_off.z + (fg >> 2u);
+        const uint  b_b     = b_a + 4u;
+        const uvec4 out_a   = pack_residual_out16(
+            h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15,
+            res_a, res_s_a, pc.s_aux0.z, b_a);
+        const uvec4 out_b   = pack_residual_out16(
+            g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15,
+            res_b, res_s_b, pc.s_aux0.z, b_b);
+        if (vi == 0u) {
+            fnb0 = out_a;
+            fnb1 = out_b;
+        } else {
+            fnb2 = out_a;
+            fnb3 = out_b;
+        }
+    }
+
+    // Stage 4: CT2D 2x2 (C -> c_out, HWCN) + skip Add (reads fnb0..3 VGPRs -> writes 128-bit uvec4 to buf_s)
+    const uint ct_str   = C >> 3u;        // 4 (P11) or 8 (P9) uvec4 per output channel
+    const uint pk_str   = c_out * ct_str; // 64 (P11) or 256 (P9) uvec4 per subpixel
+    const uint half_out = c_out >> 1u;    // 8 (P11) or 16 (P9)
+
+    for (uint sub_p = 0u; sub_p < 4u; ++sub_p) {
+        const uint kx   = sub_p & 1u;
+        const uint ky   = sub_p >> 1u;
+        const uint px   = ix * 2u + kx;
+        const uint py   = iy * 2u + ky;
+        if (px >= pc.out_w || py >= pc.out_h) continue;
+        const uint cpx  = min(px, pc.out_w - 1u);
+        const uint cpy  = min(py, pc.out_h - 1u);
+
+        const uint pk_base  = pc.w_off.w + sub_p * pk_str;
+        const uint dst_pix  = pc.dst_w_off + (cpy * pc.out_w + cpx) * cout_v4;
+        const uint skip_pix = pc.skip_w_off + (cpy * pc.out_w + cpx) * cout_v4;
+
+        for (uint vi = 0u; vi < cout_v4; ++vi) {
+            const uint z    = vi * 16u;
+            const uint w_g0 = pk_base + z * ct_str;
+            const uint w_g1 = w_g0 + 8u * ct_str;
+            f16vec2 h0  = f16vec2(0.0hf), h1  = f16vec2(0.0hf), h2  = f16vec2(0.0hf), h3  = f16vec2(0.0hf);
+            f16vec2 h4  = f16vec2(0.0hf), h5  = f16vec2(0.0hf), h6  = f16vec2(0.0hf), h7  = f16vec2(0.0hf);
+            f16vec2 h8  = f16vec2(0.0hf), h9  = f16vec2(0.0hf), h10 = f16vec2(0.0hf), h11 = f16vec2(0.0hf);
+            f16vec2 h12 = f16vec2(0.0hf), h13 = f16vec2(0.0hf), h14 = f16vec2(0.0hf), h15 = f16vec2(0.0hf);
+
+            accum_uvec4_16(fnb0, w_g0 + 0u,  w_g1 + 0u,  h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15);
+            accum_uvec4_16(fnb1, w_g0 + 16u, w_g1 + 16u, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15);
+            if (c_v4 > 2u) {
+                accum_uvec4_16(fnb2, w_g0 + 32u, w_g1 + 32u, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15);
+                accum_uvec4_16(fnb3, w_g0 + 48u, w_g1 + 48u, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15);
+            }
+
+            const uvec4 skip_raw = buf_s.data[skip_pix + vi];
+            const uint  b0       = pc.b_off.w + (z >> 2u);
+            const float inv_q0   = (z < half_out) ? pc.s_aux0.w : pc.s_aux1.x;
+            const float inv_q1   = ((z + 8u) < half_out) ? pc.s_aux0.w : pc.s_aux1.x;
+            const vec4  s0 = vec4(float(h0.x)  + float(h0.y),  float(h1.x)  + float(h1.y),
+                                  float(h2.x)  + float(h2.y),  float(h3.x)  + float(h3.y));
+            const vec4  s1 = vec4(float(h4.x)  + float(h4.y),  float(h5.x)  + float(h5.y),
+                                  float(h6.x)  + float(h6.y),  float(h7.x)  + float(h7.y));
+            const vec4  s2 = vec4(float(h8.x)  + float(h8.y),  float(h9.x)  + float(h9.y),
+                                  float(h10.x) + float(h10.y), float(h11.x) + float(h11.y));
+            const vec4  s3 = vec4(float(h12.x) + float(h12.y), float(h13.x) + float(h13.y),
+                                  float(h14.x) + float(h14.y), float(h15.x) + float(h15.y));
+
+            const uvec4 out_v4 = uvec4(
+                pack_s8x4((s0 * pc.s_mul.w + uintBitsToFloat(buf_w.data[b0 + 0u]) + unpack_s8x4_f32(skip_raw.x) * pc.s_extra.y) * inv_q0),
+                pack_s8x4((s1 * pc.s_mul.w + uintBitsToFloat(buf_w.data[b0 + 1u]) + unpack_s8x4_f32(skip_raw.y) * pc.s_extra.y) * inv_q0),
+                pack_s8x4((s2 * pc.s_mul.w + uintBitsToFloat(buf_w.data[b0 + 2u]) + unpack_s8x4_f32(skip_raw.z) * pc.s_extra.y) * inv_q1),
+                pack_s8x4((s3 * pc.s_mul.w + uintBitsToFloat(buf_w.data[b0 + 3u]) + unpack_s8x4_f32(skip_raw.w) * pc.s_extra.y) * inv_q1));
+
+            buf_s.data[dst_pix + vi] = out_v4;
+        }
+    }
+}

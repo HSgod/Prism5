@@ -1,0 +1,265 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Clean-room 10-parameter Anisotropic Gaussian Dynamic Filter Network (DFN)
+// temporal reconstruction compute kernel for Prism5 Custom ML v2.
+// Consumes the neural backbone's per-pixel 10-channel (5 packed FP16x2 words)
+// filter parameters from scratch SSBO, performs anisotropic spatial sampling +
+// YCoCg variance-bounded temporal reprojection + exposure normalization, and
+// writes final upscaled pixels to both rw_output and rw_history (0 B LDS).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D t_color;
+layout(set = 0, binding = 1) uniform texture2D t_depth;
+layout(set = 0, binding = 2) uniform texture2D t_mv;
+layout(set = 0, binding = 3) uniform texture2D t_history;
+layout(set = 0, binding = 4, rgba16f) uniform image2D rw_output;
+
+layout(set = 0, binding = 5, std140) uniform OptiUpscaleConstants {
+    vec2  inv_size;
+    vec2  scale;
+    vec2  inv_scale;
+    vec2  jitter;
+    vec2  mv_scale;
+    vec2  tex_size;
+    vec2  max_render_size;
+    vec2  mv_jitter_cancel;
+    uint  width;
+    uint  height;
+    uint  reset;
+    uint  width_lr;
+    uint  height_lr;
+    float pre_exposure;
+    float prev_pre_exposure;
+    uint  rcas_flags;
+    float rcas_sharpness;
+    uint  grade_packed;
+    uint  build_tag;
+    uint  exp_step_mode;
+} ubo;
+
+layout(set = 0, binding = 6, std430) buffer ScratchA { uint data[]; } buf_a;
+layout(set = 0, binding = 8, std430) buffer ScratchB { uint data[]; } buf_b;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D rw_history;
+layout(set = 0, binding = 10) uniform texture2D t_exposure;
+
+layout(push_constant) uniform OptiMlPush {
+    uint w_off;
+    uint b_off;
+    uint src_off;
+    uint dst_off;
+    uint skip_off;
+    uint c_in;
+    uint c_out;
+    uint flags;
+    uint width;
+    uint height;
+    uint out_w;
+    uint out_h;
+    uint param0;
+    uint param1;
+    uint param2;
+    uint param3;
+} pc;
+
+const uint FLAG_SWAP_SCRATCH = (1u << 8u);
+
+uint safe_load_src(uint idx, bool swap_sc) {
+    if (swap_sc) {
+        return (idx < uint(buf_b.data.length())) ? buf_b.data[idx] : 0u;
+    }
+    return (idx < uint(buf_a.data.length())) ? buf_a.data[idx] : 0u;
+}
+
+float sigmoid_safe(float x) {
+    float cx = clamp(x, -16.0, 16.0);
+    return 1.0 / (1.0 + exp(-cx));
+}
+
+float softplus_safe(float x) {
+    float cx = clamp(x, -12.0, 12.0);
+    return log(1.0 + exp(cx));
+}
+
+float load_exposure() {
+    float e = texelFetch(t_exposure, ivec2(0, 0), 0).r;
+    if (!(e > 1e-5 && e <= 1e5)) {
+        e = (ubo.pre_exposure > 1e-5 && ubo.pre_exposure <= 1e5) ? ubo.pre_exposure : 1.0;
+    }
+    return e;
+}
+
+vec3 rgb_to_ycocg(vec3 c) {
+    float co = c.r - c.b;
+    float t  = c.b + co * 0.5;
+    float cg = c.g - t;
+    float y  = t + cg * 0.5;
+    return vec3(y, co, cg);
+}
+
+vec3 ycocg_to_rgb(vec3 ycc) {
+    float t = ycc.x - ycc.z * 0.5;
+    float g = ycc.z + t;
+    float b = t - ycc.y * 0.5;
+    float r = b + ycc.y;
+    return max(vec3(r, g, b), vec3(0.0));
+}
+
+vec3 sample_color_bilinear(vec2 uv, ivec2 lr_hi) {
+    vec2 f = uv * vec2(lr_hi + ivec2(1)) - vec2(0.5);
+    ivec2 p0 = ivec2(floor(f));
+    vec2 a = clamp(f - vec2(p0), vec2(0.0), vec2(1.0));
+    vec3 c00 = max(texelFetch(t_color, clamp(p0 + ivec2(0, 0), ivec2(0), lr_hi), 0).rgb, vec3(0.0));
+    vec3 c10 = max(texelFetch(t_color, clamp(p0 + ivec2(1, 0), ivec2(0), lr_hi), 0).rgb, vec3(0.0));
+    vec3 c01 = max(texelFetch(t_color, clamp(p0 + ivec2(0, 1), ivec2(0), lr_hi), 0).rgb, vec3(0.0));
+    vec3 c11 = max(texelFetch(t_color, clamp(p0 + ivec2(1, 1), ivec2(0), lr_hi), 0).rgb, vec3(0.0));
+    return mix(mix(c00, c10, a.x), mix(c01, c11, a.x), a.y);
+}
+
+vec3 sample_history_bilinear(vec2 uv, ivec2 out_hi) {
+    vec2 f = uv * vec2(out_hi + ivec2(1)) - vec2(0.5);
+    ivec2 p0 = ivec2(floor(f));
+    vec2 a = clamp(f - vec2(p0), vec2(0.0), vec2(1.0));
+    vec3 c00 = texelFetch(t_history, clamp(p0 + ivec2(0, 0), ivec2(0), out_hi), 0).rgb;
+    vec3 c10 = texelFetch(t_history, clamp(p0 + ivec2(1, 0), ivec2(0), out_hi), 0).rgb;
+    vec3 c01 = texelFetch(t_history, clamp(p0 + ivec2(0, 1), ivec2(0), out_hi), 0).rgb;
+    vec3 c11 = texelFetch(t_history, clamp(p0 + ivec2(1, 1), ivec2(0), out_hi), 0).rgb;
+    return mix(mix(c00, c10, a.x), mix(c01, c11, a.x), a.y);
+}
+
+void main() {
+    const ivec2 dst_px = ivec2(gl_GlobalInvocationID.xy);
+    const uint out_w   = (pc.out_w > 0u) ? pc.out_w : ubo.width;
+    const uint out_h   = (pc.out_h > 0u) ? pc.out_h : ubo.height;
+    if (uint(dst_px.x) >= out_w || uint(dst_px.y) >= out_h) {
+        return;
+    }
+
+    const bool swap_sc = (pc.flags & FLAG_SWAP_SCRATCH) != 0u;
+    const uint feat_w  = (pc.param0 > 0u) ? pc.param0
+                                          : ((ubo.width_lr > 0u) ? ubo.width_lr : max(pc.width, 1u));
+    const uint feat_h  = (pc.param1 > 0u) ? pc.param1
+                                          : ((ubo.height_lr > 0u) ? ubo.height_lr : max(pc.height, 1u));
+    const uint in_p    = max((pc.c_in + 1u) >> 1u, 5u);
+
+    // Map output pixel to feature grid pixel (supports both full-res & half-res DFN prediction)
+    const vec2 out_uv = (vec2(dst_px) + vec2(0.5)) / max(vec2(float(out_w), float(out_h)), vec2(1.0));
+    const uint fx     = min(uint(floor(out_uv.x * float(feat_w))), feat_w - 1u);
+    const uint fy     = min(uint(floor(out_uv.y * float(feat_h))), feat_h - 1u);
+    const uint fbase  = pc.src_off + (fy * feat_w + fx) * in_p;
+
+    // Unpack 10-parameter anisotropic Gaussian DFN vector from 5 packed FP16x2 words
+    const vec2 p01 = unpackHalf2x16(safe_load_src(fbase + 0u, swap_sc));
+    const vec2 p23 = unpackHalf2x16(safe_load_src(fbase + 1u, swap_sc));
+    const vec2 p45 = unpackHalf2x16(safe_load_src(fbase + 2u, swap_sc));
+    const vec2 p67 = unpackHalf2x16(safe_load_src(fbase + 3u, swap_sc));
+    const vec2 p89 = unpackHalf2x16(safe_load_src(fbase + 4u, swap_sc));
+
+    // Positive-definite 2x2 anisotropic precision matrix [[a_xx, a_xy], [a_xy, a_yy]]
+    const float a_xx = clamp(0.8 + softplus_safe(p01.x), 0.5, 8.0);
+    const float a_yy = clamp(0.8 + softplus_safe(p01.y), 0.5, 8.0);
+    const float max_xy = 0.85 * sqrt(a_xx * a_yy);
+    const float a_xy = clamp(p23.x, -max_xy, max_xy);
+
+    // Temporal blend, confidence, detail gain, neural RGB residual, and YCoCg box scale
+    const float raw_alpha = mix(0.06, 0.45, sigmoid_safe(p23.y));
+    const float detail_g  = clamp(p45.x * 0.25, -0.25, 0.35);
+    const vec3  residual  = clamp(vec3(p45.y, p67.x, p67.y), vec3(-0.25), vec3(0.25));
+    const float conf      = sigmoid_safe(p89.x);
+    const float box_scale = mix(0.85, 1.85, sigmoid_safe(p89.y));
+
+    const float exp_val = load_exposure();
+    const float inv_exp = 1.0 / exp_val;
+    const ivec2 lr_hi   = max(ivec2(int(ubo.width_lr) - 1, int(ubo.height_lr) - 1), ivec2(0));
+    const ivec2 out_hi  = max(ivec2(int(out_w) - 1, int(out_h) - 1), ivec2(0));
+    const vec2  lr_pos  = out_uv * ubo.max_render_size - ubo.jitter;
+    const ivec2 lr_i    = clamp(ivec2(floor(lr_pos)), ivec2(0), lr_hi);
+
+    // 3x3 anisotropic Gaussian reconstruction + YCoCg variance envelope + depth-dilated MV
+    vec3  m1         = vec3(0.0);
+    vec3  m2         = vec3(0.0);
+    vec3  accum      = vec3(0.0);
+    float wsum       = 0.0;
+    ivec2 best_mv_px = lr_i;
+    float best_depth = texelFetch(t_depth, lr_i, 0).r;
+    const bool rev_z = (ubo.rcas_flags & 4u) != 0u;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 sp = clamp(lr_i + ivec2(dx, dy), ivec2(0), lr_hi);
+            vec3 rgb = max(texelFetch(t_color, sp, 0).rgb, vec3(0.0)) * inv_exp;
+            vec3 ycc = rgb_to_ycocg(rgb);
+            m1 += ycc;
+            m2 += ycc * ycc;
+
+            vec2 d = (vec2(sp) + vec2(0.5)) - lr_pos;
+            float qform = a_xx * d.x * d.x + 2.0 * a_xy * d.x * d.y + a_yy * d.y * d.y;
+            float w = exp(-0.5 * clamp(qform, 0.0, 24.0));
+            accum += rgb * w;
+            wsum += w;
+
+            float zd = texelFetch(t_depth, sp, 0).r;
+            if ((rev_z && zd > best_depth) || (!rev_z && zd < best_depth)) {
+                best_depth = zd;
+                best_mv_px = sp;
+            }
+        }
+    }
+
+    vec3 cur_rgb  = accum / max(wsum, 1e-5);
+    vec3 mean_ycc = m1 * (1.0 / 9.0);
+    vec3 std_ycc  = sqrt(max(m2 * (1.0 / 9.0) - mean_ycc * mean_ycc, vec3(0.0)));
+    vec3 box_min  = mean_ycc - box_scale * std_ycc;
+    vec3 box_max  = mean_ycc + box_scale * std_ycc;
+
+    // Luma-bounded high-frequency detail restoration
+    vec3 center_rgb = max(texelFetch(t_color, lr_i, 0).rgb, vec3(0.0)) * inv_exp;
+    cur_rgb = max(cur_rgb + (center_rgb - cur_rgb) * detail_g, vec3(0.0));
+
+    vec3 final_rgb = cur_rgb;
+    if (ubo.reset == 0u) {
+        vec2 mv_uv   = texelFetch(t_mv, best_mv_px, 0).rg * ubo.mv_scale;
+        vec2 prev_uv = out_uv + mv_uv;
+        if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0 &&
+            abs(mv_uv.x) < 64.0 && abs(mv_uv.y) < 64.0) {
+            vec3 hist_rgb     = max(sample_history_bilinear(prev_uv, out_hi), vec3(0.0)) * inv_exp;
+            vec3 hist_ycc     = clamp(rgb_to_ycocg(hist_rgb), box_min, box_max);
+            vec3 clamped_hist = ycocg_to_rgb(hist_ycc);
+            float eff_alpha   = clamp(mix(0.65, raw_alpha, conf), 0.04, 0.90);
+            final_rgb         = mix(clamped_hist, cur_rgb, eff_alpha);
+        }
+    }
+
+    // Apply bounded neural residual in exposure-normalized space, then restore scene exposure
+    final_rgb = max(final_rgb + residual * (0.10 * conf), vec3(0.0)) * exp_val;
+    vec3 safe_rgb = clamp(final_rgb, vec3(0.0), vec3(64000.0));
+
+    imageStore(rw_history, dst_px, vec4(safe_rgb, 1.0));
+
+    const uint split_pct = (ubo.rcas_flags >> 8u) & 0xFFu;
+    const int  split_x   = (split_pct > 0u && split_pct < 100u)
+                               ? clamp(int((out_w * split_pct) / 100u), 1, max(int(out_w) - 2, 1))
+                               : -1;
+    if (split_x >= 0 && dst_px.x < split_x) {
+        if ((ubo.rcas_flags & 8u) != 0u) {
+            float out_a = ((ubo.rcas_flags & 2u) != 0u) ? imageLoad(rw_output, dst_px).a : 1.0;
+            vec3  orig  = clamp(sample_color_bilinear(out_uv, lr_hi), vec3(0.0), vec3(64000.0));
+            imageStore(rw_output, dst_px, vec4(orig, out_a));
+        }
+        return;
+    }
+
+    float out_a = ((ubo.rcas_flags & 2u) != 0u) ? imageLoad(rw_output, dst_px).a : 1.0;
+    if (split_x >= 0 && (dst_px.x == split_x || dst_px.x == split_x + 1)) {
+        float exp_s = (ubo.pre_exposure > 1.0 && ubo.pre_exposure <= 1e5)
+                          ? min(ubo.pre_exposure, 16.0)
+                          : 1.0;
+        imageStore(rw_output, dst_px, vec4(vec3(2.0 * exp_s), out_a));
+        return;
+    }
+
+    imageStore(rw_output, dst_px, vec4(safe_rgb, out_a));
+}

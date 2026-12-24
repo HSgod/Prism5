@@ -9,9 +9,14 @@
 
 Universal upscaler and open-source frame-generation bridge for jailbroken PlayStation 5 and PS5 Pro consoles. Ships as a single standalone `prism5.elf` containing the resident daemon, an embedded in-process `libps5vk` GPU module, and a `:8787` browser configurator — with zero proprietary or Windows binaries.
 
-> **Pre-Release Notice:** Prism5 is currently under active closed pre-release development and hardware testing. Full source code and standalone `prism5.elf` releases will be published publicly here under **GPL-3.0-or-later** once testing is complete.
->
-> **Community & Test Builds:** Join our **[Discord server](https://discord.gg/Gv3dtgbc8)** to follow test builds, development updates, and live hardware test results.
+> ❗ **[Prism5 v0.2.0 Public Alpha](https://github.com/HSgod/Prism5/releases/tag/v0.2.0)** · Build `a7c0ed9`. Save your progress before testing. See [known issues](KNOWN_ISSUES.md) and [Discord](https://discord.gg/Gv3dtgbc8) for compatibility reports.
+
+## Quick start
+
+1. Download `prism5-a7c0ed9.elf` from the release assets. Run it with Payload Manager before launching the game.
+2. On the same trusted local network, open `http://<PS5-IP>:8787`. Keep this port off the public internet.
+3. Start with the upscaler off and FSR 3.1 FG at 2x. Press **Apply** and check **Real** and **Gen** during gameplay. **Safe Reset (OFF)** disables the effects.
+4. See [model setup](SETUP.md) and [LSFG 4 pack requirements](docs/LSFG4.md) for optional packs.
 
 ## Features
 
@@ -23,6 +28,10 @@ Universal upscaler and open-source frame-generation bridge for jailbroken PlaySt
 - **Zero-INI Engine & PM4 Auto-Detection:** Automatic title/engine discovery (`UE5`, `UE4`, `RAGE9`, `REEngine`, etc.) via `param.json`, XOM-safe VMA scanning, universal `dynsec` PLTGOT hooking (`pssr_got`, `fsr2_sigscan`, `ue_cvar` DRS), and cached live RDNA2 PM4/DCB Auto-Probe & UE5 TSR splicing (`ACB` strictly read-only).
 - **Game compatibility profiles** automatically apply targeted rules by title ID, game version and console model. Other games keep the default auto-detection path.
 - **PS5 Base & Pro Runtime Safety:** Adaptive Base (~12.15 GiB) vs Pro (~13.33 GiB) Direct Memory budgeting, automatic `-1 GiB` memory diet, graceful OOM fallback, Rest-Mode GPU drain, and byte-verified patching (tested live through FW 13.60). The build toolchain also supports FW 14.00, 14.10, 14.20, 14.22, 14.23, 14.40 and 14.42. Hardware validation for these versions is pending.
+
+## Building and contributing
+
+See [build instructions](CONTRIBUTING.md), [game profiles](GAME_SUPPORT.md), [architecture](ARCHITECTURE.md) and [firmware coverage](docs/FW14.md). We welcome fixes, new profiles and compatibility reports.
 
 ## Credits
 
@@ -37,4 +46,4 @@ Prism5 (`GPL-3.0-or-later`) builds on **[HSgod/ViceTuner](https://github.com/HSg
 
 ## License
 
-Planned public release under **GPL-3.0-or-later**. Ships zero proprietary or Windows binaries (no `Lossless.dll`, no Sony SDK blobs, no NVIDIA binaries, no bundled weights).
+Released under **GPL-3.0-or-later**. Ships zero proprietary or Windows binaries (no `Lossless.dll`, no Sony SDK blobs, no NVIDIA binaries, no bundled weights).

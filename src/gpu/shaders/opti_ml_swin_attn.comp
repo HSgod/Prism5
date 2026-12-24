@@ -1,0 +1,302 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 HSgod & Prism5 Contributors
+//
+// Clean-room Wave32 8x8 local-window Multi-Head Self-Attention + LayerNorm +
+// GELU/residual compute kernel for Prism5 Custom ML v2 (DLSS Preset K Transformer).
+// Uses online streaming softmax, ZERO thread-private arrays (< 32 VGPR zero-spill
+// on libps5vk / Mesa ACO), zero OpIsNan/OpIsInf, and strictly 14 KiB workgroup LDS
+// (<= 16 KiB cap) for packed FP16x2 Q/K/V and per-token attention outputs.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 6, std430) buffer ScratchA { uint data[]; } buf_a;
+layout(set = 0, binding = 7, std430) readonly buffer Weights { uint data[]; } buf_w;
+layout(set = 0, binding = 8, std430) buffer ScratchB { uint data[]; } buf_b;
+
+layout(push_constant) uniform OptiMlPush {
+    uint w_off;
+    uint b_off;
+    uint src_off;
+    uint dst_off;
+    uint skip_off;
+    uint c_in;
+    uint c_out;
+    uint flags;
+    uint width;
+    uint height;
+    uint out_w;
+    uint out_h;
+    uint param0;
+    uint param1;
+    uint param2;
+    uint param3;
+} pc;
+
+const uint OPTI_OFFSET_NONE  = 0xFFFFFFFFu;
+const uint FLAG_ACT_RELU     = (1u << 0u);
+const uint FLAG_ACT_SILU     = (1u << 1u);
+const uint FLAG_ACT_GELU     = (1u << 2u);
+const uint FLAG_HAS_SKIP     = (1u << 3u);
+const uint FLAG_SWAP_SCRATCH = (1u << 8u);
+const uint FLAG_HEADS_4      = (1u << 9u);
+const uint FLAG_HEADS_8      = (1u << 10u);
+const uint FLAG_SHIFT_WIN    = (1u << 11u);
+
+// 64 window tokens x 8 packed FP16x2 pairs (=16 head_dim) for K/V/Q + 32 pairs attn
+// -> 2048 + 2048 + 2048 + 8192 = 14336 B (14 KiB <= 16 KiB LDS; ZERO private arrays!)
+const uint MAX_HD_PAIRS  = 8u;
+const uint MAX_EMB_PAIRS = 32u; // Supports up to 64 embedding channels
+shared uint s_k[64u * MAX_HD_PAIRS];      // 2048 bytes
+shared uint s_v[64u * MAX_HD_PAIRS];      // 2048 bytes
+shared uint s_q[64u * MAX_HD_PAIRS];      // 2048 bytes
+shared uint s_attn[64u * MAX_EMB_PAIRS];  // 8192 bytes
+
+uint safe_load_w(uint idx) {
+    return (idx < uint(buf_w.data.length())) ? buf_w.data[idx] : 0u;
+}
+
+uint safe_load_src(uint idx, bool swap_sc) {
+    if (swap_sc) {
+        return (idx < uint(buf_b.data.length())) ? buf_b.data[idx] : 0u;
+    }
+    return (idx < uint(buf_a.data.length())) ? buf_a.data[idx] : 0u;
+}
+
+void safe_store_dst(uint idx, uint val, bool swap_sc) {
+    if (swap_sc) {
+        if (idx < uint(buf_a.data.length())) {
+            buf_a.data[idx] = val;
+        }
+    } else {
+        if (idx < uint(buf_b.data.length())) {
+            buf_b.data[idx] = val;
+        }
+    }
+}
+
+float apply_act(float x, uint flags) {
+    if ((flags & FLAG_ACT_RELU) != 0u) {
+        return max(x, 0.0);
+    }
+    if ((flags & FLAG_ACT_SILU) != 0u) {
+        float cx = clamp(x, -16.0, 16.0);
+        return x / (1.0 + exp(-cx));
+    }
+    if ((flags & FLAG_ACT_GELU) != 0u) {
+        float cx = clamp(x, -10.0, 10.0);
+        float inner = clamp(0.79788456 * (cx + 0.044715 * cx * cx * cx), -10.0, 10.0);
+        float th = 2.0 / (1.0 + exp(-2.0 * inner)) - 1.0;
+        return 0.5 * x * (1.0 + th);
+    }
+    return x;
+}
+
+vec2 load_xnorm_pair(uint p, uint src_base, bool swap_sc, uint in_p,
+                     float mean, float inv_std, bool has_b) {
+    vec2 xn = (unpackHalf2x16(safe_load_src(src_base + p, swap_sc)) - vec2(mean)) * inv_std;
+    if (has_b) {
+        vec2 g = unpackHalf2x16(safe_load_w(pc.b_off + p));
+        vec2 b = unpackHalf2x16(safe_load_w(pc.b_off + in_p + p));
+        g = vec2((abs(g.x) > 1e-6) ? g.x : 1.0, (abs(g.y) > 1e-6) ? g.y : 1.0);
+        xn = xn * g + b;
+    }
+    return xn;
+}
+
+void main() {
+    const uint tid     = gl_LocalInvocationIndex; // 0..63 (one token per thread in 8x8 window)
+    const uint lx      = gl_LocalInvocationID.x;
+    const uint ly      = gl_LocalInvocationID.y;
+    const uint w       = max(pc.width, 1u);
+    const uint h       = max(pc.height, 1u);
+    const bool swap_sc = (pc.flags & FLAG_SWAP_SCRATCH) != 0u;
+    const bool shift   = (pc.flags & FLAG_SHIFT_WIN) != 0u;
+    const bool has_skp = (pc.flags & FLAG_HAS_SKIP) != 0u && (pc.skip_off != OPTI_OFFSET_NONE);
+    const bool has_b   = (pc.b_off != OPTI_OFFSET_NONE);
+
+    // Compute bounds BEFORE optional (+4, +4) cyclic Swin shift so partial edge
+    // workgroups never alias and race on wrapped coordinates.
+    const uint wg_base_x = gl_WorkGroupID.x * 8u;
+    const uint wg_base_y = gl_WorkGroupID.y * 8u;
+    const uint gx_raw    = wg_base_x + lx;
+    const uint gy_raw    = wg_base_y + ly;
+    const bool in_b      = (gx_raw < w && gy_raw < h);
+    uint gx = gx_raw;
+    uint gy = gy_raw;
+    if (shift && in_b) {
+        gx = (gx_raw + 4u) % w;
+        gy = (gy_raw + 4u) % h;
+    }
+
+    const uint c_in   = clamp(pc.c_in, 2u, MAX_EMB_PAIRS * 2u);
+    const uint c_out  = clamp(pc.c_out, 2u, MAX_EMB_PAIRS * 2u);
+    const uint in_p   = (c_in + 1u) >> 1u;
+    const uint out_p  = (c_out + 1u) >> 1u;
+
+    uint n_heads = 2u;
+    if ((pc.flags & FLAG_HEADS_8) != 0u) {
+        n_heads = 8u;
+    } else if ((pc.flags & FLAG_HEADS_4) != 0u) {
+        n_heads = 4u;
+    }
+    if (n_heads * 2u > c_in) {
+        n_heads = max(c_in >> 1u, 1u);
+    }
+    const uint head_dim = max(c_in / n_heads, 2u);
+    const uint hd_pairs = clamp((head_dim + 1u) >> 1u, 1u, MAX_HD_PAIRS);
+    const float inv_sqrt_d = inversesqrt(float(hd_pairs * 2u));
+
+    const uint pix_idx  = in_b ? (gy * w + gx) : 0u;
+    const uint src_base = pc.src_off + pix_idx * in_p;
+    const uint dst_base = pc.dst_off + pix_idx * out_p;
+    const uint skp_base = pc.skip_off + pix_idx * out_p;
+
+    // 1. Streaming per-token LayerNorm stats directly from SSBO (zero private array!)
+    float mean = 0.0;
+    if (in_b) {
+        for (uint p = 0u; p < in_p; ++p) {
+            vec2 v = unpackHalf2x16(safe_load_src(src_base + p, swap_sc));
+            mean += v.x + v.y;
+        }
+        mean /= float(in_p * 2u);
+    }
+
+    float var = 0.0;
+    if (in_b) {
+        for (uint p = 0u; p < in_p; ++p) {
+            vec2 d = unpackHalf2x16(safe_load_src(src_base + p, swap_sc)) - vec2(mean);
+            var += dot(d, d);
+        }
+    }
+    const float inv_std = inversesqrt(var / float(in_p * 2u) + 1e-5);
+
+    // Weight layout inside buf_w starting at pc.w_off:
+    //   W_q: [c_in x in_p], W_k: [c_in x in_p], W_v: [c_in x in_p], W_o: [c_out x in_p]
+    const uint mat_stride = c_in * in_p;
+    const uint w_q_base   = pc.w_off;
+    const uint w_k_base   = pc.w_off + mat_stride;
+    const uint w_v_base   = pc.w_off + mat_stride * 2u;
+    const uint w_o_base   = pc.w_off + mat_stride * 3u;
+
+    for (uint p = 0u; p < in_p; ++p) {
+        s_attn[tid * MAX_EMB_PAIRS + p] = 0u;
+    }
+
+    // 2. Multi-head windowed self-attention with online streaming softmax (all LDS, zero private arrays)
+    for (uint hd = 0u; hd < n_heads; ++hd) {
+        const uint h_pair_off = hd * hd_pairs;
+
+        for (uint dp = 0u; dp < hd_pairs; ++dp) {
+            uint ch0 = (h_pair_off + dp) * 2u;
+            uint ch1 = ch0 + 1u;
+            vec2 qv = vec2(0.0);
+            vec2 kv = vec2(0.0);
+            vec2 vv = vec2(0.0);
+            if (in_b && ch0 < c_in) {
+                qv = has_b ? unpackHalf2x16(safe_load_w(pc.b_off + 2u * in_p + h_pair_off + dp)) : vec2(0.0);
+                kv = has_b ? unpackHalf2x16(safe_load_w(pc.b_off + 3u * in_p + h_pair_off + dp)) : vec2(0.0);
+                vv = has_b ? unpackHalf2x16(safe_load_w(pc.b_off + 4u * in_p + h_pair_off + dp)) : vec2(0.0);
+                uint rq0 = w_q_base + ch0 * in_p;
+                uint rk0 = w_k_base + ch0 * in_p;
+                uint rv0 = w_v_base + ch0 * in_p;
+                uint rq1 = w_q_base + min(ch1, c_in - 1u) * in_p;
+                uint rk1 = w_k_base + min(ch1, c_in - 1u) * in_p;
+                uint rv1 = w_v_base + min(ch1, c_in - 1u) * in_p;
+                for (uint p = 0u; p < in_p; ++p) {
+                    vec2 xp = load_xnorm_pair(p, src_base, swap_sc, in_p, mean, inv_std, has_b);
+                    qv.x += dot(unpackHalf2x16(safe_load_w(rq0 + p)), xp);
+                    kv.x += dot(unpackHalf2x16(safe_load_w(rk0 + p)), xp);
+                    vv.x += dot(unpackHalf2x16(safe_load_w(rv0 + p)), xp);
+                    if (ch1 < c_in) {
+                        qv.y += dot(unpackHalf2x16(safe_load_w(rq1 + p)), xp);
+                        kv.y += dot(unpackHalf2x16(safe_load_w(rk1 + p)), xp);
+                        vv.y += dot(unpackHalf2x16(safe_load_w(rv1 + p)), xp);
+                    }
+                }
+            }
+            s_q[tid * MAX_HD_PAIRS + dp] = packHalf2x16(clamp(qv, vec2(-65504.0), vec2(65504.0)));
+            s_k[tid * MAX_HD_PAIRS + dp] = packHalf2x16(clamp(kv, vec2(-65504.0), vec2(65504.0)));
+            s_v[tid * MAX_HD_PAIRS + dp] = packHalf2x16(clamp(vv, vec2(-65504.0), vec2(65504.0)));
+            if (h_pair_off + dp < in_p) {
+                s_attn[tid * MAX_EMB_PAIRS + h_pair_off + dp] = 0u;
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+
+        if (in_b) {
+            float m_max = -1e30;
+            float l_sum = 0.0;
+
+            // Stream over all valid tokens in the 8x8 window
+            for (uint j = 0u; j < 64u; ++j) {
+                const uint jx = j & 7u;
+                const uint jy = j >> 3u;
+                if (wg_base_x + jx >= w || wg_base_y + jy >= h) {
+                    continue;
+                }
+                float score = 0.0;
+                for (uint dp = 0u; dp < hd_pairs; ++dp) {
+                    score += dot(unpackHalf2x16(s_q[tid * MAX_HD_PAIRS + dp]),
+                                 unpackHalf2x16(s_k[j * MAX_HD_PAIRS + dp]));
+                }
+                // Subtle spatial proximity prior (2D squared-distance decay inside 8x8 window)
+                int dx = int(lx) - int(jx);
+                int dy = int(ly) - int(jy);
+                score = clamp(score * inv_sqrt_d - 0.02 * float(dx * dx + dy * dy), -32.0, 32.0);
+
+                float m_new = max(m_max, score);
+                float alpha = exp(clamp(m_max - m_new, -32.0, 0.0));
+                float beta  = exp(clamp(score - m_new, -32.0, 0.0));
+                l_sum = l_sum * alpha + beta;
+                for (uint dp = 0u; dp < hd_pairs; ++dp) {
+                    uint dst_p = h_pair_off + dp;
+                    if (dst_p < in_p) {
+                        uint idx_a = tid * MAX_EMB_PAIRS + dst_p;
+                        vec2 cur   = unpackHalf2x16(s_attn[idx_a]);
+                        vec2 nxt   = cur * alpha + unpackHalf2x16(s_v[j * MAX_HD_PAIRS + dp]) * beta;
+                        s_attn[idx_a] = packHalf2x16(clamp(nxt, vec2(-65504.0), vec2(65504.0)));
+                    }
+                }
+                m_max = m_new;
+            }
+
+            float inv_l = 1.0 / max(l_sum, 1e-6);
+            for (uint dp = 0u; dp < hd_pairs; ++dp) {
+                uint dst_p = h_pair_off + dp;
+                if (dst_p < in_p) {
+                    uint idx_a = tid * MAX_EMB_PAIRS + dst_p;
+                    vec2 norm_v = unpackHalf2x16(s_attn[idx_a]) * inv_l;
+                    s_attn[idx_a] = packHalf2x16(clamp(norm_v, vec2(-65504.0), vec2(65504.0)));
+                }
+            }
+        }
+        barrier();
+    }
+
+    // 3. Output projection + optional bias + residual skip + activation -> store packed FP16x2
+    if (in_b) {
+        for (uint op = 0u; op < out_p; ++op) {
+            uint oc0 = op * 2u;
+            uint oc1 = oc0 + 1u;
+            vec2 bv  = has_b ? unpackHalf2x16(safe_load_w(pc.b_off + 5u * in_p + op)) : vec2(0.0);
+            float y0 = bv.x;
+            float y1 = bv.y;
+            uint ro0 = w_o_base + oc0 * in_p;
+            uint ro1 = w_o_base + min(oc1, c_out - 1u) * in_p;
+            for (uint p = 0u; p < in_p; ++p) {
+                vec2 ap = unpackHalf2x16(s_attn[tid * MAX_EMB_PAIRS + p]);
+                y0 += dot(unpackHalf2x16(safe_load_w(ro0 + p)), ap);
+                if (oc1 < c_out) {
+                    y1 += dot(unpackHalf2x16(safe_load_w(ro1 + p)), ap);
+                }
+            }
+            vec2 sk = has_skp ? unpackHalf2x16(safe_load_src(skp_base + op, swap_sc)) : vec2(0.0);
+            float r0 = apply_act(y0 + sk.x, pc.flags);
+            float r1 = (oc1 < c_out) ? apply_act(y1 + sk.y, pc.flags) : 0.0;
+            vec2 packed = clamp(vec2(r0, r1), vec2(-65504.0), vec2(65504.0));
+            safe_store_dst(dst_base + op, packHalf2x16(packed), swap_sc);
+        }
+    }
+}
