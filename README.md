@@ -9,11 +9,11 @@
 
 Universal upscaler and open-source frame-generation bridge for jailbroken PlayStation 5 and PS5 Pro consoles. Ships as a single standalone `prism5.elf` containing the resident daemon, an embedded in-process `libps5vk` GPU module, and a `:8787` browser configurator — with zero proprietary or Windows binaries.
 
-> ❗ **[Prism5 v0.2.0 Public Alpha](https://github.com/HSgod/Prism5/releases/tag/v0.2.0-alpha.5783246)** · Build `5783246`. Save your progress before testing. See [known issues](KNOWN_ISSUES.md) and [Discord](https://discord.gg/Gv3dtgbc8) for compatibility reports.
+> ❗ **[Prism5 v0.2.0 Public Alpha](https://github.com/HSgod/Prism5/releases/tag/v0.2.0-alpha.8368aac)** · Build `8368aac`. Save your progress before testing. See [known issues](KNOWN_ISSUES.md) and [Discord](https://discord.gg/Gv3dtgbc8) for compatibility reports.
 
 ## Quick start
 
-1. Download `prism5-5783246.elf` from the release assets. Run it with Payload Manager before launching the game.
+1. Download `prism5-8368aac.elf` from the release assets. Run it with Payload Manager before launching the game.
 2. On the same trusted local network, open `http://<PS5-IP>:8787`. Keep this port off the public internet.
 3. Start with the upscaler off and FSR 3.1 FG at 2x. Press **Apply** and check **Real** and **Gen** during gameplay. **Safe Reset (OFF)** disables the effects.
 4. See [model setup](SETUP.md) and [LSFG 4 pack requirements](docs/LSFG4.md) for optional packs.
@@ -24,7 +24,7 @@ Universal upscaler and open-source frame-generation bridge for jailbroken PlaySt
 - **FSR 4 INT8** supports full-resolution reconstruction or optional **1800p reconstruction** for 4K output. Shader optimizations for base PS5 run automatically. The **Optimized** execution mode additionally skips padded subpixels for output dimensions that are not multiples of eight.
 - **Frame Generation Technologies:** Universal 4K HDR `x2`/`x3` **AMD FSR 3.1 Optical Flow + Frame Interpolation** (`480x270` flow refinement, automatic HUD/UI protection, Anti-Lag, 120 Hz VRR pacing, `Force 120 Hz` with `sceVideoOutConfigureOutput` guard) and conditional 3D motion-vector + depth **MOTION FG** (`x2`), plus ViceTuner co-existence.
 - **Low Latency** skips late generated frames sooner. **Adaptive FG** starts at `x2` and adjusts the multiplier at 120 Hz. Both options apply to FSR 3.1 FG.
-- **Lossless Scaling Frame Generation 4 (LSFG 4)** generates frames at `x2` or `x3` from two completed game frames, independently of the upscaler. Requires a 3840x2160 game buffer and the supported 50% flow pack at `/data/prism5/lsfg4.ngp`. Build the pack with [Swordpdf's builder](https://swordpdf.github.io/ps5-fgng/builder/) using your own copy of Lossless Scaling. HUD Protection is unavailable in this mode.
+- **Lossless Scaling Frame Generation 4 (LSFG 4)** generates frames at `x2` or `x3` from two completed game frames, independently of the upscaler. Use a 1080p, 1440p or 4K pack matching the game buffer (25% to 100% Flow Scale) at `/data/prism5/lsfg4.ngp`. Build the pack with [Swordpdf's builder](https://swordpdf.github.io/ps5-fgng/builder/) using your own copy of Lossless Scaling. HUD Protection is unavailable in this mode.
 - **Zero-INI Engine & PM4 Auto-Detection:** Automatic title/engine discovery (`UE5`, `UE4`, `RAGE9`, `REEngine`, etc.) via `param.json`, XOM-safe VMA scanning, universal `dynsec` PLTGOT hooking (`pssr_got`, `fsr2_sigscan`, `ue_cvar` DRS), and cached live RDNA2 PM4/DCB Auto-Probe & UE5 TSR splicing (`ACB` strictly read-only).
 - **Game compatibility profiles** automatically apply targeted rules by title ID, game version and console model. Other games keep the default auto-detection path.
 - **PS5 Base & Pro Runtime Safety:** Adaptive Base (~12.15 GiB) vs Pro (~13.33 GiB) Direct Memory budgeting, automatic `-1 GiB` memory diet, graceful OOM fallback, Rest-Mode GPU drain, and byte-verified patching (tested live through FW 13.60). The build toolchain also supports FW 14.00, 14.10, 14.20, 14.22, 14.23, 14.40 and 14.42. Hardware validation for these versions is pending.

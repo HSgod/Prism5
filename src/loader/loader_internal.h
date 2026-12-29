@@ -22,6 +22,8 @@
 #include "opti_config.h"
 #include "opti_ipc.h"
 #include "opti_profile.h"
+#include "loader/hfw03_budget.h"
+#include "gpu/gy06_capture.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -229,7 +231,11 @@ uint64_t opti_ps5_find_got_by_nid(const uint8_t *rela_bytes,
                                   uint64_t       data_size,
                                   uint64_t       span);
 /* Resolve a NID from .pltrela first and fall back to .rela when the first
- * candidate is absent or rejected by is_valid (NULL = accept any candidate). */
+ * candidate is absent or rejected by is_valid (NULL = accept any candidate).
+ * is_valid returns >0 valid, 0 confirmed-invalid page, <0 protection-read
+ * error/unknown. Only a confirmed-invalid primary may try the bounded
+ * mapbase+r_offset fallback, and only when allow_direct_got_fallback is set;
+ * protection-read errors never fall back. */
 uint64_t opti_ps5_find_got_by_nid_checked(const uint8_t *pltrela_bytes,
                                           size_t         pltrela_len,
                                           const uint8_t *rela_bytes,
@@ -246,7 +252,8 @@ uint64_t opti_ps5_find_got_by_nid_checked(const uint8_t *pltrela_bytes,
                                           uint64_t       data_size,
                                           uint64_t       span,
                                           int          (*is_valid)(void *ctx, uint64_t got_va),
-                                          void          *ctx);
+                                          void          *ctx,
+                                          int            allow_direct_got_fallback);
 
 /* Single-pass multi-NID dynsec scanner over BOTH pltrela AND rela (14 Sony SDK hooks +
  * up to 48 unmatched libSceAgc/VideoOut/Gnm/Pssr/Psml graphics NIDs for diagnostics). */
@@ -277,6 +284,33 @@ uint32_t opti_ps5_scan_dynsec_nids(const uint8_t         *pltrela_bytes,
                                    OptiUnmatchedNidEntry *unmatched_out,
                                    uint32_t               unmatched_cap,
                                    uint32_t              *unmatched_count_out);
+/* Validation-backed variant: when the primary relocated candidate is confirmed
+ * invalid by is_valid (<0 means protection-read error and never falls back)
+ * and allow_direct_got_fallback is set, only a bounded mapbase+r_offset direct
+ * candidate is retried and must itself pass is_valid before use. */
+uint32_t opti_ps5_scan_dynsec_nids_checked(const uint8_t         *pltrela_bytes,
+                                           size_t                 pltrela_len,
+                                           const uint8_t         *rela_bytes,
+                                           size_t                 rela_len,
+                                           const uint8_t         *sym_bytes,
+                                           size_t                 sym_len,
+                                           const char            *str_bytes,
+                                           size_t                 str_len,
+                                           const uint8_t         *dyn_bytes,
+                                           size_t                 dyn_len,
+                                           uint64_t               mapbase,
+                                           uint64_t               vaddrbase,
+                                           uint64_t               text_size,
+                                           uint64_t               data_base,
+                                           uint64_t               data_size,
+                                           uint64_t               span,
+                                           int    (*is_valid)(void *ctx, uint64_t got_va),
+                                           void                  *valid_ctx,
+                                           int                    allow_direct_got_fallback,
+                                           uint64_t               got_out[OPTI_AUTO_DIAG_MAX_HOOKS],
+                                           OptiUnmatchedNidEntry *unmatched_out,
+                                           uint32_t               unmatched_cap,
+                                           uint32_t              *unmatched_count_out);
 
 /* Fast single-pass scanner for the 4 libkernel DMEM GOT slots + 4 rtld sibling GOT slots. */
 uint32_t opti_ps5_scan_dmem_nids(const uint8_t *rela_bytes,
@@ -293,9 +327,38 @@ uint32_t opti_ps5_scan_dmem_nids(const uint8_t *rela_bytes,
                                  uint64_t       span,
                                  uint64_t       dmem_out[4],
                                  uint64_t       sib_out[4]);
+uint32_t opti_ps5_scan_dmem_nids_checked(const uint8_t *rela_bytes,
+                                         size_t         rela_len,
+                                         const uint8_t *sym_bytes,
+                                         size_t         sym_len,
+                                         const char    *str_bytes,
+                                         size_t         str_len,
+                                         uint64_t       mapbase,
+                                         uint64_t       vaddrbase,
+                                         uint64_t       text_size,
+                                         uint64_t       data_base,
+                                         uint64_t       data_size,
+                                         uint64_t       span,
+                                         int    (*is_valid)(void *ctx, uint64_t got_va),
+                                         void          *valid_ctx,
+                                         int            allow_direct_got_fallback,
+                                         uint64_t       dmem_out[4],
+                                         uint64_t       sib_out[4]);
 
-int opti_eboot_discover_dmem_fast_ps5(int32_t pid, OptiPs5EbootInfo *out);
-int opti_eboot_discover_ps5(int32_t pid, OptiPs5EbootInfo *out);
+/* Image-base-relative dynsec GOT fallback scope: only the confirmed Metaphor
+ * ReFantazio PPSA20800 01.013.000 Base layout, never other titles/versions. */
+static inline int opti_ps5_metaphor_reloc_scope(const char *title_id,
+                                                const char *game_version,
+                                                uint32_t    console_model) {
+    return console_model == (uint32_t)OPTI_CONSOLE_BASE &&
+           title_id && strcmp(title_id, "PPSA20800") == 0 &&
+           game_version && strcmp(game_version, "01.013.000") == 0;
+}
+
+int opti_eboot_discover_dmem_fast_ps5(int32_t pid, OptiPs5EbootInfo *out,
+                                      int allow_direct_got_fallback);
+int opti_eboot_discover_ps5(int32_t pid, OptiPs5EbootInfo *out,
+                            int allow_direct_got_fallback);
 int opti_cave_discover_ps5(int32_t   pid,
                            uint64_t *eboot_base_out,
                            uint64_t *eboot_size_out,
@@ -321,6 +384,58 @@ static inline int opti_skip_early_120(int defer, int known, uint64_t free_bytes)
 
 static inline int opti_gta_title_id(const char *title) {
     return title && (!strcmp(title, "PPSA38500") || !strcmp(title, "PPSA01547"));
+}
+
+/* Verified param.json game identity for the whole attach. The first
+ * successful read is authoritative; later failed reads never erase it and
+ * later successful reads only fill fields that were still empty. Reset when
+ * a new game attach starts or teardown completes. */
+typedef struct OptiParamIdentityCache {
+    char    name[128];
+    char    version[32];
+    char    path[192];
+    uint8_t known;
+} OptiParamIdentityCache;
+
+static inline void opti_param_identity_reset(OptiParamIdentityCache *cache) {
+    if (cache) {
+        memset(cache, 0, sizeof(*cache));
+    }
+}
+
+static inline void opti_param_identity_copy_first(char *dst, size_t cap, const char *src) {
+    size_t n;
+    if (!dst || cap == 0u || !src || !src[0] || dst[0] != '\0') {
+        return;
+    }
+    n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1u;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static inline int opti_param_identity_merge(OptiParamIdentityCache *cache,
+                                            int                     read_ok,
+                                            const char              *name,
+                                            const char              *version,
+                                            const char              *path) {
+    if (!cache) {
+        return 0;
+    }
+    if (!read_ok) {
+        return cache->known ? 1 : 0;
+    }
+    opti_param_identity_copy_first(cache->name, sizeof(cache->name), name);
+    opti_param_identity_copy_first(cache->version, sizeof(cache->version), version);
+    opti_param_identity_copy_first(cache->path, sizeof(cache->path), path);
+    cache->known = 1u;
+    return 1;
+}
+
+static inline const char *opti_param_identity_version(const OptiParamIdentityCache *cache) {
+    return (cache && cache->known) ? cache->version : "";
 }
 
 /* One verified game-version identity per attach; later failed reads never
@@ -402,6 +517,17 @@ static inline int opti_early_diet_boot_watch_should_clear(int boot_watch, int in
                                                           uint64_t now_ms) {
     return boot_watch && !injected && loader_spawned == 0u &&
            opti_early_diet_boot_watch_elapsed(state, start_ms, now_ms);
+}
+
+/* A successful module injection still needs the zero-frame rollback watch
+ * whenever an early diet is active. Exact HFW03 uses its own cut marker and
+ * must arm the watch only when that cut was actually installed; other dieted
+ * titles and GY25 keep the existing generic/gy12 arming rules. */
+static inline int opti_early_diet_boot_watch_should_arm_after_inject(int dmem_diet_hooked,
+                                                                     int hfw_target,
+                                                                     uint32_t hfw03_cut_mib,
+                                                                     int gy12_active) {
+    return (dmem_diet_hooked && (!hfw_target || hfw03_cut_mib != 0u)) || gy12_active;
 }
 
 /* Diagnostic opt-in only after an explicit idle save. A stored OFF profile
@@ -541,6 +667,14 @@ int opti_proc_read_param_json(const char *title_id,
                               char        out_name[128],
                               char        out_ver[32],
                               char        out_path[192]);
+/* Read param.json and merge into the per-attach identity cache. Returns 1
+ * when a verified identity is available after the attempt, 0 when unknown.
+ * The _in_root variant exists for deterministic host tests of the same path. */
+int opti_param_identity_read_cached_in_root(OptiParamIdentityCache *cache,
+                                            const char             *root_prefix,
+                                            const char             *title_id);
+int opti_param_identity_read_cached(OptiParamIdentityCache *cache,
+                                    const char             *title_id);
 
 /* =========================================================================
  * 4. Reload Handoff via PID / Start-Time Lock & Port (handoff.c)
@@ -708,6 +842,7 @@ typedef struct OptiInjectSession {
     uint8_t  force120_hooked;
     uint8_t  force120_status; /* 0=off, 1=120Hz active, 2=60Hz fallback, 3=armed/pending */
     uint8_t  early_reg_hooked;
+    uint8_t  early_reg_gy06;  /* 1 = GY06 journal layout uses the full 2048 B tail */
     uint8_t  dmem_diet_hooked;
     uint8_t  va_guard_hooked;
     uint8_t  alloc_method;    /* 1 = Direct Memory, 2 = mmap fallback, 3 = Flexible Memory */
@@ -769,6 +904,37 @@ typedef struct OptiInjectSession {
     char     boot_path[576];
 } OptiInjectSession;
 
+/* Largest cave-tail region occupied by installed loader early hooks:
+ *   va_guard [end-2560, end-2048), dmem_diet [end-2048, end-1280),
+ *   early_reg [end-1280, end-768) or GY06 [end-2048, end-784),
+ *   force120 [end-768, end).
+ * GY06 therefore requires the full 2048 B tail even when the generic
+ * 1280 B early_reg reserve would otherwise be selected. */
+static inline size_t opti_cave_tail_reserve_bytes(int va_guard_hooked,
+                                                  int dmem_diet_hooked,
+                                                  int early_reg_hooked,
+                                                  int early_reg_gy06,
+                                                  int force120_hooked,
+                                                  int force120_cfg_hooked) {
+    size_t reserve = 0u;
+    if (va_guard_hooked) {
+        reserve = 2560u;
+    }
+    if (dmem_diet_hooked && reserve < 2048u) {
+        reserve = 2048u;
+    }
+    if (early_reg_hooked) {
+        const size_t early = early_reg_gy06 ? (size_t)OPTI_GY06_CAVE_TAIL : 1280u;
+        if (reserve < early) {
+            reserve = early;
+        }
+    }
+    if ((force120_hooked || force120_cfg_hooked) && reserve < 768u) {
+        reserve = 768u;
+    }
+    return reserve;
+}
+
 uint64_t opti_fnv1a64(const void *data, size_t len);
 int      opti_elf_decode_sce_id(const char *s);
 int      opti_elf_plan_module(const uint8_t     *elf,
@@ -824,6 +990,72 @@ size_t   opti_inject_emit_va_guard_wrap(uint8_t  *buf,
 #define OPTI_EARLY_DIET_POLICY_VER 2u
 
 int      opti_title_has_early_diet_nodiet(const char *data_dir, const char *title_id);
+
+/* One shared HFW03 launch decision for the early and deferred hooks: diet
+ * OFF, Force 120 Hz, disk I/O suppression and any authoritative v2+ .nodiet
+ * marker all suppress the cut without touching the marker files. */
+static inline uint32_t opti_hfw03_selected_cut_mib(const char *data_dir,
+                                                    const char *title_id,
+                                                    uint32_t    diet_mode,
+                                                    int         force120,
+                                                    int         allow_disk) {
+    if (!data_dir || !data_dir[0] || !title_id || !title_id[0] ||
+        diet_mode == (uint32_t)OPTI_MEM_DIET_OFF || force120 || !allow_disk ||
+        opti_title_has_early_diet_nodiet(data_dir, title_id)) {
+        return 0u;
+    }
+    return opti_hfw03_cut_mib(data_dir);
+}
+
+/* Exact HFW Base with an unresolved/versionless identity read: suppress
+ * generic early-diet automation until a later successful read identifies the
+ * build. The exact 01.030.000 revision is owned by HFW03; known non-target
+ * revisions and PS5 Pro retain the existing generic behavior. */
+static inline int opti_hfw_identity_unknown_base(uint32_t model, const char *title,
+                                                 const char *version) {
+    return model == (uint32_t)OPTI_CONSOLE_BASE && title &&
+           strcmp(title, OPTI_HFW_TITLE_ID) == 0 &&
+           (!version || version[0] == '\0');
+}
+
+static inline int opti_hfw_generic_diet_blocked(uint32_t model, const char *title,
+                                                const char *version) {
+    if (model != (uint32_t)OPTI_CONSOLE_BASE || !title ||
+        strcmp(title, OPTI_HFW_TITLE_ID) != 0) {
+        return 0;
+    }
+    if (!version || version[0] == '\0') {
+        return 1;
+    }
+    return opti_title_is_hfw_base(model, title, version);
+}
+
+static inline int opti_generic_early_diet_allowed(uint32_t model, const char *title,
+                                                  const char *version,
+                                                  uint32_t    diet_mode,
+                                                  int         auto_flag_present,
+                                                  int         nodiet) {
+    if (diet_mode == (uint32_t)OPTI_MEM_DIET_OFF || nodiet ||
+        opti_hfw_generic_diet_blocked(model, title, version)) {
+        return 0;
+    }
+    if (diet_mode == (uint32_t)OPTI_MEM_DIET_ON) {
+        return 1;
+    }
+    if (diet_mode == (uint32_t)OPTI_MEM_DIET_AUTO) {
+        return auto_flag_present ? 1 : 0;
+    }
+    return 0;
+}
+
+/* Tight-DMEM flag learning and 768->1024 MiB escalation are ordinary memory
+ * automation too: hold them off for exact HFW Base while its identity is
+ * unknown/versionless. Identification resumes the existing behavior. */
+static inline int opti_tight_dmem_automation_allowed(uint32_t model, const char *title,
+                                                     const char *version) {
+    return !opti_hfw_identity_unknown_base(model, title, version);
+}
+
 int      opti_title_should_arm_auto_early_diet(const char *data_dir, const char *title_id);
 uint64_t opti_title_early_diet_cut_bytes(const char *data_dir, const char *title_id);
 uint64_t opti_title_early_diet_max_cut_bytes(const char *data_dir, const char *title_id);
@@ -851,6 +1083,19 @@ int      opti_early_diet_teardown_is_boot_crash(int                         inje
                                                 uint32_t                    cfg_upscaler,
                                                 uint32_t                    cfg_fg_mode,
                                                 const OptiRuntimeTelemetry *last_tel);
+/* Same classifier with an explicit active-early-cut flag: HFW03 OFF/OFF
+ * zero-frame boots must still roll back while clean exit/heartbeat/standby
+ * exemptions remain in force. */
+int      opti_early_diet_teardown_is_boot_crash_ex(int                         injected,
+                                                   uint32_t                    loader_spawned,
+                                                   int                         saw_frames,
+                                                   uint64_t                    attach_done_ms,
+                                                   uint64_t                    now_ms,
+                                                   uint64_t                    game_heartbeat_ms,
+                                                   uint32_t                    cfg_upscaler,
+                                                   uint32_t                    cfg_fg_mode,
+                                                   const OptiRuntimeTelemetry *last_tel,
+                                                   int                         early_diet_cut_active);
 #define OPTI_DMEM_DIET_EARLY_RETRY_LIMIT 3u
 typedef enum OptiDmemDietLookupPlan {
     OPTI_DMEM_DIET_LOOKUP_SCAN   = 0, /* incomplete dynsec data: bounded GOT scan fallback */

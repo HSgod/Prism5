@@ -10522,8 +10522,8 @@ static int64_t opti_probe_submit_dcb_hook(uint64_t a0, uint64_t a1, uint64_t a2,
             uint64_t dcb_va = 0u;
             uint32_t dcb_wc = 0u;
             if (__atomic_load_n(&g_probe_hfw07, __ATOMIC_ACQUIRE)) {
-                /* Exact HFW Base/01.030.000: range comparison only, same append
-                 * path and failure handling; no kernel readability query. */
+                /* Exact HFW Base/01.030.000: verify the 16-byte stack descriptor
+                 * is readable, then use the same append path and failure handling. */
                 if (opti_hfw07_parse(a0, &dcb_va, &dcb_wc) &&
                     app_cb(app_user, dcb_va, dcb_wc, &app_va, &app_wc) == 1 &&
                     app_va != 0u && app_wc > 0u) {

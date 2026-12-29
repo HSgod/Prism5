@@ -750,3 +750,19 @@ int opti_proc_read_param_json(const char *title_id,
                               char        out_path[192]) {
     return opti_proc_read_param_json_in_root("", title_id, out_name, out_ver, out_path);
 }
+
+int opti_param_identity_read_cached_in_root(OptiParamIdentityCache *cache,
+                                            const char             *root_prefix,
+                                            const char             *title_id) {
+    char name[128] = {0};
+    char ver[32]   = {0};
+    char path[192] = {0};
+    const int ok = (opti_proc_read_param_json_in_root(root_prefix, title_id,
+                                                      name, ver, path) == 0);
+    return opti_param_identity_merge(cache, ok, name, ver, path);
+}
+
+int opti_param_identity_read_cached(OptiParamIdentityCache *cache,
+                                    const char             *title_id) {
+    return opti_param_identity_read_cached_in_root(cache, "", title_id);
+}

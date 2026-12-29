@@ -88,25 +88,40 @@ static const uint8_t opti_test_lsfg4_block[32] = {
     17, 18, 19, 20, 0, 0, 0, 0, 25, 26, 27, 28, 29, 30, 31, 32
 };
 
-static uint8_t *opti_test_lsfg4_build_pack(uint32_t address32_hi, uint32_t *out_bytes) {
+static uint8_t *opti_test_lsfg4_build_pack_full(uint32_t address32_hi, uint32_t frame_w,
+                                                uint32_t frame_h, uint32_t work_w,
+                                                uint32_t work_h, uint32_t *out_bytes) {
     uint8_t *pack = (uint8_t *)calloc(1u, 0x4000u);
     uint32_t n = (uint32_t)sizeof(struct ngp_header);
     struct ngp_header h;
+    struct ngp_image images[OPTI_TEST_LSFG_LI_IMAGES];
     uint32_t shader_at;
+    uint32_t i;
     memset(&h, 0, sizeof(h));
     if (!pack) {
         return NULL;
     }
+    memcpy(images, opti_test_lsfg4_images, sizeof(images));
+    for (i = 0u; i < OPTI_TEST_LSFG_LI_IMAGES; ++i) {
+        if (images[i].role == NGP_WORK) {
+            images[i].width  = (uint16_t)(work_w ? work_w : 64u);
+            images[i].height = (uint16_t)(work_h ? work_h : 36u);
+        } else {
+            /* NEWER/ADDED/OLDER/SCRATCH must match the pack frame size. */
+            images[i].width  = (uint16_t)frame_w;
+            images[i].height = (uint16_t)frame_h;
+        }
+    }
     h.magic = NGP_MAGIC;
     h.header_bytes = (uint32_t)sizeof(h);
-    h.frame_w = OPTI_TEST_LSFG_W;
-    h.frame_h = OPTI_TEST_LSFG_H;
+    h.frame_w = frame_w;
+    h.frame_h = frame_h;
     h.states = 2u;
     h.phase_at = 20u;
     h.image_count = OPTI_TEST_LSFG_LI_IMAGES;
     h.images_at = n;
-    memcpy(pack + n, opti_test_lsfg4_images, sizeof(opti_test_lsfg4_images));
-    n += (uint32_t)sizeof(opti_test_lsfg4_images);
+    memcpy(pack + n, images, sizeof(images));
+    n += (uint32_t)sizeof(images);
     n = (n + 3u) & ~3u;
     opti_test_lsfg4_shader.h.address32_hi = address32_hi;
     shader_at = (n + 15u) & ~15u;
@@ -144,6 +159,17 @@ static uint8_t *opti_test_lsfg4_build_pack(uint32_t address32_hi, uint32_t *out_
         *out_bytes = n;
     }
     return pack;
+}
+
+static uint8_t *opti_test_lsfg4_build_pack_wh(uint32_t address32_hi, uint32_t frame_w,
+                                              uint32_t frame_h, uint32_t *out_bytes) {
+    return opti_test_lsfg4_build_pack_full(address32_hi, frame_w, frame_h, 64u, 36u,
+                                           out_bytes);
+}
+
+static uint8_t *opti_test_lsfg4_build_pack(uint32_t address32_hi, uint32_t *out_bytes) {
+    return opti_test_lsfg4_build_pack_wh(address32_hi, OPTI_TEST_LSFG_W,
+                                         OPTI_TEST_LSFG_H, out_bytes);
 }
 
 #endif /* OPTI_TEST_LSFG4_SYNTHETIC_PACK_H */

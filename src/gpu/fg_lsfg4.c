@@ -14,6 +14,7 @@
  * logical frame for the existing swapchain FG pipeline.
  */
 #include "fg_lsfg4.h"
+#include "fg_lsfg4_packs.h"
 
 #include "core/sha256.h"
 #include "ps5vk/ps5vk_opti.h"
@@ -22,20 +23,31 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Only packs listed here are accepted. SHA-256 of the verified 3840x2160,
- * flow-scale 50% reference pack (`7c1cb46e...`). No other pack/hash is
- * trusted implicitly; Flow Scale is intentionally not exposed as a UI knob. */
-static const uint8_t k_lsfg4_verified_hashes[][OPTI_SHA256_BYTES] = {
-    {
-        0x7cu, 0x1cu, 0xb4u, 0x6eu, 0xcbu, 0xb1u, 0x2cu, 0x69u,
-        0x51u, 0x4cu, 0xc6u, 0x3fu, 0x60u, 0x4bu, 0xc8u, 0x5fu,
-        0x57u, 0x87u, 0x4du, 0xc9u, 0xd0u, 0x4cu, 0xfau, 0x45u,
-        0x33u, 0x65u, 0x56u, 0xfau, 0x05u, 0xdfu, 0x9au, 0x80u
-    }
-};
+/* Only packs present in the pinned table generated from Swordpdf's public
+ * LSFG 4 builder manifest are accepted. The SHA-256 identifies dimensions and
+ * Flow Scale automatically; Flow Scale is not a runtime/UI option. */
+_Static_assert(OPTI_LSFG4_PACK_COUNT == 228u, "verified LSFG 4 table must hold 3 x 76 packs");
+_Static_assert(sizeof(k_lsfg4_verified_packs) / sizeof(k_lsfg4_verified_packs[0]) ==
+                   OPTI_LSFG4_PACK_COUNT,
+               "verified LSFG 4 table size mismatch");
 
 #define OPTI_LSFG4_FIXED_ALIGN  (UINT64_C(0x10000))
 #define OPTI_LSFG4_RING_OPEN    (64u) /* candidate variants per frame <= 4*4; 4 frames in flight */
+#define OPTI_LSFG4_CACHE_PATH_MAX 260u
+
+#ifndef __PROSPERO__
+static char             g_lsfg_test_path[OPTI_LSFG4_CACHE_PATH_MAX];
+static int              g_lsfg_test_allowed_active;
+static OptiLsfg4PackInfo g_lsfg_test_allowed;
+#endif
+
+typedef struct OptiLsfg4BudgetCache {
+    int                  valid; /* attempted for path (success or cached failure) */
+    int                  ok;
+    char                 path[OPTI_LSFG4_CACHE_PATH_MAX];
+    OptiLsfg4BudgetInfo  info;
+} OptiLsfg4BudgetCache;
+static OptiLsfg4BudgetCache g_lsfg_budget_cache;
 
 struct OptiLsfg4 {
     OptiGpuDmemOps dmem;
@@ -60,6 +72,9 @@ struct OptiLsfg4 {
     OptiLsfg4Reason reason;
     char            detail[96];
 
+    uint32_t       frame_w;
+    uint32_t       frame_h;
+    uint32_t       flow_scale;
     uint32_t       passes_per_frame;
     uint32_t       max_words;
     uint32_t       max_adds;
@@ -91,17 +106,106 @@ static const char *lsfg_reason_name_raw(OptiLsfg4Reason reason) {
         case OPTI_LSFG4_ERR_NO_FILE:         return "pack missing";
         case OPTI_LSFG4_ERR_READ:            return "pack read failed";
         case OPTI_LSFG4_ERR_TOO_LARGE:       return "pack too large";
-        case OPTI_LSFG4_ERR_UNTRUSTED_HASH:  return "pack SHA-256 not allow-listed";
-        case OPTI_LSFG4_ERR_BAD_PACK:        return "pack validation failed";
-        case OPTI_LSFG4_ERR_WRONG_SIZE:      return "pack is for another frame size";
+        case OPTI_LSFG4_ERR_UNTRUSTED_HASH:  return "unknown pack";
+        case OPTI_LSFG4_ERR_BAD_PACK:        return "invalid pack";
+        case OPTI_LSFG4_ERR_WRONG_SIZE:      return "wrong pack dimensions";
         case OPTI_LSFG4_ERR_FIT:             return "pack exceeds graph limits";
         case OPTI_LSFG4_ERR_FIXED_VA:        return "fixed part outside shader 32-bit reach";
-        case OPTI_LSFG4_ERR_NO_MEMORY:       return "not enough Direct Memory";
+        case OPTI_LSFG4_ERR_NO_MEMORY:       return "out of memory";
         case OPTI_LSFG4_ERR_ALLOC:           return "GPU-visible allocation failed";
         case OPTI_LSFG4_ERR_BLOCK:           return "pack block build failed";
         default:                             return "unavailable";
     }
 }
+
+uint32_t opti_lsfg4_pack_count(void) {
+    return OPTI_LSFG4_PACK_COUNT;
+}
+
+int opti_lsfg4_pack_get(uint32_t index, OptiLsfg4PackInfo *out) {
+    if (index >= OPTI_LSFG4_PACK_COUNT || !out) {
+        return -1;
+    }
+    *out = k_lsfg4_verified_packs[index];
+    return 0;
+}
+
+int opti_lsfg4_pack_find(const uint8_t sha256[OPTI_LSFG4_PACK_SHA256_BYTES],
+                         OptiLsfg4PackInfo *out) {
+    uint32_t i;
+    if (!sha256) {
+        return -1;
+    }
+    for (i = 0u; i < OPTI_LSFG4_PACK_COUNT; ++i) {
+        if (memcmp(sha256, k_lsfg4_verified_packs[i].sha256,
+                   OPTI_LSFG4_PACK_SHA256_BYTES) == 0) {
+            if (out) {
+                *out = k_lsfg4_verified_packs[i];
+            }
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int lsfg_find_allowed_pack(const uint8_t sha256[OPTI_LSFG4_PACK_SHA256_BYTES],
+                                  OptiLsfg4PackInfo *out) {
+    if (opti_lsfg4_pack_find(sha256, out) == 0) {
+        return 0;
+    }
+#ifndef __PROSPERO__
+    if (g_lsfg_test_allowed_active &&
+        memcmp(sha256, g_lsfg_test_allowed.sha256, OPTI_LSFG4_PACK_SHA256_BYTES) == 0) {
+        if (out) {
+            *out = g_lsfg_test_allowed;
+        }
+        return 0;
+    }
+#endif
+    return -1;
+}
+
+const char *opti_lsfg4_default_path(void) {
+#ifndef __PROSPERO__
+    if (g_lsfg_test_path[0]) {
+        return g_lsfg_test_path;
+    }
+#endif
+    return OPTI_LSFG4_DEFAULT_PATH;
+}
+
+void opti_lsfg4_budget_cache_reset(void) {
+    memset(&g_lsfg_budget_cache, 0, sizeof(g_lsfg_budget_cache));
+}
+
+#ifndef __PROSPERO__
+void opti_lsfg4_test_set_default_path(const char *path) {
+    g_lsfg_test_path[0] = '\0';
+    if (path && path[0]) {
+        snprintf(g_lsfg_test_path, sizeof(g_lsfg_test_path), "%s", path);
+    }
+    opti_lsfg4_budget_cache_reset();
+}
+
+void opti_lsfg4_test_set_allowed_pack(const uint8_t sha256[OPTI_LSFG4_PACK_SHA256_BYTES],
+                                      uint32_t width, uint32_t height, uint32_t flow_scale) {
+    memset(&g_lsfg_test_allowed, 0, sizeof(g_lsfg_test_allowed));
+    if (sha256) {
+        memcpy(g_lsfg_test_allowed.sha256, sha256, OPTI_LSFG4_PACK_SHA256_BYTES);
+    }
+    g_lsfg_test_allowed.width = width;
+    g_lsfg_test_allowed.height = height;
+    g_lsfg_test_allowed.flow_scale = flow_scale;
+    g_lsfg_test_allowed_active = 1;
+    opti_lsfg4_budget_cache_reset();
+}
+
+void opti_lsfg4_test_clear_allowed_pack(void) {
+    memset(&g_lsfg_test_allowed, 0, sizeof(g_lsfg_test_allowed));
+    g_lsfg_test_allowed_active = 0;
+    opti_lsfg4_budget_cache_reset();
+}
+#endif
 
 static int lsfg_fail(OptiLsfg4 *s, OptiLsfg4Reason reason, const char *detail) {
     if (!s) {
@@ -119,6 +223,35 @@ static int lsfg_fail(OptiLsfg4 *s, OptiLsfg4Reason reason, const char *detail) {
 
 const char *opti_lsfg4_reason_name(OptiLsfg4Reason reason) {
     return lsfg_reason_name_raw(reason);
+}
+
+static int lsfg_cache_path_fits(const char *path) {
+    size_t n;
+    if (!path || !path[0]) {
+        return 0;
+    }
+    n = strlen(path);
+    return n < sizeof(g_lsfg_budget_cache.path);
+}
+
+static void lsfg_budget_cache_store_ok(const char *path, const OptiLsfg4BudgetInfo *info) {
+    if (!info || !lsfg_cache_path_fits(path)) {
+        return;
+    }
+    g_lsfg_budget_cache.valid = 1;
+    g_lsfg_budget_cache.ok = 1;
+    snprintf(g_lsfg_budget_cache.path, sizeof(g_lsfg_budget_cache.path), "%s", path);
+    g_lsfg_budget_cache.info = *info;
+}
+
+static void lsfg_budget_cache_store_fail(const char *path) {
+    if (!lsfg_cache_path_fits(path)) {
+        return;
+    }
+    g_lsfg_budget_cache.valid = 1;
+    g_lsfg_budget_cache.ok = 0;
+    snprintf(g_lsfg_budget_cache.path, sizeof(g_lsfg_budget_cache.path), "%s", path);
+    memset(&g_lsfg_budget_cache.info, 0, sizeof(g_lsfg_budget_cache.info));
 }
 
 static void lsfg_unmap_one(const OptiLsfg4 *s, void *va, int64_t phys, uint64_t bytes, uint8_t owned) {
@@ -157,6 +290,9 @@ static void lsfg_release_resources(OptiLsfg4 *s) {
     s->graph_open      = 0;
     s->step_active     = 0;
     s->force_restart   = 0;
+    s->frame_w         = 0u;
+    s->frame_h         = 0u;
+    s->flow_scale      = 0u;
     s->passes_per_frame = 0u;
     s->max_words       = 0u;
     s->max_adds        = 0u;
@@ -188,6 +324,9 @@ void opti_lsfg4_destroy(OptiLsfg4 *s) {
     }
     lsfg_release_resources(s);
     free(s);
+    /* A destroyed backend is a generator re-init boundary: re-probe the pack
+     * path once on the next scheduler decision instead of reusing stale size. */
+    opti_lsfg4_budget_cache_reset();
 }
 
 int opti_lsfg4_ready(const OptiLsfg4 *s) {
@@ -207,23 +346,38 @@ void opti_lsfg4_format_status(const OptiLsfg4 *s, char *buf, size_t cap) {
         return;
     }
     if (s->reason == OPTI_LSFG4_OK) {
-        snprintf(buf, cap, "LSFG4: ready (%ux%u, %u passes, work %u MiB, file %u bytes)",
-                 OPTI_LSFG4_FRAME_W, OPTI_LSFG4_FRAME_H, (unsigned)s->passes_per_frame,
-                 (unsigned)(s->work_bytes >> 20), (unsigned)s->file_bytes);
+        if (s->flow_scale > 0u) {
+            snprintf(buf, cap,
+                     "LSFG4: ready (%ux%u, flow %u%%, %u passes, work %u MiB, file %u bytes)",
+                     (unsigned)s->frame_w, (unsigned)s->frame_h,
+                     (unsigned)s->flow_scale, (unsigned)s->passes_per_frame,
+                     (unsigned)(s->work_bytes >> 20), (unsigned)s->file_bytes);
+        } else {
+            snprintf(buf, cap, "LSFG4: ready (%ux%u, %u passes, work %u MiB, file %u bytes)",
+                     (unsigned)s->frame_w, (unsigned)s->frame_h,
+                     (unsigned)s->passes_per_frame,
+                     (unsigned)(s->work_bytes >> 20), (unsigned)s->file_bytes);
+        }
     } else {
-        snprintf(buf, cap, "LSFG4 unavailable: %s%s%s (%u MiB work available)",
-                 lsfg_reason_name_raw(s->reason),
-                 s->detail[0] ? " - " : "",
-                 s->detail[0] ? s->detail : "",
-                 (unsigned)(s->work_bytes >> 20));
+        snprintf(buf, cap, "LSFG4 unavailable: %s",
+                 s->detail[0] ? s->detail : lsfg_reason_name_raw(s->reason));
     }
 }
 
+uint32_t opti_lsfg4_frame_width(const OptiLsfg4 *s)  { return s ? s->frame_w : 0u; }
+uint32_t opti_lsfg4_frame_height(const OptiLsfg4 *s) { return s ? s->frame_h : 0u; }
+uint32_t opti_lsfg4_flow_scale(const OptiLsfg4 *s)   { return s ? s->flow_scale : 0u; }
 uint32_t opti_lsfg4_graph_passes(const OptiLsfg4 *s) { return s ? s->passes_per_frame : 0u; }
 uint32_t opti_lsfg4_max_words(const OptiLsfg4 *s)      { return s ? s->max_words : 0u; }
 uint32_t opti_lsfg4_max_adds(const OptiLsfg4 *s)       { return s ? s->max_adds : 0u; }
 uint64_t opti_lsfg4_work_bytes(const OptiLsfg4 *s)     { return s ? s->work_bytes : 0u; }
 uint64_t opti_lsfg4_fixed_bytes(const OptiLsfg4 *s)    { return s ? s->fixed_bytes : 0u; }
+uint64_t opti_lsfg4_alloc_bytes(const OptiLsfg4 *s) {
+    if (!s || !s->fixed_cpu || !s->work_cpu) {
+        return 0u;
+    }
+    return s->fixed_cap + s->work_bytes;
+}
 uint32_t opti_lsfg4_file_bytes(const OptiLsfg4 *s)     { return s ? s->file_bytes : 0u; }
 void opti_lsfg4_run_stats(const OptiLsfg4 *s, uint64_t *steps, uint64_t *restarts) {
     if (steps)    { *steps = s ? s->steps_built : 0u; }
@@ -464,44 +618,246 @@ static int lsfg_fixed_bounds(const OptiLsfg4 *s, uint64_t *lo_out, uint64_t *hi_
     return 0;
 }
 
+static int lsfg_prep_fail(OptiLsfg4Reason *reason_out, char *detail_out, size_t detail_cap,
+                          OptiLsfg4Reason reason, const char *detail) {
+    if (reason_out) {
+        *reason_out = reason;
+    }
+    if (detail_out && detail_cap > 0u) {
+        snprintf(detail_out, detail_cap, "%s",
+                 (detail && detail[0]) ? detail : lsfg_reason_name_raw(reason));
+    }
+    return -1;
+}
+
+/* Validate the pack and lay out its graph on the CPU only. This computes the
+ * exact aligned fixed/work allocation requirement shared by the scheduler
+ * probe and the real loader; it never allocates GPU-visible memory. */
+static int lsfg_prepare_from_buffer(const uint8_t *data, uint32_t len,
+                                    const uint8_t *allowed_hash,
+                                    uint32_t frame_w, uint32_t frame_h,
+                                    struct ng_graph *graph,
+                                    OptiLsfg4BudgetInfo *info,
+                                    OptiLsfg4Reason *reason_out,
+                                    char *detail_out, size_t detail_cap) {
+    uint8_t digest[OPTI_SHA256_BYTES];
+    OptiLsfg4PackInfo table_info;
+    const struct ngp_header *h;
+    uint32_t expected_w = 0u, expected_h = 0u, flow_scale = 0u;
+    uint32_t passes = 0u, max_words = 0u, li;
+    uint64_t fixed_bytes, fixed_cap, work_raw, work_bytes;
+    int allowed = 0;
+    int rc;
+
+    if (!graph || !info) {
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_NOT_READY, "probe arguments missing");
+    }
+    memset(graph, 0, sizeof(*graph));
+    memset(info, 0, sizeof(*info));
+    if (!data || len == 0u) {
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_NOT_READY, "no pack bytes");
+    }
+    if (len > OPTI_LSFG4_PACK_FILE_MAX) {
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_TOO_LARGE, "file exceeds 640 KiB limit");
+    }
+
+    opti_sha256(data, len, digest);
+    if (allowed_hash) {
+        allowed = (memcmp(digest, allowed_hash, sizeof(digest)) == 0);
+        expected_w = frame_w ? frame_w : OPTI_LSFG4_FRAME_W;
+        expected_h = frame_h ? frame_h : OPTI_LSFG4_FRAME_H;
+    } else if (lsfg_find_allowed_pack(digest, &table_info) == 0) {
+        allowed = 1;
+        expected_w = table_info.width;
+        expected_h = table_info.height;
+        flow_scale = table_info.flow_scale;
+        if (frame_w && frame_h &&
+            (frame_w != expected_w || frame_h != expected_h)) {
+            char d[64];
+            snprintf(d, sizeof(d), "pack %ux%u != game buffer %ux%u",
+                     (unsigned)expected_w, (unsigned)expected_h,
+                     (unsigned)frame_w, (unsigned)frame_h);
+            return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                                  OPTI_LSFG4_ERR_WRONG_SIZE, d);
+        }
+    }
+    if (!allowed) {
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_UNTRUSTED_HASH,
+                              "unknown pack (SHA-256 not verified)");
+    }
+    if (len < sizeof(struct ngp_header)) {
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_BAD_PACK, "truncated header");
+    }
+    h = (const struct ngp_header *)(const void *)data;
+    if (h->magic != NGP_MAGIC) {
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_BAD_PACK, "bad magic");
+    }
+    if (h->frame_w != expected_w || h->frame_h != expected_h) {
+        char d[64];
+        snprintf(d, sizeof(d), "pack %ux%u != game buffer %ux%u",
+                 (unsigned)h->frame_w, (unsigned)h->frame_h,
+                 (unsigned)expected_w, (unsigned)expected_h);
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_WRONG_SIZE, d);
+    }
+    rc = ng_graph_check(data, len);
+    if (rc != 0) {
+        char d[48];
+        snprintf(d, sizeof(d), "validation failed (ng_graph_check=%d)", rc);
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_BAD_PACK, d);
+    }
+    rc = ng_graph_open(graph, data, len, expected_w, expected_h, 2u,
+                       OPTI_LSFG4_RING_OPEN, OPTI_LSFG4_FIXED_ALIGN);
+    if (rc != 0) {
+        if (rc == -100) {
+            return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                                  OPTI_LSFG4_ERR_WRONG_SIZE, "graph frame size mismatch");
+        }
+        {
+            char d[48];
+            snprintf(d, sizeof(d), "ng_graph_open=%d", rc);
+            return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                                  OPTI_LSFG4_ERR_FIT, d);
+        }
+    }
+
+    fixed_bytes = graph->fixed_bytes;
+    if (fixed_bytes == 0u || fixed_bytes > OPTI_LSFG4_FIXED_MAX) {
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_FIT, "fixed part exceeds 16 MiB cap");
+    }
+    fixed_cap = lsfg_align_up_u64(fixed_bytes, OPTI_LSFG4_FIXED_ALIGN);
+    work_raw = graph->images_bytes;
+    work_bytes = lsfg_align_up_u64(work_raw ? work_raw : 1u, OPTI_LSFG4_FIXED_ALIGN);
+    if (fixed_cap == 0u || work_bytes == 0u ||
+        fixed_cap > UINT64_MAX - work_bytes) {
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_FIT, "graph memory size overflow");
+    }
+    for (li = 0u; li < graph->pack->list_count; ++li) {
+        const struct ngp_list *l = &graph->lists[li];
+        const uint32_t w = ng_graph_list_words(graph, li, 1);
+        if (l->pass_count > passes) {
+            passes = l->pass_count;
+        }
+        if (l->kind == NGP_REAL) {
+            uint32_t add_max = 0u, al;
+            for (al = 0u; al < graph->pack->list_count; ++al) {
+                const struct ngp_list *la = &graph->lists[al];
+                if (la->kind == NGP_ADDED_LIST) {
+                    const uint32_t aw = ng_graph_list_words(graph, al, 1);
+                    if (aw > add_max) {
+                        add_max = aw;
+                    }
+                }
+            }
+            if (w + 2u * add_max > max_words) {
+                max_words = w + 2u * add_max;
+            }
+        }
+    }
+    max_words += 32u;
+    if (max_words > 32768u) {
+        char d[48];
+        snprintf(d, sizeof(d), "pack needs %u words > 32768", (unsigned)max_words);
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_FIT, d);
+    }
+
+    info->fixed_raw_bytes  = fixed_bytes;
+    info->fixed_alloc_bytes = fixed_cap;
+    info->work_raw_bytes   = work_raw;
+    info->work_bytes       = work_bytes;
+    info->total_bytes      = fixed_cap + work_bytes;
+    info->width            = expected_w;
+    info->height           = expected_h;
+    info->flow_scale       = flow_scale;
+    info->passes           = passes;
+    info->max_words        = max_words;
+    info->max_adds         = 2u;
+    return 0;
+}
+
+static int lsfg_read_file_bytes(const char *path, uint8_t **buf_out, uint32_t *len_out,
+                                OptiLsfg4Reason *reason_out, char *detail_out,
+                                size_t detail_cap) {
+    FILE *f;
+    uint8_t *buf = NULL;
+    size_t n = 0u;
+    void *raw = NULL;
+    if (buf_out) { *buf_out = NULL; }
+    if (len_out) { *len_out = 0u; }
+    if (!path || !path[0]) {
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_NO_FILE, "pack path not set");
+    }
+    f = fopen(path, "rb");
+    if (!f) {
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_NO_FILE, "pack missing");
+    }
+    if (posix_memalign(&raw, 16u,
+                       (size_t)OPTI_LSFG4_PACK_FILE_MAX + 17u) != 0 || !raw) {
+        fclose(f);
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_ALLOC, "file read buffer allocation failed");
+    }
+    buf = (uint8_t *)raw;
+    while (n <= (size_t)OPTI_LSFG4_PACK_FILE_MAX) {
+        const size_t got = fread(buf + n, 1u,
+                                 (size_t)OPTI_LSFG4_PACK_FILE_MAX + 1u - n, f);
+        n += got;
+        if (got == 0u) {
+            break;
+        }
+    }
+    if (ferror(f)) {
+        fclose(f);
+        free(buf);
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_READ, "fread failed");
+    }
+    fclose(f);
+    if (n > (size_t)OPTI_LSFG4_PACK_FILE_MAX) {
+        free(buf);
+        return lsfg_prep_fail(reason_out, detail_out, detail_cap,
+                              OPTI_LSFG4_ERR_TOO_LARGE, "file exceeds 640 KiB limit");
+    }
+    if (buf_out) { *buf_out = buf; } else { free(buf); }
+    if (len_out) { *len_out = (uint32_t)n; }
+    return 0;
+}
+
 static int lsfg_open_and_place(OptiLsfg4 *s, const uint8_t *data, uint32_t len,
                                const uint8_t *allowed_hash, uint32_t frame_w, uint32_t frame_h,
                                uint64_t work_reserve, uint8_t *test_fixed, uint64_t test_fixed_cap,
-                               uint8_t *test_work, uint64_t test_work_cap) {
-    uint8_t digest[OPTI_SHA256_BYTES];
-    uint32_t i;
-    int allowed = 0;
-    int rc;
+                               uint8_t *test_work, uint64_t test_work_cap,
+                               const char *cache_path) {
+    OptiLsfg4BudgetInfo budget;
+    OptiLsfg4Reason prep_reason = OPTI_LSFG4_ERR_NOT_READY;
+    char prep_detail[96];
     uint8_t *file_copy = NULL;
-    const struct ngp_header *h;
     uint64_t fixed_bytes, fixed_cap, work_bytes;
 
     if (!s || !data || len == 0u) {
         return lsfg_fail(s, OPTI_LSFG4_ERR_NOT_READY, "no pack bytes");
     }
     if (len > OPTI_LSFG4_PACK_FILE_MAX) {
+        if (cache_path) {
+            lsfg_budget_cache_store_fail(cache_path);
+        }
         return lsfg_fail(s, OPTI_LSFG4_ERR_TOO_LARGE, "file exceeds 640 KiB limit");
     }
 
-    /* 1. Verify SHA-256 before touching graph/GPU memory. */
-    opti_sha256(data, len, digest);
-    if (allowed_hash) {
-        allowed = (memcmp(digest, allowed_hash, sizeof(digest)) == 0);
-    } else {
-        for (i = 0u; i < (uint32_t)(sizeof(k_lsfg4_verified_hashes) / sizeof(k_lsfg4_verified_hashes[0])); ++i) {
-            if (memcmp(digest, k_lsfg4_verified_hashes[i], sizeof(digest)) == 0) {
-                allowed = 1;
-                break;
-            }
-        }
-    }
-    if (!allowed) {
-        return lsfg_fail(s, OPTI_LSFG4_ERR_UNTRUSTED_HASH,
-                         "use the verified 3840x2160 50% reference pack");
-    }
-    if (len < sizeof(struct ngp_header)) {
-        return lsfg_fail(s, OPTI_LSFG4_ERR_BAD_PACK, "truncated header");
-    }
+    /* 1. Validate/check/open on an aligned private copy; helper performs all
+     * pack validation on the CPU only before any GPU-visible allocation. */
     {
         void *p = NULL;
         if (posix_memalign(&p, 16u, (size_t)lsfg_up((uint64_t)len, 16u)) != 0 || !p) {
@@ -510,47 +866,33 @@ static int lsfg_open_and_place(OptiLsfg4 *s, const uint8_t *data, uint32_t len,
         file_copy = (uint8_t *)p;
         memcpy(file_copy, data, len);
     }
-    h = (const struct ngp_header *)(const void *)file_copy;
-    if (h->magic != NGP_MAGIC) {
-        free(file_copy);
-        return lsfg_fail(s, OPTI_LSFG4_ERR_BAD_PACK, "bad magic");
-    }
-    if (h->frame_w != frame_w || h->frame_h != frame_h) {
-        free(file_copy);
-        return lsfg_fail(s, OPTI_LSFG4_ERR_WRONG_SIZE, "pack must be 3840x2160");
-    }
-    rc = ng_graph_check(file_copy, len);
-    if (rc != 0) {
-        free(file_copy);
-        {
-            char d[48];
-            snprintf(d, sizeof(d), "ng_graph_check=%d", rc);
-            return lsfg_fail(s, OPTI_LSFG4_ERR_BAD_PACK, d);
+    prep_detail[0] = '\0';
+    if (lsfg_prepare_from_buffer(file_copy, len, allowed_hash, frame_w, frame_h,
+                                 &s->graph, &budget, &prep_reason,
+                                 prep_detail, sizeof(prep_detail)) != 0) {
+        if (cache_path) {
+            lsfg_budget_cache_store_fail(cache_path);
         }
-    }
-    rc = ng_graph_open(&s->graph, file_copy, len, frame_w, frame_h, 2u, OPTI_LSFG4_RING_OPEN, OPTI_LSFG4_FIXED_ALIGN);
-    if (rc != 0) {
         free(file_copy);
-        if (rc == -100) {
-            return lsfg_fail(s, OPTI_LSFG4_ERR_WRONG_SIZE, "graph frame size mismatch");
-        }
-        {
-            char d[48];
-            snprintf(d, sizeof(d), "ng_graph_open=%d", rc);
-            return lsfg_fail(s, OPTI_LSFG4_ERR_FIT, d);
-        }
+        memset(&s->graph, 0, sizeof(s->graph));
+        return lsfg_fail(s, prep_reason, prep_detail);
     }
-    s->file       = file_copy;
-    s->file_bytes = (uint32_t)len;
-    s->graph_open = 1;
+    if (cache_path) {
+        lsfg_budget_cache_store_ok(cache_path, &budget);
+    }
+    s->file             = file_copy;
+    s->file_bytes       = (uint32_t)len;
+    s->graph_open       = 1;
+    s->frame_w          = budget.width;
+    s->frame_h          = budget.height;
+    s->flow_scale       = budget.flow_scale;
+    s->passes_per_frame = budget.passes;
+    s->max_words        = budget.max_words;
+    s->max_adds         = budget.max_adds;
 
     /* 2. Allocate and place the GPU fixed part only after structural checks. */
-    fixed_bytes = s->graph.fixed_bytes;
-    if (fixed_bytes == 0u || fixed_bytes > OPTI_LSFG4_FIXED_MAX) {
-        lsfg_release_resources(s);
-        return lsfg_fail(s, OPTI_LSFG4_ERR_FIT, "fixed part exceeds 16 MiB cap");
-    }
-    fixed_cap = lsfg_up(fixed_bytes, OPTI_LSFG4_FIXED_ALIGN);
+    fixed_bytes = budget.fixed_raw_bytes;
+    fixed_cap   = budget.fixed_alloc_bytes;
     if (test_fixed) {
         if (test_fixed_cap < fixed_bytes ||
             !lsfg_fixed_reach(s, (uint64_t)(uintptr_t)test_fixed, fixed_bytes)) {
@@ -599,7 +941,7 @@ static int lsfg_open_and_place(OptiLsfg4 *s, const uint8_t *data, uint32_t len,
                 lsfg_unmap_one(s, va, phys, fixed_cap, owned);
             }
             lsfg_release_resources(s);
-            return lsfg_fail(s, OPTI_LSFG4_ERR_FIXED_VA, "host fixed buffer outside synthetic address range");
+            return lsfg_fail(s, OPTI_LSFG4_ERR_FIXED_VA, "host fixed buffer outside address range");
         }
         s->fixed_cpu   = (uint8_t *)va;
         s->fixed_bytes = fixed_bytes;
@@ -609,15 +951,17 @@ static int lsfg_open_and_place(OptiLsfg4 *s, const uint8_t *data, uint32_t len,
     }
 
     /* 3. Work images: check free headroom, allocate, clear and flush before first use. */
-    work_bytes = lsfg_up(s->graph.images_bytes ? s->graph.images_bytes : 1u, OPTI_LSFG4_FIXED_ALIGN);
+    work_bytes = budget.work_bytes;
     if (s->has_dmem && s->dmem.avail_bytes) {
         uint64_t free_bytes = 0u;
         if (s->dmem.avail_bytes(s->dmem.ctx, &free_bytes) == 0 &&
             free_bytes < work_bytes + work_reserve) {
+            const uint64_t need_bytes = work_bytes + work_reserve;
+            const uint64_t need_mib = (need_bytes + (UINT64_C(1) << 20) - 1u) >> 20;
+            const uint64_t free_mib = free_bytes >> 20;
             char d[64];
-            snprintf(d, sizeof(d), "need %u MiB + %u MiB game reserve, free %u MiB",
-                     (unsigned)(work_bytes >> 20), (unsigned)(work_reserve >> 20),
-                     (unsigned)(free_bytes >> 20));
+            snprintf(d, sizeof(d), "out of memory: need %u MiB, free %u MiB",
+                     (unsigned)need_mib, (unsigned)free_mib);
             lsfg_release_resources(s);
             return lsfg_fail(s, OPTI_LSFG4_ERR_NO_MEMORY, d);
         }
@@ -655,37 +999,6 @@ static int lsfg_open_and_place(OptiLsfg4 *s, const uint8_t *data, uint32_t len,
     }
     opti_ps5vk_flush_cache(s->fixed_cpu, (size_t)s->fixed_bytes);
 
-    /* 4. Precompute worst-case command words for a frame (real list + 2 added). */
-    {
-        uint32_t words = 0u, passes = 0u;
-        uint32_t li;
-        for (li = 0u; li < s->graph.pack->list_count; ++li) {
-            const struct ngp_list *l = &s->graph.lists[li];
-            const uint32_t w = ng_graph_list_words(&s->graph, li, 1);
-            if (l->pass_count > passes) passes = l->pass_count;
-            if (l->kind == NGP_REAL) {
-                uint32_t add_max = 0u, al;
-                for (al = 0u; al < s->graph.pack->list_count; ++al) {
-                    const struct ngp_list *la = &s->graph.lists[al];
-                    if (la->kind == NGP_ADDED_LIST) {
-                        const uint32_t aw = ng_graph_list_words(&s->graph, al, 1);
-                        if (aw > add_max) add_max = aw;
-                    }
-                }
-                if (w + 2u * add_max > words) words = w + 2u * add_max;
-            }
-        }
-        s->passes_per_frame = passes;
-        s->max_words        = words + 32u;
-        s->max_adds         = 2u;
-        if (s->max_words > 32768u) {
-            char d[64];
-            snprintf(d, sizeof(d), "pack needs %u words > 32768", (unsigned)s->max_words);
-            lsfg_release_resources(s);
-            return lsfg_fail(s, OPTI_LSFG4_ERR_FIT, d);
-        }
-    }
-
     s->reason = OPTI_LSFG4_OK;
     s->detail[0] = '\0';
     s->step_active = 0;
@@ -695,43 +1008,87 @@ static int lsfg_open_and_place(OptiLsfg4 *s, const uint8_t *data, uint32_t len,
 }
 
 static int lsfg_read_file(OptiLsfg4 *s, const char *path) {
-    FILE *f;
-    uint8_t *buf;
-    size_t n = 0u;
+    uint8_t *buf = NULL;
+    uint32_t len = 0u;
+    OptiLsfg4Reason reason = OPTI_LSFG4_ERR_NOT_READY;
+    char detail[96];
     int rc;
     if (!s || !path || !path[0]) {
         return lsfg_fail(s, OPTI_LSFG4_ERR_NO_FILE, "pack path not set");
     }
-    f = fopen(path, "rb");
-    if (!f) {
-        return lsfg_fail(s, OPTI_LSFG4_ERR_NO_FILE, OPTI_LSFG4_DEFAULT_PATH);
+    detail[0] = '\0';
+    if (lsfg_read_file_bytes(path, &buf, &len, &reason, detail, sizeof(detail)) != 0) {
+        lsfg_budget_cache_store_fail(path);
+        return lsfg_fail(s, reason, detail);
     }
-    buf = (uint8_t *)malloc((size_t)OPTI_LSFG4_PACK_FILE_MAX + 1u);
-    if (!buf) {
-        fclose(f);
-        return lsfg_fail(s, OPTI_LSFG4_ERR_ALLOC, "file read buffer allocation failed");
-    }
-    while (n <= (size_t)OPTI_LSFG4_PACK_FILE_MAX) {
-        const size_t got = fread(buf + n, 1u, (size_t)OPTI_LSFG4_PACK_FILE_MAX + 1u - n, f);
-        n += got;
-        if (got == 0u) {
-            break;
-        }
-    }
-    if (ferror(f)) {
-        fclose(f);
-        free(buf);
-        return lsfg_fail(s, OPTI_LSFG4_ERR_READ, "fread failed");
-    }
-    fclose(f);
-    if (n > (size_t)OPTI_LSFG4_PACK_FILE_MAX) {
-        free(buf);
-        return lsfg_fail(s, OPTI_LSFG4_ERR_TOO_LARGE, "file exceeds 640 KiB limit");
-    }
-    rc = lsfg_open_and_place(s, buf, (uint32_t)n, NULL, OPTI_LSFG4_FRAME_W, OPTI_LSFG4_FRAME_H,
-                             OPTI_LSFG4_WORK_RESERVE, NULL, 0u, NULL, 0u);
+    rc = lsfg_open_and_place(s, buf, len, NULL, 0u, 0u,
+                             OPTI_LSFG4_WORK_RESERVE, NULL, 0u, NULL, 0u, path);
     free(buf);
     return rc;
+}
+
+int opti_lsfg4_budget_probe_path(const char *path, OptiLsfg4BudgetInfo *out) {
+    const char *p = (path && path[0]) ? path : opti_lsfg4_default_path();
+    uint8_t *buf = NULL;
+    uint32_t len = 0u;
+    OptiLsfg4Reason reason = OPTI_LSFG4_ERR_NOT_READY;
+    char detail[96];
+    char dummy[96];
+    struct ng_graph *graph;
+    OptiLsfg4BudgetInfo info;
+    int cacheable, rc;
+
+    if (out) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (!p || !p[0]) {
+        return -1;
+    }
+    cacheable = lsfg_cache_path_fits(p);
+    if (cacheable && g_lsfg_budget_cache.valid &&
+        strcmp(g_lsfg_budget_cache.path, p) == 0) {
+        if (g_lsfg_budget_cache.ok) {
+            if (out) {
+                *out = g_lsfg_budget_cache.info;
+            }
+            return 0;
+        }
+        return -1;
+    }
+    detail[0] = '\0';
+    dummy[0] = '\0';
+    if (lsfg_read_file_bytes(p, &buf, &len, &reason, dummy, sizeof(dummy)) != 0) {
+        if (cacheable) {
+            lsfg_budget_cache_store_fail(p);
+        }
+        return -1;
+    }
+    graph = (struct ng_graph *)calloc(1u, sizeof(*graph));
+    if (!graph) {
+        free(buf);
+        if (cacheable) {
+            lsfg_budget_cache_store_fail(p);
+        }
+        return -1;
+    }
+    memset(&info, 0, sizeof(info));
+    rc = lsfg_prepare_from_buffer(buf, len, NULL, 0u, 0u, graph, &info,
+                                  &reason, detail, sizeof(detail));
+    free(graph);
+    free(buf);
+    if (rc != 0) {
+        if (cacheable) {
+            lsfg_budget_cache_store_fail(p);
+        }
+        return -1;
+    }
+    if (cacheable) {
+        lsfg_budget_cache_store_ok(p, &info);
+    }
+    if (out) {
+        *out = info;
+    }
+    return 0;
 }
 
 int opti_lsfg4_load_path(OptiLsfg4 *s, const char *path) {
@@ -741,7 +1098,7 @@ int opti_lsfg4_load_path(OptiLsfg4 *s, const char *path) {
     lsfg_release_resources(s);
     s->reason = OPTI_LSFG4_ERR_NOT_READY;
     snprintf(s->detail, sizeof(s->detail), "%s", lsfg_reason_name_raw(s->reason));
-    return lsfg_read_file(s, path ? path : OPTI_LSFG4_DEFAULT_PATH);
+    return lsfg_read_file(s, (path && path[0]) ? path : opti_lsfg4_default_path());
 }
 
 int opti_lsfg4_load_bytes_for_test(OptiLsfg4 *s, const void *data, size_t len,
@@ -758,9 +1115,9 @@ int opti_lsfg4_load_bytes_for_test(OptiLsfg4 *s, const void *data, size_t len,
         return lsfg_fail(s, OPTI_LSFG4_ERR_TOO_LARGE, "pack length invalid");
     }
     return lsfg_open_and_place(s, (const uint8_t *)data, (uint32_t)len, allowed_hash,
-                               frame_w ? frame_w : OPTI_LSFG4_FRAME_W,
-                               frame_h ? frame_h : OPTI_LSFG4_FRAME_H,
-                               work_reserve, fixed_buf, fixed_cap, work_buf, work_cap);
+                               frame_w ? frame_w : (allowed_hash ? OPTI_LSFG4_FRAME_W : 0u),
+                               frame_h ? frame_h : (allowed_hash ? OPTI_LSFG4_FRAME_H : 0u),
+                               work_reserve, fixed_buf, fixed_cap, work_buf, work_cap, NULL);
 }
 
 int opti_lsfg4_begin_step(OptiLsfg4 *s, uint64_t token, int restart, uint8_t hdr, uint32_t multiplier) {

@@ -42,7 +42,7 @@ typedef struct OptiDmemSnapshot {
     uint8_t  free_probe_ok;       /* 1 = live free Direct Memory probe succeeded */
     uint8_t  ownership_sampled;
     uint64_t vk_at_probe;
-    uint64_t scanout_at_probe;
+    uint64_t scanout_at_probe;    /* pacer-owned DMEM at probe: scanout + GY23 metadata */
     uint64_t diet_cut_bytes;      /* Default 1024 MiB (-1 GiB) */
     uint64_t safe_budget_bytes;   /* Safe budget for Prism5 GPU pipeline */
 } OptiDmemSnapshot;
@@ -91,7 +91,8 @@ void opti_dmem_preserve_pbz_fg(const OptiDmemSnapshot *snap, OptiConfig *cfg,
                                uint64_t fg_x2, uint64_t fg_x3, OptiBudgetDecision *bd);
 /* Keep an already running LSFG 4 alive when budget re-evaluation sees only the
  * remaining free DMEM. Gated by caller on the exact title profile; starting
- * LSFG still requires the normal 68 MiB estimate + 80 MiB floor. */
+ * LSFG still requires the verified pack's actual aligned fixed+work estimate
+ * + 80 MiB floor (legacy 68 MiB fallback only when the pack cannot be probed). */
 int  opti_dmem_keep_running_lsfg(const OptiDmemSnapshot *live_snap,
                                  const OptiConfig       *cfg,
                                  uint32_t                active_fg_mode,

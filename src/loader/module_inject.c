@@ -4234,15 +4234,16 @@ int opti_title_handle_early_diet_crash(const char *data_dir,
     return opti_title_mark_early_diet_crash(data_dir, title_id, allow_disk);
 }
 
-int opti_early_diet_teardown_is_boot_crash(int                         injected,
-                                           uint32_t                    loader_spawned,
-                                           int                         saw_frames,
-                                           uint64_t                    attach_done_ms,
-                                           uint64_t                    now_ms,
-                                           uint64_t                    game_heartbeat_ms,
-                                           uint32_t                    cfg_upscaler,
-                                           uint32_t                    cfg_fg_mode,
-                                           const OptiRuntimeTelemetry *last_tel) {
+static int early_diet_teardown_is_boot_crash_impl(int                         injected,
+                                                  uint32_t                    loader_spawned,
+                                                  int                         saw_frames,
+                                                  uint64_t                    attach_done_ms,
+                                                  uint64_t                    now_ms,
+                                                  uint64_t                    game_heartbeat_ms,
+                                                  uint32_t                    cfg_upscaler,
+                                                  uint32_t                    cfg_fg_mode,
+                                                  const OptiRuntimeTelemetry *last_tel,
+                                                  int                         early_diet_cut_active) {
     int zero_frames = !saw_frames;
     int early_exit;
 
@@ -4265,8 +4266,11 @@ int opti_early_diet_teardown_is_boot_crash(int                         injected,
                 return 0;
             }
         }
-        /* Pure passthrough (upscaler=OFF && fg=OFF) legitimately has zero active dispatches */
-        if (cfg_upscaler == (uint32_t)OPTI_UPSCALER_OFF &&
+        /* Pure passthrough (upscaler=OFF && fg=OFF) legitimately has zero active dispatches.
+         * An active early-diet cut (HFW03) overrides this for quick failures; clean close,
+         * safe standby and processed frames are already exempted above/below. */
+        if (!early_diet_cut_active &&
+            cfg_upscaler == (uint32_t)OPTI_UPSCALER_OFF &&
             cfg_fg_mode == (uint32_t)OPTI_FG_OFF) {
             return 0;
         }
@@ -4290,6 +4294,36 @@ int opti_early_diet_teardown_is_boot_crash(int                         injected,
         early_exit = 1; /* Game froze on CE-108255-1 within 20 s */
     }
     return (zero_frames && early_exit) ? 1 : 0;
+}
+
+int opti_early_diet_teardown_is_boot_crash(int                         injected,
+                                           uint32_t                    loader_spawned,
+                                           int                         saw_frames,
+                                           uint64_t                    attach_done_ms,
+                                           uint64_t                    now_ms,
+                                           uint64_t                    game_heartbeat_ms,
+                                           uint32_t                    cfg_upscaler,
+                                           uint32_t                    cfg_fg_mode,
+                                           const OptiRuntimeTelemetry *last_tel) {
+    return early_diet_teardown_is_boot_crash_impl(injected, loader_spawned, saw_frames,
+                                                  attach_done_ms, now_ms, game_heartbeat_ms,
+                                                  cfg_upscaler, cfg_fg_mode, last_tel, 0);
+}
+
+int opti_early_diet_teardown_is_boot_crash_ex(int                         injected,
+                                              uint32_t                    loader_spawned,
+                                              int                         saw_frames,
+                                              uint64_t                    attach_done_ms,
+                                              uint64_t                    now_ms,
+                                              uint64_t                    game_heartbeat_ms,
+                                              uint32_t                    cfg_upscaler,
+                                              uint32_t                    cfg_fg_mode,
+                                              const OptiRuntimeTelemetry *last_tel,
+                                              int                         early_diet_cut_active) {
+    return early_diet_teardown_is_boot_crash_impl(injected, loader_spawned, saw_frames,
+                                                  attach_done_ms, now_ms, game_heartbeat_ms,
+                                                  cfg_upscaler, cfg_fg_mode, last_tel,
+                                                  early_diet_cut_active);
 }
 
 OptiDmemDietLookupPlan opti_dmem_diet_lookup_plan(int      dmem_tables_complete,
@@ -5791,6 +5825,7 @@ static int install_early_reg_mode(OptiInjectSession      *sess,
 
         sess->target_pid        = pid;
         sess->early_reg_hooked  = 1u;
+        sess->early_reg_gy06    = (mode == 3) ? 1u : 0u;
         sess->early_reg_got_va  = reg_got_va;
         sess->early_reg_orig_va = orig_reg_va;
         sess->early_reg_stub_va = stub_va;
@@ -5861,6 +5896,7 @@ int opti_injector_attach(OptiInjectSession         *sess,
         const uint64_t prev_f120_cfg_stub = sess->force120_cfg_stub_va;
         const uint64_t prev_f120_data     = sess->force120_data_va;
         const uint8_t  prev_ereg_hooked   = sess->early_reg_hooked;
+        const uint8_t  prev_ereg_gy06     = sess->early_reg_gy06;
         const uint64_t prev_ereg_got      = sess->early_reg_got_va;
         const uint64_t prev_ereg_orig     = sess->early_reg_orig_va;
         const uint64_t prev_ereg_stub     = sess->early_reg_stub_va;
@@ -5917,6 +5953,7 @@ int opti_injector_attach(OptiInjectSession         *sess,
         }
         if (prev_ereg_hooked) {
             sess->early_reg_hooked  = prev_ereg_hooked;
+            sess->early_reg_gy06    = prev_ereg_gy06;
             sess->early_reg_got_va  = prev_ereg_got;
             sess->early_reg_orig_va = prev_ereg_orig;
             sess->early_reg_stub_va = prev_ereg_stub;
@@ -6254,16 +6291,13 @@ int opti_injector_attach(OptiInjectSession         *sess,
                        (unsigned long long)boot_mut.pssr_write_got_va,
                        (unsigned long long)boot_mut.fn_agc_submit_dcb);
 
-        /* Reserve tail 2560 B (va_win_guard), 2048 B (dmem_diet), 1280 B (early_reg), or 768 B (force120) */
+        /* Reserve the full cave tail used by any installed early hook; GY06's
+         * journal layout needs 2048 B rather than the generic 1280 B slice. */
         {
-            const size_t tail_reserve =
-                sess->va_guard_hooked
-                    ? 2560u
-                    : (sess->dmem_diet_hooked
-                           ? 2048u
-                           : (sess->early_reg_hooked
-                                  ? 1280u
-                                  : ((sess->force120_hooked || sess->force120_cfg_got_va != 0u) ? 768u : 0u)));
+            const size_t tail_reserve = opti_cave_tail_reserve_bytes(
+                sess->va_guard_hooked, sess->dmem_diet_hooked,
+                sess->early_reg_hooked, sess->early_reg_gy06,
+                sess->force120_hooked, sess->force120_cfg_got_va != 0u);
             size_t usable_cave_len = cave_len;
             if (tail_reserve > 0u) {
                 if (cave_len <= tail_reserve) {
@@ -7291,6 +7325,7 @@ void opti_injector_detach(OptiInjectSession *sess,
                 (void)set_got_ps5(sess->target_pid, sess->early_reg_got_va, sess->early_reg_orig_va);
             }
             sess->early_reg_hooked = 0u;
+            sess->early_reg_gy06   = 0u;
         }
         if (sess->dmem_diet_hooked) {
             uint64_t cur_dm = 0u;

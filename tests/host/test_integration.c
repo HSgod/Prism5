@@ -34,8 +34,10 @@
 #include "gpu/gpu_internal.h"
 #include "loader/loader_internal.h"
 #include "loader/compat_rules.h"
+#include "loader/gy04_policy.h"
 #include "loader/hfw03_budget.h"
 #include "loader/hfw12_data.h"
+#include "gpu/gy_scope.h"
 #include "module/module_internal.h"
 #include "ps5vk/ps5vk_opti.h"
 
@@ -2000,7 +2002,7 @@ static OPTI_TEST_NOINLINE void test_ps5_got_by_nid_checked_rela_fallback(void) {
                sym_tbl, sizeof(sym_tbl), str_tbl, sizeof(str_tbl),
                "L-Q3LEjIbgA", UINT64_C(0x400000), 0u, UINT64_C(0x100000),
                UINT64_C(0x500000), UINT64_C(0x100000), UINT64_C(0x200000),
-               test_got_valid_cb, &c) == UINT64_C(0x500180));
+               test_got_valid_cb, &c, 1) == UINT64_C(0x500180));
     assert(c.calls == 2u);
     /* A valid .pltrela candidate wins without touching .rela. */
     c.calls = 0u;
@@ -2010,7 +2012,7 @@ static OPTI_TEST_NOINLINE void test_ps5_got_by_nid_checked_rela_fallback(void) {
                sym_tbl, sizeof(sym_tbl), str_tbl, sizeof(str_tbl),
                "L-Q3LEjIbgA", UINT64_C(0x400000), 0u, UINT64_C(0x100000),
                UINT64_C(0x500000), UINT64_C(0x100000), UINT64_C(0x200000),
-               test_got_valid_cb, &c) == UINT64_C(0x500080));
+               test_got_valid_cb, &c, 1) == UINT64_C(0x500080));
     assert(c.calls == 1u);
     /* Both candidates rejected -> no GOT slot; .rela-only still resolves. */
     c.calls = 0u;
@@ -2020,7 +2022,7 @@ static OPTI_TEST_NOINLINE void test_ps5_got_by_nid_checked_rela_fallback(void) {
                sym_tbl, sizeof(sym_tbl), str_tbl, sizeof(str_tbl),
                "L-Q3LEjIbgA", UINT64_C(0x400000), 0u, UINT64_C(0x100000),
                UINT64_C(0x500000), UINT64_C(0x100000), UINT64_C(0x200000),
-               test_got_valid_cb, &c) == 0u);
+               test_got_valid_cb, &c, 1) == 0u);
     assert(c.calls == 2u);
     c.calls = 0u;
     c.accept = 1;
@@ -2029,8 +2031,295 @@ static OPTI_TEST_NOINLINE void test_ps5_got_by_nid_checked_rela_fallback(void) {
                sym_tbl, sizeof(sym_tbl), str_tbl, sizeof(str_tbl),
                "L-Q3LEjIbgA", UINT64_C(0x400000), 0u, UINT64_C(0x100000),
                UINT64_C(0x500000), UINT64_C(0x100000), UINT64_C(0x200000),
-               test_got_valid_cb, &c) == UINT64_C(0x500180));
+               test_got_valid_cb, &c, 1) == UINT64_C(0x500180));
     assert(c.calls == 1u);
+}
+
+static int test_metaphor_got_range_cb(void *ctx, uint64_t got_va) {
+    (void)ctx;
+    return (got_va >= UINT64_C(0x2964000) && got_va < UINT64_C(0x2968000)) ? 1 : 0;
+}
+
+static int test_metaphor_got_error_cb(void *ctx, uint64_t got_va) {
+    (void)ctx;
+    if (got_va >= UINT64_C(0x2560000) && got_va < UINT64_C(0x2570000)) {
+        return -1; /* protection read error/unknown on the primary range */
+    }
+    return test_metaphor_got_range_cb(NULL, got_va);
+}
+
+static int test_metaphor_alt_error_cb(void *ctx, uint64_t got_va) {
+    (void)ctx;
+    if (got_va >= UINT64_C(0x2964000) && got_va < UINT64_C(0x2968000)) {
+        return -1; /* protection read error/unknown on the alternate range */
+    }
+    return 0;
+}
+
+static OPTI_TEST_NOINLINE void test_metaphor_dynsec_relocation_and_dmem_fallback(void) {
+    /* Exact report layout: mapbase=0x400000, span=0x2da0000, vb=0x400000,
+     * tx=0x18f3010, PT_LOAD[1]=0x27c8000, rw=0x296c000. dynsec r_offsets are
+     * image-base-relative (0x25665a0 -> runtime GOT 0x29665a0) while the
+     * current primary relocation subtracts vb and returns 0x25665a0, which
+     * hardware page validation rejects (the report's prot_rej=5). The direct
+     * candidate is only used after the primary fails validation. */
+    static const uint64_t mapbase = UINT64_C(0x400000);
+    static const uint64_t span    = UINT64_C(0x2DA0000);
+    static const uint64_t vb      = UINT64_C(0x400000);
+    static const uint64_t tx_sz   = UINT64_C(0x18F3010);
+    static const uint64_t load1   = UINT64_C(0x27C8000);
+    static const uint64_t load1_s = UINT64_C(0x9D8000);
+    static const char *const k_nids[5] = {
+        "rKBUtgRrtbk", "YUeqkyT7mEQ", "UglJIZjGssM", "CBiu4mCE1DA", "bzQExy189ZI"
+    };
+    static const uint64_t k_roffs[5] = {
+        UINT64_C(0x2567720), UINT64_C(0x2567A60), UINT64_C(0x2567978),
+        UINT64_C(0x2567738), UINT64_C(0x25665A0)
+    };
+    static const uint64_t k_expect[5] = {
+        UINT64_C(0x2967720), UINT64_C(0x2967A60), UINT64_C(0x2967978),
+        UINT64_C(0x2967738), UINT64_C(0x29665A0)
+    };
+    uint8_t  syms[6u * 24u];
+    char     strs[512];
+    uint8_t  pltrela[5u * 24u];
+    uint64_t got[OPTI_AUTO_DIAG_MAX_HOOKS];
+    OptiUnmatchedNidEntry unm[8];
+    uint32_t unm_cnt = 0u;
+    uint32_t found;
+    size_t   pos = 1u;
+    uint32_t i;
+    GotCheckCtx rej;
+    GotCheckCtx fw13;
+    uint64_t dmem[4] = { 0u, 0u, 0u, 0u };
+    uint64_t sib[4]  = { 0u, 0u, 0u, 0u };
+
+    assert(opti_ps5_metaphor_reloc_scope("PPSA20800", "01.013.000",
+                                         (uint32_t)OPTI_CONSOLE_BASE) == 1);
+    assert(opti_ps5_metaphor_reloc_scope("PPSA20800", "01.013.000",
+                                         (uint32_t)OPTI_CONSOLE_PRO) == 0);
+    assert(opti_ps5_metaphor_reloc_scope("PPSA20800", "01.012.000",
+                                         (uint32_t)OPTI_CONSOLE_BASE) == 0);
+    assert(opti_ps5_metaphor_reloc_scope("PPSA34579", "01.013.000",
+                                         (uint32_t)OPTI_CONSOLE_BASE) == 0);
+    assert(opti_ps5_metaphor_reloc_scope("PPSA20800", "",
+                                         (uint32_t)OPTI_CONSOLE_BASE) == 0);
+
+    memset(syms, 0, sizeof(syms));
+    memset(strs, 0, sizeof(strs));
+    memset(pltrela, 0, sizeof(pltrela));
+    for (i = 0u; i < 5u; ++i) {
+        char     ent[64];
+        uint32_t stn = (uint32_t)pos;
+        int      n = snprintf(ent, sizeof(ent), "%s#libSceAgc#libSceAgc", k_nids[i]);
+        uint64_t r_info = ((uint64_t)(i + 1u) << 32) | 7u;
+        assert(n > 0 && pos + (size_t)n + 1u < sizeof(strs));
+        memcpy(strs + pos, ent, (size_t)n + 1u);
+        pos += (size_t)n + 1u;
+        memcpy(syms + (size_t)(i + 1u) * 24u, &stn, 4u);
+        memcpy(pltrela + (size_t)i * 24u, &k_roffs[i], 8u);
+        memcpy(pltrela + (size_t)i * 24u + 8u, &r_info, 8u);
+    }
+
+    /* Legacy primary relocation stays bit-identical (raw 0x25665a0). */
+    assert(opti_ps5_relocate_pltgot_vaddr(k_roffs[4], mapbase, vb, tx_sz,
+                                          load1, load1_s, span) == k_roffs[4]);
+
+    memset(got, 0, sizeof(got));
+    memset(unm, 0, sizeof(unm));
+    found = opti_ps5_scan_dynsec_nids_checked(
+        pltrela, sizeof(pltrela), NULL, 0u, syms, sizeof(syms), strs, pos,
+        NULL, 0u, mapbase, vb, tx_sz, load1, load1_s, span,
+        test_metaphor_got_range_cb, NULL, 1, got, unm, 8u, &unm_cnt);
+    assert(found == 4u);
+    assert(got[OPTI_DYNHOOK_REG_BUFS2] == k_expect[0]);
+    assert(got[OPTI_DYNHOOK_AGC_DCB_FLIP] == k_expect[1]);
+    assert(got[OPTI_DYNHOOK_AGC_SUBMIT_DCB] == k_expect[2]);
+    assert(got[OPTI_DYNHOOK_SET_FLIP_RATE] == k_expect[3]);
+    assert(unm_cnt == 1u && strcmp(unm[0].nid, k_nids[4]) == 0);
+    assert(unm[0].got_va == k_expect[4]);
+
+    /* Unchecked legacy scan, foreign-game scope denial and reject-all
+     * validation retain the primary candidates so other games keep legacy
+     * behavior and raw/prot_rej diagnostics stay truthful. */
+    memset(got, 0, sizeof(got));
+    memset(unm, 0, sizeof(unm));
+    found = opti_ps5_scan_dynsec_nids(
+        pltrela, sizeof(pltrela), NULL, 0u, syms, sizeof(syms), strs, pos,
+        NULL, 0u, mapbase, vb, tx_sz, load1, load1_s, span,
+        got, unm, 8u, &unm_cnt);
+    assert(found == 4u && got[OPTI_DYNHOOK_AGC_DCB_FLIP] == k_roffs[1]);
+    assert(unm_cnt == 1u && unm[0].got_va == k_roffs[4]);
+    memset(got, 0, sizeof(got));
+    memset(unm, 0, sizeof(unm));
+    found = opti_ps5_scan_dynsec_nids_checked(
+        pltrela, sizeof(pltrela), NULL, 0u, syms, sizeof(syms), strs, pos,
+        NULL, 0u, mapbase, vb, tx_sz, load1, load1_s, span,
+        test_metaphor_got_range_cb, NULL, 0, got, unm, 8u, &unm_cnt);
+    assert(found == 4u && got[OPTI_DYNHOOK_AGC_DCB_FLIP] == k_roffs[1]);
+    assert(unm_cnt == 1u && unm[0].got_va == k_roffs[4]);
+    memset(&rej, 0, sizeof(rej));
+    rej.calls = 0u;
+    memset(got, 0, sizeof(got));
+    memset(unm, 0, sizeof(unm));
+    found = opti_ps5_scan_dynsec_nids_checked(
+        pltrela, sizeof(pltrela), NULL, 0u, syms, sizeof(syms), strs, pos,
+        NULL, 0u, mapbase, vb, tx_sz, load1, load1_s, span,
+        test_got_valid_cb, &rej, 1, got, unm, 8u, &unm_cnt);
+    assert(found == 4u && got[OPTI_DYNHOOK_AGC_DCB_FLIP] == k_roffs[1]);
+    assert(unm_cnt == 1u && unm[0].got_va == k_roffs[4]);
+    assert(rej.calls > 0u);
+    /* Protection-read error on the primary must never select the fallback,
+     * even when scope is allowed and the alternate range would validate. */
+    memset(got, 0, sizeof(got));
+    memset(unm, 0, sizeof(unm));
+    found = opti_ps5_scan_dynsec_nids_checked(
+        pltrela, sizeof(pltrela), NULL, 0u, syms, sizeof(syms), strs, pos,
+        NULL, 0u, mapbase, vb, tx_sz, load1, load1_s, span,
+        test_metaphor_got_error_cb, NULL, 1, got, unm, 8u, &unm_cnt);
+    assert(found == 4u && got[OPTI_DYNHOOK_AGC_DCB_FLIP] == k_roffs[1]);
+    assert(unm_cnt == 1u && unm[0].got_va == k_roffs[4]);
+    /* The alternate candidate is also never selected on a protection-read error. */
+    memset(got, 0, sizeof(got));
+    memset(unm, 0, sizeof(unm));
+    found = opti_ps5_scan_dynsec_nids_checked(
+        pltrela, sizeof(pltrela), NULL, 0u, syms, sizeof(syms), strs, pos,
+        NULL, 0u, mapbase, vb, tx_sz, load1, load1_s, span,
+        test_metaphor_alt_error_cb, NULL, 1, got, unm, 8u, &unm_cnt);
+    assert(found == 4u && got[OPTI_DYNHOOK_AGC_DCB_FLIP] == k_roffs[1]);
+    assert(unm_cnt == 1u && unm[0].got_va == k_roffs[4]);
+
+    /* Same validation-backed fallback for libkernel DMEM GOT lookup/scan under
+     * the identical layout. Offsets are synthetic; no console address is
+     * assumed and both candidates must pass the supplied validity check. */
+    {
+        uint8_t  dsyms[5u * 24u];
+        uint8_t  drela[4u * 24u];
+        char     dstrs[256];
+        static const char *const dnid[4] = {
+            "pO96TwzOm5E", "C0f7TJcbfac", "rTXw65xmLIA", "B+vc2AO2Zrc"
+        };
+        size_t   dpos = 1u;
+        uint64_t off0 = UINT64_C(0x2567800);
+        memset(dsyms, 0, sizeof(dsyms));
+        memset(drela, 0, sizeof(drela));
+        memset(dstrs, 0, sizeof(dstrs));
+        for (i = 0u; i < 4u; ++i) {
+            char     ent[48];
+            uint32_t stn = (uint32_t)dpos;
+            int      n = snprintf(ent, sizeof(ent), "%s#A#A", dnid[i]);
+            uint64_t r_info = ((uint64_t)(i + 1u) << 32) | 7u;
+            uint64_t r_off = off0 + (uint64_t)i * 8u;
+            assert(n > 0 && dpos + (size_t)n + 1u < sizeof(dstrs));
+            memcpy(dstrs + dpos, ent, (size_t)n + 1u);
+            dpos += (size_t)n + 1u;
+            memcpy(dsyms + (size_t)(i + 1u) * 24u, &stn, 4u);
+            memcpy(drela + (size_t)i * 24u, &r_off, 8u);
+            memcpy(drela + (size_t)i * 24u + 8u, &r_info, 8u);
+        }
+        assert(opti_ps5_find_got_by_nid(
+                   drela, sizeof(drela), dsyms, sizeof(dsyms), dstrs, dpos, dnid[0],
+                   mapbase, vb, tx_sz, load1, load1_s, span) == off0);
+        assert(opti_ps5_find_got_by_nid_checked(
+                   drela, sizeof(drela), NULL, 0u, dsyms, sizeof(dsyms), dstrs, dpos, dnid[0],
+                   mapbase, vb, tx_sz, load1, load1_s, span,
+                   test_metaphor_got_range_cb, NULL, 1) == mapbase + off0);
+        /* Foreign game/scope denial keeps the legacy behavior: no fallback. */
+        assert(opti_ps5_find_got_by_nid_checked(
+                   drela, sizeof(drela), NULL, 0u, dsyms, sizeof(dsyms), dstrs, dpos, dnid[0],
+                   mapbase, vb, tx_sz, load1, load1_s, span,
+                   test_metaphor_got_range_cb, NULL, 0) == 0u);
+        /* Protection-read error never chooses the alternative candidate. */
+        assert(opti_ps5_find_got_by_nid_checked(
+                   drela, sizeof(drela), NULL, 0u, dsyms, sizeof(dsyms), dstrs, dpos, dnid[0],
+                   mapbase, vb, tx_sz, load1, load1_s, span,
+                   test_metaphor_got_error_cb, NULL, 1) == 0u);
+        assert(opti_ps5_find_got_by_nid_checked(
+                   drela, sizeof(drela), NULL, 0u, dsyms, sizeof(dsyms), dstrs, dpos, dnid[0],
+                   mapbase, vb, tx_sz, load1, load1_s, span,
+                   test_metaphor_alt_error_cb, NULL, 1) == 0u);
+        memset(&rej, 0, sizeof(rej));
+        assert(opti_ps5_find_got_by_nid_checked(
+                   drela, sizeof(drela), NULL, 0u, dsyms, sizeof(dsyms), dstrs, dpos, dnid[0],
+                   mapbase, vb, tx_sz, load1, load1_s, span,
+                   test_got_valid_cb, &rej, 1) == 0u);
+        memset(dmem, 0, sizeof(dmem));
+        memset(sib, 0, sizeof(sib));
+        assert(opti_ps5_scan_dmem_nids_checked(
+                   drela, sizeof(drela), dsyms, sizeof(dsyms), dstrs, dpos,
+                   mapbase, vb, tx_sz, load1, load1_s, span,
+                   test_metaphor_got_range_cb, NULL, 1, dmem, sib) == 4u);
+        for (i = 0u; i < 4u; ++i) {
+            assert(dmem[i] == mapbase + off0 + (uint64_t)i * 8u);
+        }
+        memset(dmem, 0, sizeof(dmem));
+        assert(opti_ps5_scan_dmem_nids_checked(
+                   drela, sizeof(drela), dsyms, sizeof(dsyms), dstrs, dpos,
+                   mapbase, vb, tx_sz, load1, load1_s, span,
+                   test_metaphor_got_range_cb, NULL, 0, dmem, sib) == 0u);
+        assert(dmem[0] == 0u && dmem[3] == 0u);
+        memset(dmem, 0, sizeof(dmem));
+        assert(opti_ps5_scan_dmem_nids_checked(
+                   drela, sizeof(drela), dsyms, sizeof(dsyms), dstrs, dpos,
+                   mapbase, vb, tx_sz, load1, load1_s, span,
+                   test_metaphor_got_error_cb, NULL, 1, dmem, sib) == 0u);
+        assert(dmem[0] == 0u && dmem[3] == 0u);
+        memset(dmem, 0, sizeof(dmem));
+        assert(opti_ps5_scan_dmem_nids_checked(
+                   drela, sizeof(drela), dsyms, sizeof(dsyms), dstrs, dpos,
+                   mapbase, vb, tx_sz, load1, load1_s, span,
+                   test_metaphor_alt_error_cb, NULL, 1, dmem, sib) == 0u);
+        assert(dmem[0] == 0u && dmem[3] == 0u);
+        memset(dmem, 0, sizeof(dmem));
+        assert(opti_ps5_scan_dmem_nids(
+                   drela, sizeof(drela), dsyms, sizeof(dsyms), dstrs, dpos,
+                   mapbase, vb, tx_sz, load1, load1_s, span, dmem, NULL) == 4u);
+        for (i = 0u; i < 4u; ++i) {
+            assert(dmem[i] == off0 + (uint64_t)i * 8u);
+        }
+        memset(dmem, 0, sizeof(dmem));
+        memset(&rej, 0, sizeof(rej));
+        assert(opti_ps5_scan_dmem_nids_checked(
+                   drela, sizeof(drela), dsyms, sizeof(dsyms), dstrs, dpos,
+                   mapbase, vb, tx_sz, load1, load1_s, span,
+                   test_got_valid_cb, &rej, 1, dmem, NULL) == 0u);
+        assert(dmem[0] == 0u && dmem[3] == 0u);
+    }
+
+    /* Bounded fallback must never move a rejected primary candidate into
+     * executable .text: FW13 direct candidate 0x91e018 is below the 4 MiB
+     * RELRO prefix, so even a permissive callback cannot admit it. */
+    {
+        const uint64_t fw_map = UINT64_C(0x400000);
+        const uint64_t fw_span = UINT64_C(0xE7C8000);
+        const uint64_t fw_tx = UINT64_C(0x9AA8000);
+        const uint64_t fw_db = UINT64_C(0xA2CC000);
+        const uint64_t fw_dsz = UINT64_C(0x48FC000);
+        const uint64_t fw_off = UINT64_C(0x51E018);
+        const uint64_t fw_primary = fw_db + fw_off; /* 0xA7EA018 */
+        uint8_t  fsyms[2u * 24u];
+        uint8_t  frela[24u];
+        char     fstrs[64];
+        const uint32_t stn = 1u;
+        const uint64_t rinfo = (UINT64_C(1) << 32) | 7u;
+        memset(fsyms, 0, sizeof(fsyms));
+        memset(frela, 0, sizeof(frela));
+        memset(fstrs, 0, sizeof(fstrs));
+        memcpy(fstrs + 1u, "L-Q3LEjIbgA#A#A", sizeof("L-Q3LEjIbgA#A#A"));
+        memcpy(fsyms + 24u, &stn, sizeof(stn));
+        memcpy(frela + 0u, &fw_off, 8u);
+        memcpy(frela + 8u, &rinfo, 8u);
+        assert(opti_ps5_relocate_pltgot_vaddr(fw_off, fw_map, fw_map, fw_tx,
+                                              fw_db, fw_dsz, fw_span) == fw_primary);
+        memset(&fw13, 0, sizeof(fw13));
+        fw13.accept = 1;
+        fw13.reject_va = fw_primary;
+        assert(opti_ps5_find_got_by_nid_checked(
+                   frela, sizeof(frela), NULL, 0u, fsyms, sizeof(fsyms), fstrs, sizeof(fstrs),
+                   "L-Q3LEjIbgA", fw_map, fw_map, fw_tx, fw_db, fw_dsz, fw_span,
+                   test_got_valid_cb, &fw13, 1) == 0u);
+        assert(fw13.calls == 1u);
+    }
 }
 
 static uint32_t g_stall_release_pkt[8];
@@ -7757,6 +8046,794 @@ static OPTI_TEST_NOINLINE void test_hfw_keep_running_lsfg_upscaler_budget(void) 
     assert(opti_gpu_pipeline_shutdown_checked(&pipe));
 }
 
+static OPTI_TEST_NOINLINE void test_hfw03_boot_watch_and_zero_frame_classifier(void) {
+    OptiRuntimeTelemetry tel;
+    char                 dir[256];
+    char                 marker[400];
+
+    /* HFW03 must arm the rollback watch after a successful module injection
+     * only when its cut is actually active; other dieted titles/GY unchanged. */
+    assert(opti_early_diet_boot_watch_should_arm_after_inject(1, 1, 192u, 0) == 1);
+    assert(opti_early_diet_boot_watch_should_arm_after_inject(1, 1, 0u, 0) == 0);
+    assert(opti_early_diet_boot_watch_should_arm_after_inject(1, 0, 0u, 0) == 1);
+    assert(opti_early_diet_boot_watch_should_arm_after_inject(0, 0, 0u, 1) == 1);
+    assert(opti_early_diet_boot_watch_should_arm_after_inject(0, 0, 0u, 0) == 0);
+    assert(opti_early_diet_boot_watch_should_arm_after_inject(0, 1, 192u, 0) == 0);
+
+    /* Active HFW03 cut + injected module + zero frames + early exit must roll
+     * back even when the startup config is OFF/OFF. */
+    assert(opti_early_diet_teardown_is_boot_crash_ex(
+               1, 1u, 0, 1000u, 5000u, 0u,
+               (uint32_t)OPTI_UPSCALER_OFF, (uint32_t)OPTI_FG_OFF, NULL, 1) == 1);
+    /* Same OFF/OFF zero-frame shape without an active cut keeps the existing
+     * pure-passthrough behavior for other titles. */
+    assert(opti_early_diet_teardown_is_boot_crash_ex(
+               1, 1u, 0, 1000u, 5000u, 0u,
+               (uint32_t)OPTI_UPSCALER_OFF, (uint32_t)OPTI_FG_OFF, NULL, 0) == 0);
+    assert(opti_early_diet_teardown_is_boot_crash(
+               1, 1u, 0, 1000u, 5000u, 0u,
+               (uint32_t)OPTI_UPSCALER_OFF, (uint32_t)OPTI_FG_OFF, NULL) == 0);
+
+    /* Clean module heartbeat close remains non-crash even with an active cut. */
+    assert(opti_early_diet_teardown_is_boot_crash_ex(
+               1, 1u, 0, 1000u, 10000u, 9500u,
+               (uint32_t)OPTI_UPSCALER_OFF, (uint32_t)OPTI_FG_OFF, NULL, 1) == 0);
+    /* A game that actually ran past the 20 s boot window with healthy
+     * heartbeat is not a boot crash. */
+    assert(opti_early_diet_teardown_is_boot_crash_ex(
+               1, 1u, 0, 1000u, 25000u, 22000u,
+               (uint32_t)OPTI_UPSCALER_OFF, (uint32_t)OPTI_FG_OFF, NULL, 1) == 0);
+    /* Frozen CE-108255-1 heartbeat inside the window is still a boot crash
+     * for OFF/OFF with an active cut. */
+    assert(opti_early_diet_teardown_is_boot_crash_ex(
+               1, 1u, 0, 1000u, 45000u, 4000u,
+               (uint32_t)OPTI_UPSCALER_OFF, (uint32_t)OPTI_FG_OFF, NULL, 1) == 1);
+    /* Existing FSR/FSR3 active path still classifies the same early failure. */
+    assert(opti_early_diet_teardown_is_boot_crash_ex(
+               1, 1u, 0, 1000u, 5000u, 0u,
+               (uint32_t)OPTI_UPSCALER_FSR31, (uint32_t)OPTI_FG_FSR3, NULL, 1) == 1);
+    /* Explicit saw-frames flag always suppresses rollback. */
+    assert(opti_early_diet_teardown_is_boot_crash_ex(
+               1, 1u, 1, 1000u, 5000u, 0u,
+               (uint32_t)OPTI_UPSCALER_OFF, (uint32_t)OPTI_FG_OFF, NULL, 1) == 0);
+
+    /* Safe standby and processed/real frames remain non-crash exemptions. */
+    memset(&tel, 0, sizeof(tel));
+    tel.dmem_free_known = 1u;
+    tel.dmem_free_bytes = UINT64_C(64) << 20;
+    assert(opti_early_diet_teardown_is_boot_crash_ex(
+               1, 1u, 0, 1000u, 5000u, 0u,
+               (uint32_t)OPTI_UPSCALER_OFF, (uint32_t)OPTI_FG_OFF, &tel, 1) == 0);
+    memset(&tel, 0, sizeof(tel));
+    snprintf(tel.fg_pacer_detail, sizeof(tel.fg_pacer_detail),
+             "standby (low DMEM, restart game)");
+    assert(opti_early_diet_teardown_is_boot_crash_ex(
+               1, 1u, 0, 1000u, 5000u, 0u,
+               (uint32_t)OPTI_UPSCALER_OFF, (uint32_t)OPTI_FG_OFF, &tel, 1) == 0);
+    memset(&tel, 0, sizeof(tel));
+    tel.gpu.frames_processed = 1u;
+    assert(opti_early_diet_teardown_is_boot_crash_ex(
+               1, 1u, 0, 1000u, 5000u, 0u,
+               (uint32_t)OPTI_UPSCALER_OFF, (uint32_t)OPTI_FG_OFF, &tel, 1) == 0);
+    memset(&tel, 0, sizeof(tel));
+    tel.fg_flips_presented = 1u;
+    assert(opti_early_diet_teardown_is_boot_crash_ex(
+               1, 1u, 0, 1000u, 5000u, 0u,
+               (uint32_t)OPTI_UPSCALER_OFF, (uint32_t)OPTI_FG_OFF, &tel, 1) == 0);
+    memset(&tel, 0, sizeof(tel));
+    tel.real_dispatches = 1u;
+    assert(opti_early_diet_teardown_is_boot_crash_ex(
+               1, 1u, 0, 1000u, 5000u, 0u,
+               (uint32_t)OPTI_UPSCALER_OFF, (uint32_t)OPTI_FG_OFF, &tel, 1) == 0);
+
+    /* HFW03 marker stepdown is the persisted rollback consumed by teardown. */
+    snprintf(dir, sizeof(dir), "/tmp/prism5_hfw03_watch_%d", (int)getpid());
+    snprintf(marker, sizeof(marker), "%s/tight_dmem/PPSA17905.hfw03", dir);
+    (void)unlink(marker);
+    assert(opti_hfw03_cut_mib(dir) == OPTI_HFW03_CUT_MIB);
+    assert(opti_hfw03_step_down(dir, OPTI_HFW03_CUT_MIB, 0) == -1);
+    assert(opti_hfw03_cut_mib(dir) == OPTI_HFW03_CUT_MIB);
+    assert(opti_hfw03_step_down(dir, OPTI_HFW03_CUT_MIB, 1) == 0);
+    assert(opti_hfw03_cut_mib(dir) == 0u);
+    (void)unlink(marker);
+    {
+        char tdir[320];
+        snprintf(tdir, sizeof(tdir), "%s/tight_dmem", dir);
+        (void)rmdir(tdir);
+        (void)rmdir(dir);
+    }
+}
+
+static OPTI_TEST_NOINLINE void test_hfw03_nodiet_selection_and_marker_preserved(void) {
+    char  dir[256];
+    char  tight[320];
+    char  nodiet[400];
+    char  own[400];
+    FILE *f;
+
+    snprintf(dir, sizeof(dir), "/tmp/prism5_hfw03_nodiet_%d", (int)getpid());
+    snprintf(tight, sizeof(tight), "%s/tight_dmem", dir);
+    snprintf(nodiet, sizeof(nodiet), "%s/PPSA17905.nodiet", tight);
+    snprintf(own, sizeof(own), "%s/PPSA17905.hfw03", tight);
+    assert(opti_core_mkdir_p(tight) == 0);
+    (void)unlink(nodiet);
+    (void)unlink(own);
+
+    /* Authoritative v2 .nodiet suppresses both the early and deferred shared
+     * HFW03 selection, and the marker file must remain untouched/active. */
+    f = fopen(nodiet, "wb");
+    assert(f != NULL);
+    (void)fprintf(f, "policy_ver=2\nreason=boot_crash_before_flip\n");
+    assert(fclose(f) == 0);
+    assert(opti_title_has_early_diet_nodiet(dir, "PPSA17905") == 1);
+    assert(opti_hfw03_cut_mib(dir) == OPTI_HFW03_CUT_MIB); /* own marker default */
+    assert(opti_hfw03_selected_cut_mib(dir, "PPSA17905",
+                                        (uint32_t)OPTI_MEM_DIET_AUTO, 0, 1) == 0u);
+    assert(opti_hfw03_selected_cut_mib(dir, "PPSA17905",
+                                        (uint32_t)OPTI_MEM_DIET_ON, 0, 1) == 0u);
+    assert(opti_hfw03_selected_cut_mib(dir, "PPSA17905",
+                                        (uint32_t)OPTI_MEM_DIET_AUTO, 1, 1) == 0u);
+    assert(opti_hfw03_selected_cut_mib(dir, "PPSA17905",
+                                        (uint32_t)OPTI_MEM_DIET_AUTO, 0, 0) == 0u);
+    assert(opti_title_has_early_diet_nodiet(dir, "PPSA17905") == 1);
+    assert(opti_title_should_arm_auto_early_diet(dir, "PPSA17905") == 0);
+
+    /* Without .nodiet, the shared selector keeps exact existing config gates. */
+    assert(unlink(nodiet) == 0);
+    assert(opti_hfw03_selected_cut_mib(dir, "PPSA17905",
+                                        (uint32_t)OPTI_MEM_DIET_AUTO, 0, 1) == 192u);
+    assert(opti_hfw03_selected_cut_mib(dir, "PPSA17905",
+                                        (uint32_t)OPTI_MEM_DIET_ON, 0, 1) == 192u);
+    assert(opti_hfw03_selected_cut_mib(dir, "PPSA17905",
+                                        (uint32_t)OPTI_MEM_DIET_OFF, 0, 1) == 0u);
+    assert(opti_hfw03_selected_cut_mib(dir, "PPSA17905",
+                                        (uint32_t)OPTI_MEM_DIET_AUTO, 1, 1) == 0u);
+    assert(opti_hfw03_selected_cut_mib(dir, "PPSA17905",
+                                        (uint32_t)OPTI_MEM_DIET_AUTO, 0, 0) == 0u);
+    assert(opti_hfw03_selected_cut_mib(NULL, "PPSA17905",
+                                        (uint32_t)OPTI_MEM_DIET_AUTO, 0, 1) == 0u);
+
+    /* Own HFW03 marker next_mib=0 remains a zero cut; next_mib=192 restores it. */
+    f = fopen(own, "wb");
+    assert(f != NULL);
+    (void)fprintf(f, "next_mib=0\n");
+    assert(fclose(f) == 0);
+    assert(opti_hfw03_selected_cut_mib(dir, "PPSA17905",
+                                        (uint32_t)OPTI_MEM_DIET_AUTO, 0, 1) == 0u);
+    f = fopen(own, "wb");
+    assert(f != NULL);
+    (void)fprintf(f, "next_mib=192\n");
+    assert(fclose(f) == 0);
+    assert(opti_hfw03_selected_cut_mib(dir, "PPSA17905",
+                                        (uint32_t)OPTI_MEM_DIET_AUTO, 0, 1) == 192u);
+    assert(unlink(own) == 0);
+
+    /* Legacy unversioned .nodiet has expired and must not suppress HFW03. */
+    f = fopen(nodiet, "wb");
+    assert(f != NULL);
+    (void)fprintf(f, "reason=boot_crash_before_flip\n");
+    assert(fclose(f) == 0);
+    assert(opti_title_has_early_diet_nodiet(dir, "PPSA17905") == 0);
+    assert(opti_hfw03_selected_cut_mib(dir, "PPSA17905",
+                                        (uint32_t)OPTI_MEM_DIET_AUTO, 0, 1) == 192u);
+
+    (void)unlink(nodiet);
+    (void)rmdir(tight);
+    (void)rmdir(dir);
+}
+
+static void write_param_identity_fixture(const char *path,
+                                         const char *title_name,
+                                         const char *version) {
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    (void)fprintf(f,
+                  "{\"contentVersion\":\"%s\","
+                  "\"localizedParameters\":{\"en-US\":{\"titleName\":\"%s\"}}}",
+                  version, title_name);
+    assert(fclose(f) == 0);
+}
+
+static OPTI_TEST_NOINLINE void test_param_identity_cache_per_attach(void) {
+    char                   root[256];
+    char                   gy_dir[320];
+    char                   gy_path[400];
+    char                   hfw_dir[320];
+    char                   hfw_path[400];
+    OptiParamIdentityCache id;
+    OptiParamIdentityCache fresh;
+    OptiCompatRule         compat;
+    const char            *ver;
+
+    snprintf(root, sizeof(root), "/tmp/prism5_param_cache_%d", (int)getpid());
+    snprintf(gy_dir, sizeof(gy_dir), "%s/user/app/PPSA26344/sce_sys", root);
+    snprintf(gy_path, sizeof(gy_path), "%s/param.json", gy_dir);
+    snprintf(hfw_dir, sizeof(hfw_dir), "%s/user/app/PPSA17905/sce_sys", root);
+    snprintf(hfw_path, sizeof(hfw_path), "%s/param.json", hfw_dir);
+    assert(opti_core_mkdir_p(gy_dir) == 0);
+    assert(opti_core_mkdir_p(hfw_dir) == 0);
+    write_param_identity_fixture(gy_path, "Ghost of Yotei", "02.002.000");
+    write_param_identity_fixture(hfw_path, "Horizon Forbidden West", "01.030.000");
+
+    /* GY first read success -> verified identity survives a later failed read. */
+    opti_param_identity_reset(&id);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA26344") == 1);
+    assert(id.known && strcmp(id.name, "Ghost of Yotei") == 0);
+    assert(strcmp(id.version, "02.002.000") == 0);
+    assert(strstr(id.path, "PPSA26344") != NULL);
+    ver = opti_param_identity_version(&id);
+    assert(opti_gy04_scope("PPSA26344", ver, (uint32_t)OPTI_CONSOLE_BASE) == 1);
+    assert(opti_gy_exact_scope("PPSA26344", ver, (uint32_t)OPTI_CONSOLE_BASE) == 1);
+    assert(unlink(gy_path) == 0);
+    opti_param_identity_reset(&fresh);
+    assert(opti_param_identity_read_cached_in_root(&fresh, root, "PPSA26344") == 0);
+    assert(!fresh.known && fresh.version[0] == '\0');
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA26344") == 1);
+    assert(id.known && strcmp(id.name, "Ghost of Yotei") == 0);
+    assert(strcmp(id.version, "02.002.000") == 0);
+    assert(strstr(id.path, "PPSA26344") != NULL);
+    assert(opti_gy_exact_scope("PPSA26344", opti_param_identity_version(&id),
+                              (uint32_t)OPTI_CONSOLE_BASE) == 1);
+    /* Reset on game change clears identity fail-closed. */
+    opti_param_identity_reset(&id);
+    assert(!id.known && id.name[0] == '\0' && id.version[0] == '\0' && id.path[0] == '\0');
+    assert(opti_gy04_scope("PPSA26344", opti_param_identity_version(&id),
+                           (uint32_t)OPTI_CONSOLE_BASE) == -1);
+
+    /* A successful read without a version never invents identity; a later
+     * successful read may fill the still-empty version field. */
+    opti_param_identity_reset(&id);
+    assert(opti_param_identity_merge(&id, 1, "Name Only", NULL, "/p") == 1);
+    assert(id.known && strcmp(id.name, "Name Only") == 0 && id.version[0] == '\0');
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                  opti_param_identity_version(&id)) == 0);
+    assert(opti_param_identity_merge(&id, 0, "Bad", "01.030.000", "/bad") == 1);
+    assert(id.version[0] == '\0');
+    assert(opti_param_identity_merge(&id, 1, "Name Only", "01.030.000", "/p") == 1);
+    assert(strcmp(id.version, "01.030.000") == 0);
+    /* First verified version/name/path are authoritative for this attach. */
+    assert(opti_param_identity_merge(&id, 1, "Changed Name", "01.030.001", "/other") == 1);
+    assert(strcmp(id.name, "Name Only") == 0);
+    assert(strcmp(id.version, "01.030.000") == 0);
+    assert(strcmp(id.path, "/p") == 0);
+    assert(opti_param_identity_merge(&id, 0, NULL, NULL, NULL) == 1);
+    assert(strcmp(id.version, "01.030.000") == 0);
+
+    /* HFW first read success -> later failed read keeps exact gate/compat input. */
+    opti_param_identity_reset(&id);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 1);
+    ver = opti_param_identity_version(&id);
+    assert(id.known && strcmp(id.name, "Horizon Forbidden West") == 0);
+    assert(strcmp(ver, "01.030.000") == 0);
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905", ver) == 1);
+    assert(opti_hfw12_data_base(1, OPTI_HFW12_BASE, UINT64_C(0x39C4000)) == OPTI_HFW12_DATA);
+    assert(opti_compat_resolve(NULL, "PPSA17905", ver, (uint32_t)OPTI_CONSOLE_BASE,
+                               "Auto", &compat) == 0);
+    assert(unlink(hfw_path) == 0);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 1);
+    assert(strcmp(opti_param_identity_version(&id), "01.030.000") == 0);
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                  opti_param_identity_version(&id)) == 1);
+    assert(opti_compat_resolve(NULL, "PPSA17905", opti_param_identity_version(&id),
+                               (uint32_t)OPTI_CONSOLE_BASE, "Auto", &compat) == 0);
+
+    /* First read failure is fail-closed; second successful read recovers. */
+    opti_param_identity_reset(&id);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 0);
+    assert(!id.known && opti_param_identity_version(&id)[0] == '\0');
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                  opti_param_identity_version(&id)) == 0);
+    write_param_identity_fixture(hfw_path, "Horizon Forbidden West", "01.030.000");
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 1);
+    assert(id.known && strcmp(opti_param_identity_version(&id), "01.030.000") == 0);
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                  opti_param_identity_version(&id)) == 1);
+
+    /* Both reads fail: no version is assigned; GTA/GY/HFW fail closed. */
+    assert(unlink(hfw_path) == 0);
+    opti_param_identity_reset(&id);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA26344") == 0);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 0);
+    assert(!id.known && id.version[0] == '\0');
+    assert(opti_gta_1003_generic_diet_blocked("PPSA38500", id.version));
+    assert(opti_profile_unverified_gta_1003("PPSA38500", id.version, "gta-vi"));
+    assert(opti_gy04_scope("PPSA26344", opti_param_identity_version(&id),
+                           (uint32_t)OPTI_CONSOLE_BASE) == -1);
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                  opti_param_identity_version(&id)) == 0);
+
+    /* Game change reset: GY identity cannot leak into a following HFW launch. */
+    write_param_identity_fixture(gy_path, "Ghost of Yotei", "02.002.000");
+    write_param_identity_fixture(hfw_path, "Horizon Forbidden West", "01.030.000");
+    opti_param_identity_reset(&id);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA26344") == 1);
+    assert(strcmp(opti_param_identity_version(&id), "02.002.000") == 0);
+    opti_param_identity_reset(&id);
+    assert(!id.known);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 1);
+    assert(strcmp(opti_param_identity_version(&id), "01.030.000") == 0);
+    assert(strcmp(id.name, "Horizon Forbidden West") == 0);
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                  opti_param_identity_version(&id)) == 1);
+    assert(opti_gy_exact_scope("PPSA26344", opti_param_identity_version(&id),
+                               (uint32_t)OPTI_CONSOLE_BASE) == 0);
+
+    (void)unlink(gy_path);
+    (void)unlink(hfw_path);
+    (void)rmdir(gy_dir);
+    (void)rmdir(hfw_dir);
+    {
+        char d[320];
+        snprintf(d, sizeof(d), "%s/user/app/PPSA26344", root); (void)rmdir(d);
+        snprintf(d, sizeof(d), "%s/user/app/PPSA17905", root); (void)rmdir(d);
+        snprintf(d, sizeof(d), "%s/user/app", root); (void)rmdir(d);
+        snprintf(d, sizeof(d), "%s/user", root); (void)rmdir(d);
+        (void)rmdir(root);
+    }
+}
+
+static OPTI_TEST_NOINLINE void test_hfw_unknown_identity_startup_decisions(void) {
+    char                   root[256];
+    char                   hfw_dir[360];
+    char                   hfw_path[460];
+    char                   gy_dir[360];
+    char                   gy_path[460];
+    char                   data_dir[320];
+    char                   tight[400];
+    char                   flag[460];
+    char                   nodiet[460];
+    char                   own[460];
+    OptiParamIdentityCache id;
+    const char            *ver;
+    int                    hfw_target;
+    FILE                  *f;
+
+    snprintf(root, sizeof(root), "/tmp/prism5_hfw_startup_%d", (int)getpid());
+    snprintf(hfw_dir, sizeof(hfw_dir), "%s/user/app/PPSA17905/sce_sys", root);
+    snprintf(hfw_path, sizeof(hfw_path), "%s/param.json", hfw_dir);
+    snprintf(gy_dir, sizeof(gy_dir), "%s/user/app/PPSA26344/sce_sys", root);
+    snprintf(gy_path, sizeof(gy_path), "%s/param.json", gy_dir);
+    snprintf(data_dir, sizeof(data_dir), "%s/data", root);
+    snprintf(tight, sizeof(tight), "%s/tight_dmem", data_dir);
+    snprintf(flag, sizeof(flag), "%s/PPSA17905.flag", tight);
+    snprintf(nodiet, sizeof(nodiet), "%s/PPSA17905.nodiet", tight);
+    snprintf(own, sizeof(own), "%s/PPSA17905.hfw03", tight);
+    assert(opti_core_mkdir_p(hfw_dir) == 0);
+    assert(opti_core_mkdir_p(gy_dir) == 0);
+    assert(opti_core_mkdir_p(tight) == 0);
+    (void)unlink(hfw_path);
+    (void)unlink(gy_path);
+    (void)unlink(flag);
+    (void)unlink(nodiet);
+    (void)unlink(own);
+
+    /* ON fail -> success: unknown identity withholds the generic early and
+     * deferred diet decisions; the later 01.030.000 read routes startup to
+     * the dedicated HFW03 cut instead of leaving a hidden generic hook. */
+    opti_param_identity_reset(&id);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 0);
+    ver = opti_param_identity_version(&id);
+    assert(ver[0] == '\0');
+    hfw_target = opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE,
+                                        "PPSA17905", ver);
+    assert(hfw_target == 0);
+    assert(opti_hfw_identity_unknown_base((uint32_t)OPTI_CONSOLE_BASE,
+                                          "PPSA17905", ver) == 1);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_ON,
+                                           0, 0) == 0);
+    assert(opti_tight_dmem_automation_allowed((uint32_t)OPTI_CONSOLE_BASE,
+                                              "PPSA17905", ver) == 0);
+    assert(opti_early_diet_boot_watch_should_arm_after_inject(
+               0, hfw_target, 0u, 0) == 0);
+    write_param_identity_fixture(hfw_path, "Horizon Forbidden West", "01.030.000");
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 1);
+    ver = opti_param_identity_version(&id);
+    assert(strcmp(ver, "01.030.000") == 0);
+    hfw_target = opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE,
+                                        "PPSA17905", ver);
+    assert(hfw_target == 1);
+    assert(opti_hfw_identity_unknown_base((uint32_t)OPTI_CONSOLE_BASE,
+                                          "PPSA17905", ver) == 0);
+    assert(opti_tight_dmem_automation_allowed((uint32_t)OPTI_CONSOLE_BASE,
+                                              "PPSA17905", ver) == 1);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_ON,
+                                           0, 0) == 0);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_AUTO,
+                                           1, 0) == 0);
+    assert(opti_hfw03_selected_cut_mib(data_dir, "PPSA17905",
+                                       (uint32_t)OPTI_MEM_DIET_ON, 0, 1) == 192u);
+    assert(opti_early_diet_boot_watch_should_arm_after_inject(
+               1, hfw_target, 192u, 0) == 1);
+    /* The old mixed state (generic hooked, target recognized, HFW03 cut 0)
+     * must not be treated as an armed rollback or visible diet. */
+    assert(opti_early_diet_boot_watch_should_arm_after_inject(
+               1, hfw_target, 0u, 0) == 0);
+
+    /* AUTO + tight-DMEM flag: the persisted flag authorizes generic AUTO for
+     * normal titles, but an unknown HFW Base identity still withholds both
+     * early and deferred generic decisions until identification. */
+    (void)unlink(hfw_path);
+    f = fopen(flag, "wb");
+    assert(f != NULL);
+    (void)fprintf(f, "free_mib=27\ncut_mib=768\nmax_cut_mib=768\n");
+    assert(fclose(f) == 0);
+    assert(opti_title_should_arm_auto_early_diet(data_dir, "PPSA17905") == 1);
+    assert(opti_title_early_diet_cut_bytes(data_dir, "PPSA17905") ==
+           (UINT64_C(768) << 20));
+    opti_param_identity_reset(&id);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 0);
+    ver = opti_param_identity_version(&id);
+    assert(ver[0] == '\0');
+    assert(opti_hfw_identity_unknown_base((uint32_t)OPTI_CONSOLE_BASE,
+                                          "PPSA17905", ver) == 1);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_AUTO,
+                                           1, 0) == 0);
+    assert(opti_tight_dmem_automation_allowed((uint32_t)OPTI_CONSOLE_BASE,
+                                              "PPSA17905", ver) == 0);
+    write_param_identity_fixture(hfw_path, "Horizon Forbidden West", "01.030.000");
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 1);
+    ver = opti_param_identity_version(&id);
+    assert(strcmp(ver, "01.030.000") == 0);
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE,
+                                  "PPSA17905", ver) == 1);
+    assert(opti_hfw03_selected_cut_mib(data_dir, "PPSA17905",
+                                       (uint32_t)OPTI_MEM_DIET_AUTO, 0, 1) == 192u);
+    assert(opti_title_early_diet_cut_bytes(data_dir, "PPSA17905") ==
+           (UINT64_C(768) << 20)); /* generic marker stays untouched, not selected */
+    assert(opti_early_diet_boot_watch_should_arm_after_inject(
+               1, 1, 192u, 0) == 1);
+
+    /* Both reads fail: ON and AUTO+flag stay withheld, and an authoritative v2
+     * .nodiet marker remains active/untouched. */
+    (void)unlink(hfw_path);
+    opti_param_identity_reset(&id);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 0);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 0);
+    ver = opti_param_identity_version(&id);
+    assert(ver[0] == '\0');
+    assert(opti_hfw_identity_unknown_base((uint32_t)OPTI_CONSOLE_BASE,
+                                          "PPSA17905", ver) == 1);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_ON,
+                                           0, 0) == 0);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_AUTO,
+                                           1, 0) == 0);
+    assert(opti_tight_dmem_automation_allowed((uint32_t)OPTI_CONSOLE_BASE,
+                                              "PPSA17905", ver) == 0);
+    assert(opti_early_diet_boot_watch_should_arm_after_inject(0, 0, 0u, 0) == 0);
+    assert(opti_title_should_arm_auto_early_diet(data_dir, "PPSA17905") == 1);
+    f = fopen(nodiet, "wb");
+    assert(f != NULL);
+    (void)fprintf(f, "policy_ver=2\nreason=boot_crash_before_flip\n");
+    assert(fclose(f) == 0);
+    assert(opti_title_has_early_diet_nodiet(data_dir, "PPSA17905") == 1);
+    assert(opti_title_should_arm_auto_early_diet(data_dir, "PPSA17905") == 0);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_ON,
+                                           0, 1) == 0);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_AUTO,
+                                           1, 1) == 0);
+
+    /* fail -> success with .nodiet: target is identified, but the dedicated
+     * HFW03 selector still returns 0 and the marker stays authoritative. */
+    (void)unlink(hfw_path);
+    opti_param_identity_reset(&id);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 0);
+    ver = opti_param_identity_version(&id);
+    assert(ver[0] == '\0');
+    write_param_identity_fixture(hfw_path, "Horizon Forbidden West", "01.030.000");
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 1);
+    ver = opti_param_identity_version(&id);
+    assert(strcmp(ver, "01.030.000") == 0);
+    hfw_target = opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE,
+                                        "PPSA17905", ver);
+    assert(hfw_target == 1);
+    assert(opti_hfw03_selected_cut_mib(data_dir, "PPSA17905",
+                                       (uint32_t)OPTI_MEM_DIET_ON, 0, 1) == 0u);
+    assert(opti_hfw03_selected_cut_mib(data_dir, "PPSA17905",
+                                       (uint32_t)OPTI_MEM_DIET_AUTO, 0, 1) == 0u);
+    assert(opti_early_diet_boot_watch_should_arm_after_inject(
+               0, hfw_target, 0u, 0) == 0);
+    assert(opti_title_has_early_diet_nodiet(data_dir, "PPSA17905") == 1);
+    assert(unlink(nodiet) == 0);
+
+    /* A successful read with no contentVersion is still unresolved; a later
+     * successful read may fill the version and identify the target. */
+    write_param_identity_fixture(hfw_path, "Horizon Forbidden West", "");
+    opti_param_identity_reset(&id);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 1);
+    ver = opti_param_identity_version(&id);
+    assert(ver[0] == '\0');
+    assert(opti_hfw_identity_unknown_base((uint32_t)OPTI_CONSOLE_BASE,
+                                          "PPSA17905", ver) == 1);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_ON,
+                                           0, 0) == 0);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_AUTO,
+                                           1, 0) == 0);
+    assert(opti_tight_dmem_automation_allowed((uint32_t)OPTI_CONSOLE_BASE,
+                                              "PPSA17905", ver) == 0);
+    write_param_identity_fixture(hfw_path, "Horizon Forbidden West", "01.030.000");
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 1);
+    ver = opti_param_identity_version(&id);
+    assert(strcmp(ver, "01.030.000") == 0);
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE,
+                                  "PPSA17905", ver) == 1);
+    assert(opti_hfw03_selected_cut_mib(data_dir, "PPSA17905",
+                                       (uint32_t)OPTI_MEM_DIET_AUTO, 0, 1) == 192u);
+
+    /* Known non-target HFW revisions, other titles, and PS5 Pro keep the
+     * existing generic ON/AUTO+flag behavior; .nodiet still wins. */
+    write_param_identity_fixture(hfw_path, "Horizon Forbidden West", "01.030.001");
+    opti_param_identity_reset(&id);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA17905") == 1);
+    ver = opti_param_identity_version(&id);
+    assert(strcmp(ver, "01.030.001") == 0);
+    assert(opti_hfw_identity_unknown_base((uint32_t)OPTI_CONSOLE_BASE,
+                                          "PPSA17905", ver) == 0);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_ON,
+                                           0, 0) == 1);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_AUTO,
+                                           1, 0) == 1);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_AUTO,
+                                           0, 0) == 0);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_OFF,
+                                           1, 0) == 0);
+    assert(opti_hfw_identity_unknown_base((uint32_t)OPTI_CONSOLE_PRO,
+                                          "PPSA17905", "") == 0);
+    assert(opti_hfw_identity_unknown_base((uint32_t)OPTI_CONSOLE_PRO,
+                                          "PPSA17905", NULL) == 0);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_PRO, "PPSA17905",
+                                           "", (uint32_t)OPTI_MEM_DIET_ON,
+                                           0, 0) == 1);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_PRO, "PPSA17905",
+                                           "", (uint32_t)OPTI_MEM_DIET_AUTO,
+                                           1, 0) == 1);
+    assert(opti_tight_dmem_automation_allowed((uint32_t)OPTI_CONSOLE_PRO,
+                                              "PPSA17905", "") == 1);
+    assert(opti_hfw_identity_unknown_base((uint32_t)OPTI_CONSOLE_BASE,
+                                          "PPSA26344", "") == 0);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA26344",
+                                           "", (uint32_t)OPTI_MEM_DIET_ON,
+                                           0, 0) == 1);
+    f = fopen(nodiet, "wb");
+    assert(f != NULL);
+    (void)fprintf(f, "policy_ver=2\nreason=boot_crash_before_flip\n");
+    assert(fclose(f) == 0);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905",
+                                           ver, (uint32_t)OPTI_MEM_DIET_ON,
+                                           0, 1) == 0);
+    assert(opti_generic_early_diet_allowed((uint32_t)OPTI_CONSOLE_PRO, "PPSA17905",
+                                           "", (uint32_t)OPTI_MEM_DIET_AUTO,
+                                           1, 1) == 0);
+    assert(opti_title_has_early_diet_nodiet(data_dir, "PPSA17905") == 1);
+    assert(unlink(nodiet) == 0);
+
+    /* GY analogous fail -> recovery: the startup scope resolved from the
+     * failed read is -1 (truthy), which blocks generic early/deferred diet,
+     * GY25 local trial, GY06 hook and GY12 rollback. A later successful read
+     * exposes exact identity to the module, but GY12 remains inactive, so the
+     * module keeps Yotei runtime fail-closed instead of applying stale hooks. */
+    (void)unlink(gy_path);
+    opti_param_identity_reset(&id);
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA26344") == 0);
+    ver = opti_param_identity_version(&id);
+    assert(ver[0] == '\0');
+    {
+        const int startup_scope =
+            opti_gy04_scope("PPSA26344", ver, (uint32_t)OPTI_CONSOLE_BASE);
+        assert(startup_scope == -1);
+        assert(startup_scope != 0 && startup_scope != 1);
+    }
+    write_param_identity_fixture(gy_path, "Ghost of Yotei", "02.002.000");
+    assert(opti_param_identity_read_cached_in_root(&id, root, "PPSA26344") == 1);
+    ver = opti_param_identity_version(&id);
+    assert(strcmp(ver, "02.002.000") == 0);
+    assert(opti_gy04_scope("PPSA26344", ver, (uint32_t)OPTI_CONSOLE_BASE) == 1);
+    assert(opti_gy_exact_scope("PPSA26344", ver, (uint32_t)OPTI_CONSOLE_BASE) == 1);
+    assert(opti_gy04_scope("PPSA26344", "", (uint32_t)OPTI_CONSOLE_BASE) == -1);
+    assert(opti_gy04_scope("PPSA26344", ver, (uint32_t)OPTI_CONSOLE_PRO) == 0);
+    assert(opti_early_diet_boot_watch_should_arm_after_inject(0, 0, 0u, 0) == 0);
+
+    (void)unlink(gy_path);
+    (void)unlink(hfw_path);
+    (void)unlink(flag);
+    (void)unlink(nodiet);
+    (void)unlink(own);
+    (void)rmdir(tight);
+    (void)rmdir(data_dir);
+    (void)rmdir(gy_dir);
+    (void)rmdir(hfw_dir);
+    {
+        char d[320];
+        snprintf(d, sizeof(d), "%s/user/app/PPSA26344", root); (void)rmdir(d);
+        snprintf(d, sizeof(d), "%s/user/app/PPSA17905", root); (void)rmdir(d);
+        snprintf(d, sizeof(d), "%s/user/app", root); (void)rmdir(d);
+        snprintf(d, sizeof(d), "%s/user", root); (void)rmdir(d);
+        (void)rmdir(root);
+    }
+}
+
+static int test_cave_ranges_overlap(uint64_t a_lo, uint64_t a_hi,
+                                    uint64_t b_lo, uint64_t b_hi) {
+    return a_lo < b_hi && b_lo < a_hi;
+}
+
+static OPTI_TEST_NOINLINE void test_gy06_cave_tail_reserve_variants(void) {
+    const uint64_t cave_va  = UINT64_C(0x100000);
+    const size_t   cave_len = 0x3000u;
+    const uint64_t cave_end = cave_va + (uint64_t)cave_len;
+    const uint64_t gy_lo    = cave_end - OPTI_GY06_CAVE_TAIL;
+    const uint64_t gy_hi    = gy_lo + OPTI_GY06_STUB_CAP + sizeof(OptiGy06Journal);
+    uint8_t       *area;
+    uint32_t       ci;
+
+    static const struct {
+        int va_guard, dmem_diet, early_reg, gy06, force120, force_cfg;
+        size_t want;
+    } cases[] = {
+        { 0, 0, 0, 0, 0, 0, 0u },
+        { 0, 0, 0, 0, 1, 0, 768u },
+        { 0, 0, 0, 0, 0, 1, 768u },
+        { 0, 0, 1, 0, 0, 0, 1280u },
+        { 0, 0, 1, 0, 0, 1, 1280u },
+        { 0, 0, 1, 1, 0, 0, 2048u },
+        { 0, 0, 1, 1, 1, 0, 2048u },
+        { 0, 1, 1, 0, 1, 0, 2048u },
+        { 1, 0, 1, 1, 1, 0, 2560u },
+        { 1, 1, 1, 0, 0, 1, 2560u }
+    };
+
+    for (ci = 0u; ci < (uint32_t)(sizeof(cases) / sizeof(cases[0])); ++ci) {
+        const size_t got = opti_cave_tail_reserve_bytes(
+            cases[ci].va_guard, cases[ci].dmem_diet, cases[ci].early_reg,
+            cases[ci].gy06, cases[ci].force120, cases[ci].force_cfg);
+        assert(got == cases[ci].want);
+        if (cases[ci].gy06) {
+            /* GY06 cannot be allowed to fall back to the generic 1280 B slice. */
+            assert(got >= OPTI_GY06_CAVE_TAIL);
+        }
+    }
+    (void)gy_hi;
+
+    area = (uint8_t *)calloc(1u, cave_len);
+    assert(area != NULL);
+    /* Same text-cave payload layout as the audit reproduction: non-pad prefix
+     * plus free stretches that tempt opti_cave_place_slots into the tail. */
+    {
+        size_t i;
+        for (i = 0u; i < cave_len; ++i) {
+            area[i] = (uint8_t)(1u + (i % 251u));
+        }
+    }
+    memset(area + 0u,     0, 288u);
+    memset(area + 1056u,  0, 2144u - 1056u);
+    memset(area + 10176u, 0, cave_len - 10176u);
+
+    for (ci = 0u; ci < (uint32_t)(sizeof(cases) / sizeof(cases[0])); ++ci) {
+        OptiCaveSlot slots[3];
+        const size_t reserve = cases[ci].want;
+        const uint64_t reserved_lo = (cave_end - (uint64_t)reserve) & ~UINT64_C(63);
+        const size_t usable = (reserved_lo > cave_va) ? (size_t)(reserved_lo - cave_va) : 0u;
+        int rc;
+
+        assert(usable >= 0x800u);
+        memset(slots, 0, sizeof(slots));
+        slots[0].name = "prism5_flip_hook";
+        slots[0].len  = 256u;
+        slots[1].name = "prism5_loader_thread";
+        slots[1].len  = 1024u;
+        slots[2].name = "prism5_handoff";
+        slots[2].len  = 768u;
+        rc = opti_cave_place_slots(cave_va, area, usable, NULL, 0u, slots, 3u);
+        if (rc == -1) {
+            uint32_t si;
+            for (si = 0u; si < 3u; ++si) {
+                assert(slots[si].assigned_va >= cave_va);
+                assert(slots[si].assigned_va + slots[si].len <= reserved_lo);
+                if (cases[ci].gy06) {
+                    assert(!test_cave_ranges_overlap(
+                        slots[si].assigned_va, slots[si].assigned_va + slots[si].len,
+                        gy_lo, gy_hi));
+                }
+            }
+        } else {
+            /* Dynamic scanner refused; module_inject falls back to 64B-aligned
+             * sequential slots starting at cave_va and must fit before usable. */
+            const uint64_t a0 = (cave_va + 63u) & ~UINT64_C(63);
+            const uint64_t a1 = (a0 + 256u + 63u) & ~UINT64_C(63);
+            const uint64_t a2 = (a1 + 1024u + 63u) & ~UINT64_C(63);
+            assert(a2 + 768u <= cave_va + (uint64_t)usable);
+            if (cases[ci].gy06) {
+                assert(!test_cave_ranges_overlap(a0, a0 + 256u, gy_lo, gy_hi));
+                assert(!test_cave_ranges_overlap(a1, a1 + 1024u, gy_lo, gy_hi));
+                assert(!test_cave_ranges_overlap(a2, a2 + 768u, gy_lo, gy_hi));
+                assert(gy_lo + (uint64_t)OPTI_GY06_STUB_CAP + sizeof(OptiGy06Journal) <= cave_end);
+            }
+        }
+    }
+    free(area);
+}
+
+static OPTI_TEST_NOINLINE void test_hfw07_descriptor_readability_gate(void) {
+    struct {
+        uint64_t addr;
+        uint32_t words;
+        uint8_t  tail;
+    } desc;
+    uint64_t desc_va;
+    uint64_t parsed_va = 0u;
+    uint32_t parsed_words = 0u;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.addr = UINT64_C(0x800000000);
+    desc.words = 2293u;
+    desc_va = (uint64_t)(uintptr_t)&desc;
+    assert((desc_va & 7u) == 0u);
+
+    /* Full 16-byte readability is required before either word is read. */
+    assert(opti_hfw07_parse_span(desc_va, 0u, &parsed_va, &parsed_words) == 0);
+    assert(opti_hfw07_parse_span(desc_va, 8u, &parsed_va, &parsed_words) == 0);
+    assert(opti_hfw07_parse_span(desc_va, 15u, &parsed_va, &parsed_words) == 0);
+    assert(parsed_va == 0u && parsed_words == 0u);
+    assert(opti_hfw07_parse_span(desc_va, 16u, &parsed_va, &parsed_words) == 1);
+    assert(parsed_va == desc.addr && parsed_words == 2293u);
+    assert(opti_hfw07_parse_span(desc_va, 16u, NULL, &parsed_words) == 0);
+    assert(opti_hfw07_parse_span(desc_va, 16u, &parsed_va, NULL) == 0);
+    assert(opti_hfw07_parse_span(UINT64_C(0x10001), 16u, &parsed_va, &parsed_words) == 0);
+    assert(opti_hfw07_parse_span(UINT64_C(0x100), 16u, &parsed_va, &parsed_words) == 0);
+    desc.addr = UINT64_C(0x800000002);
+    assert(opti_hfw07_parse_span(desc_va, 16u, &parsed_va, &parsed_words) == 0);
+    desc.addr = UINT64_C(0x800000000);
+    desc.words = 0u;
+    assert(opti_hfw07_parse_span(desc_va, 16u, &parsed_va, &parsed_words) == 0);
+    desc.words = 0x100000u;
+    assert(opti_hfw07_parse_span(desc_va, 16u, &parsed_va, &parsed_words) == 0);
+    desc.words = 2293u;
+
+    /* Production wrapper succeeds for a readable aligned descriptor. */
+    assert(opti_hfw07_parse(desc_va, &parsed_va, &parsed_words) == 1);
+    assert(parsed_va == desc.addr && parsed_words == 2293u);
+    assert(opti_hfw07_parse(UINT64_C(0x100), &parsed_va, &parsed_words) == 0);
+
+#if defined(__linux__) && !defined(__PROSPERO__)
+    {
+        long     pg_l = sysconf(_SC_PAGESIZE);
+        size_t   pg   = (pg_l > 0) ? (size_t)pg_l : 4096u;
+        uint8_t *map  = (uint8_t *)mmap(NULL, pg * 2u, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void    *none;
+        uint64_t v = UINT64_C(0x800000000);
+
+        assert(map != MAP_FAILED && map != NULL);
+        memset(map, 0, pg * 2u);
+        memcpy(map + pg - 8u, &v, sizeof(v));
+        assert(mprotect(map + pg, pg, PROT_NONE) == 0);
+        /* Only the first descriptor qword is readable; must fail closed
+         * before the second qword crosses into the PROT_NONE page. */
+        assert(opti_hfw07_parse((uint64_t)(uintptr_t)(map + pg - 8u),
+                                &parsed_va, &parsed_words) == 0);
+        none = mmap(NULL, pg, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(none != MAP_FAILED && none != NULL);
+        assert(opti_hfw07_parse((uint64_t)(uintptr_t)none,
+                                &parsed_va, &parsed_words) == 0);
+        assert(munmap(none, pg) == 0);
+        assert(munmap(map, pg * 2u) == 0);
+    }
+#endif
+}
+
 #if defined(__x86_64__) && !defined(__PROSPERO__) && (defined(MAP_ANONYMOUS) || defined(MAP_ANON))
 typedef struct LoaderThreadJitMock {
     OptiInjectHandoff *handoff;
@@ -9677,7 +10754,7 @@ static int32_t lsfg_e2e_dmem_alloc(void *ctx, uint64_t bytes, uint64_t align,
                                    int64_t *phys_out, void **va_out) {
     uint32_t s;
     (void)ctx; (void)align;
-    if (g_lsfg_e2e_allocs >= OPTI_FLIP_SCANOUT_COUNT + OPTI_FLIP_VO_SUBMIT_SLOTS) {
+    if (g_lsfg_e2e_allocs >= 32u) {
         return -1;
     }
     s = g_lsfg_e2e_allocs++;
@@ -9921,9 +10998,19 @@ static OPTI_TEST_NOINLINE void test_lsfg4_end_to_end_warmup_x2_x3_presentation(v
     assert(opti_flip_pacer_on_agc_set_flip(&pacer, &fcb, handle, 0, 1, 5, 0) != 0u);
     assert(opti_flip_pacer_step_worker(&pacer) == 1);
     assert(__atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED) >= fg_before + 2u);
-    assert(g_w1_submitted_n >= 3u);
     {
-        uint32_t owned = 0u;
+        const uint64_t      seq  = __atomic_load_n(&pacer.pub_seq, __ATOMIC_ACQUIRE);
+        const OptiFlipSlot  slot = pacer.ring[seq % OPTI_FLIP_RING_SIZE];
+        uint32_t            owned = 0u;
+        assert(slot.seq == seq && slot.gen_count == 2u);
+        assert(slot.gen_buf_idx >= 0 && slot.gen_buf_idx2 >= 0 &&
+               slot.gen_buf_idx != slot.gen_buf_idx2);
+        assert(g_w1_submitted_n == 3u);
+        /* Two distinct generated scanout frames are presented in exact order,
+         * followed by the original game frame. */
+        assert(g_w1_submitted_bufs[0] == slot.gen_buf_idx);
+        assert(g_w1_submitted_bufs[1] == slot.gen_buf_idx2);
+        assert(g_w1_submitted_bufs[2] == slot.game_buf_idx);
         for (f = 0u; f < g_w1_submitted_n; ++f) {
             if (g_w1_submitted_bufs[f] >= 10) {
                 owned++;
@@ -9931,7 +11018,7 @@ static OPTI_TEST_NOINLINE void test_lsfg4_end_to_end_warmup_x2_x3_presentation(v
                 assert(g_w1_submitted_bufs[f] == 0 || g_w1_submitted_bufs[f] == 1);
             }
         }
-        assert(owned >= 2u); /* two generated scanout flips (+ one real game flip) */
+        assert(owned == 2u); /* two generated scanout flips (+ one real game flip) */
     }
 
     free(pack);
@@ -9942,6 +11029,533 @@ static OPTI_TEST_NOINLINE void test_lsfg4_end_to_end_warmup_x2_x3_presentation(v
     assert(opti_gpu_pipeline_shutdown_checked(&pipe));
     assert(g_lsfg_e2e_allocs == OPTI_FLIP_SCANOUT_COUNT);
     assert(g_lsfg_e2e_allocs == g_lsfg_e2e_frees);
+}
+
+static int32_t lsfg_res_status_4k_monitor(int32_t handle, void *status_out) {
+    uint32_t *res = (uint32_t *)status_out;
+    (void)handle;
+    memset(res, 0, 16u * sizeof(uint32_t));
+    res[0] = 3840u;
+    res[1] = 2160u;
+    return 0;
+}
+
+static void lsfg_attr_with_dims(uint8_t attr80[OPTI_VIDEO_OUT_ATTR_BYTES],
+                                uint64_t fmt, uint32_t w, uint32_t h) {
+    uint64_t a[10];
+    memset(a, 0, sizeof(a));
+    a[1] = (uint64_t)w << 32;
+    a[2] = h;
+    a[3] = 8u;
+    a[4] = fmt;
+    memcpy(attr80, a, sizeof(a));
+}
+
+/* LSFG 4 graph packs are selected by their own graph frame size and must match
+ * the actual game buffer, never the monitor/VideoOut output resolution. This
+ * exercises 1080p and 1440p graphs, a 4K monitor mock, resolution-change
+ * fail-closed originals, and recovery once the loaded pack matches again. */
+static OPTI_TEST_NOINLINE void test_lsfg4_pack_dimensions_resolution_change_fail_closed(void) {
+    static OptiGpuPipeline pipe;
+    static OptiFlipPacer   pacer;
+    OptiFlipPacerConfig    fpc;
+    OptiFlipPacerOps       fpo;
+    OptiConfig             cfg;
+    OptiDmemSnapshot       dmem;
+    OptiFrameInputs        fin;
+    OptiVideoOutBuffer     gb[2];
+    uint8_t                attr80[OPTI_VIDEO_OUT_ATTR_BYTES];
+    uint64_t               sdr_fmt = OPTI_VIDEO_OUT_FMT_SDR;
+    volatile uint32_t      label_mem = 0u;
+    static uint32_t        flip_dcb[4096];
+    OptiAgcCbHead          fcb;
+    uint8_t               *fixed_buf = NULL;
+    uint8_t               *work_buf  = NULL;
+    uint8_t               *pack1080  = NULL;
+    uint8_t               *pack1440  = NULL;
+    uint32_t               len1080 = 0u, len1440 = 0u;
+    uint8_t                digest[OPTI_SHA256_BYTES];
+    uint64_t               steps = 0u, restarts = 0u;
+    uint64_t               fg_before, real_before;
+    const uint32_t         handle = 13;
+
+    opti_backend_reset_registry();
+    opti_backend_register_builtins();
+    opti_fg_backend_reset_registry();
+    opti_fg_backend_register_builtins();
+
+    memset(&pipe, 0, sizeof(pipe));
+    g_lsfg_e2e_allocs = 0u;
+    g_lsfg_e2e_frees  = 0u;
+    g_w1_submitted_n  = 0u;
+    g_w1_vo_pending_val = 0;
+    g_w1_vo_cur_buf     = -1;
+    g_integ_now_ns      = UINT64_C(15000000000);
+    g_mock_nop_extra    = 0u;
+
+    assert(opti_gpu_pipeline_init(&pipe, (uint32_t)OPTI_CONSOLE_PRO) == 0);
+    pipe.gpu_drain_timeout_ms = 4u;
+    opti_gpu_pipeline_set_agc_nop_fn(&pipe, mock_agc_cb_nop);
+
+    memset(&fpc, 0, sizeof(fpc));
+    fpc.gpu_label_va          = (uint64_t)(uintptr_t)&label_mem;
+    fpc.orig_flip_va          = (uint64_t)(uintptr_t)integ_mock_orig_flip;
+    fpc.flip_is_agc_dcb       = 1u;
+    fpc.spawn_thread          = 0u;
+    fpc.hdmi_120hz_boot_state = 1u;
+    memset(&fpo, 0, sizeof(fpo));
+    fpo.agc_release_mem       = integ_mock_release_mem;
+    fpo.agc_cb_nop            = mock_agc_cb_nop;
+    fpo.vo_submit_flip        = w1_mock_vo_submit;
+    fpo.vo_get_flip_status    = w1_mock_vo_status;
+    fpo.vo_set_buf_attr2      = integ_mock_set_attr2;
+    fpo.vo_register_buffers2  = integ_mock_reg_bufs2;
+    fpo.vo_unregister_buffers = integ_mock_unreg_bufs;
+    fpo.vo_get_res_status     = lsfg_res_status_4k_monitor;
+    fpo.dmem_alloc            = lsfg_e2e_dmem_alloc;
+    fpo.dmem_free             = lsfg_e2e_dmem_free;
+    fpo.now_ns                = integ_mock_now_ns;
+    fpo.sleep_us              = integ_mock_sleep_us;
+    assert(opti_flip_pacer_init(&pacer, &fpc, &fpo) == 0);
+    opti_flip_pacer_set_scanout_hint(&pacer, 3840u, 2160u, 0u);
+    __atomic_store_n(&pacer.refresh_hz, 120u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.refresh_measured, 1u, __ATOMIC_RELEASE);
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 0);
+
+    /* 1920x1080 game swapchain buffer with a 4K monitor resolution mock. */
+    memset(gb, 0, sizeof(gb));
+    gb[0].data = (void *)(uintptr_t)UINT64_C(0x950000000);
+    gb[1].data = (void *)(uintptr_t)UINT64_C(0x950A00000); /* 10 MiB buffer stride */
+    lsfg_attr_with_dims(attr80, sdr_fmt, 1920u, 1080u);
+    assert(opti_flip_pacer_on_register_buffers2(&pacer, handle, 0, 0, gb, 2,
+                                                attr80, 0, NULL) == 0);
+    assert(pacer.buffers_registered == 1u);
+    assert(pacer.scanout_width == 1920u && pacer.scanout_height == 1080u);
+    assert(pacer.scanout_bytes == (UINT64_C(10) << 20));
+    assert(opti_tsharp_width(pacer.game_swap_descs[0].words) == 1920u &&
+           opti_tsharp_height(pacer.game_swap_descs[0].words) == 1080u);
+    assert(opti_tsharp_width(pacer.scanout_descs[0].words) == 1920u &&
+           opti_tsharp_height(pacer.scanout_descs[0].words) == 1080u);
+    assert(pacer.gen_buf_count == OPTI_FLIP_SCANOUT_COUNT);
+    opti_gpu_pipeline_attach_flip_pacer(&pipe, &pacer);
+
+    memset(&dmem, 0, sizeof(dmem));
+    dmem.console_model     = (uint32_t)OPTI_CONSOLE_PRO;
+    dmem.free_probe_ok     = 1u;
+    dmem.total_bytes       = UINT64_C(13654) << 20;
+    dmem.total_free_bytes  = UINT64_C(4096) << 20;
+    dmem.safe_budget_bytes = UINT64_C(2048) << 20;
+
+    opti_config_init_defaults(&cfg);
+    cfg.upscaler      = (uint32_t)OPTI_UPSCALER_OFF;
+    cfg.fg_mode       = (uint32_t)OPTI_FG_LSFG;
+    cfg.fg_multiplier = (uint32_t)OPTI_FG_MULT_X2;
+
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG && pipe.fg_state != NULL);
+
+    assert(posix_memalign((void **)&fixed_buf, 65536u, 2u * 1024u * 1024u) == 0);
+    assert(posix_memalign((void **)&work_buf, 65536u, 1024u * 1024u) == 0);
+    pack1080 = opti_test_lsfg4_build_pack_wh((uint32_t)((uintptr_t)fixed_buf >> 32),
+                                             1920u, 1080u, &len1080);
+    pack1440 = opti_test_lsfg4_build_pack_wh((uint32_t)((uintptr_t)fixed_buf >> 32),
+                                             2560u, 1440u, &len1440);
+    assert(pack1080 != NULL && len1080 > 0u && pack1440 != NULL && len1440 > 0u);
+    opti_sha256(pack1080, len1080, digest);
+    assert(opti_gpu_fg_lsfg_test_load(pipe.fg_state, pack1080, len1080, digest,
+                                      1920u, 1080u, 0u,
+                                      fixed_buf, 2u * 1024u * 1024u,
+                                      work_buf, 1024u * 1024u) == 0);
+    {
+        char st[160];
+        opti_gpu_fg_status_text(pipe.fg_state, st, sizeof(st));
+        assert(strstr(st, "ready") != NULL && strstr(st, "1920x1080") != NULL);
+    }
+
+    fcb.bottom = &flip_dcb[0];
+    fcb.top    = &flip_dcb[4096];
+    fcb.down   = &flip_dcb[4096];
+    fcb.up     = &flip_dcb[0];
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &fcb, handle, 0, 1, 1, 0) != 0u);
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+
+    opti_frame_inputs_init(&fin);
+    fin.render_width   = 1920u;
+    fin.render_height  = 1080u;
+    fin.output_width   = 3840u; /* monitor/output resolution mock: must be ignored */
+    fin.output_height  = 2160u;
+    fin.color.valid    = 1u;
+    fin.color.words[0] = 0x1111u;
+    fin.output.valid   = 1u;
+    fin.output.words[0] = 0x2222u;
+
+    /* Frame 1: 1080p graph warmup (adds=0), then present original. */
+    fin.frame_index  = 1u;
+    fin.timestamp_ns = UINT64_C(1000000000);
+    (void)opti_gpu_on_frame_after(&pipe, &fin);
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pacer.swap_fg_ready == 1u);
+    assert(pacer.swap_fg_adds[0][0] == 0u && pacer.swap_fg_word_count[0][0] > 0u);
+    fg_before   = __atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED);
+    real_before = __atomic_load_n(&pacer.stat_real_presented, __ATOMIC_RELAXED);
+    g_w1_submitted_n = 0u;
+    fcb.up = &flip_dcb[0];
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &fcb, handle, 1, 1, 2, 0) != 0u);
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+    assert(__atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED) == fg_before);
+    assert(__atomic_load_n(&pacer.stat_real_presented, __ATOMIC_RELAXED) == real_before + 1u);
+    assert(g_w1_submitted_n == 1u);
+
+    /* Frame 2: x2 graph presents one generated frame then the original. */
+    fin.frame_index  = 2u;
+    fin.timestamp_ns = UINT64_C(1033333333);
+    (void)opti_gpu_on_frame_after(&pipe, &fin);
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pacer.swap_fg_ready == 1u && pacer.swap_fg_adds[0][0] == 1u);
+    fg_before   = __atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED);
+    real_before = __atomic_load_n(&pacer.stat_real_presented, __ATOMIC_RELAXED);
+    g_w1_submitted_n = 0u;
+    fcb.up = &flip_dcb[0];
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &fcb, handle, 0, 1, 3, 0) != 0u);
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+    assert(__atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED) == fg_before + 1u);
+    assert(__atomic_load_n(&pacer.stat_real_presented, __ATOMIC_RELAXED) == real_before + 1u);
+    assert(g_w1_submitted_n == 2u && g_w1_submitted_bufs[0] >= 10 &&
+           (g_w1_submitted_bufs[1] == 0 || g_w1_submitted_bufs[1] == 1));
+
+    /* Resolution change to a 2560x1440 game buffer while the 1080p pack is
+     * loaded: fail closed, no graph advance, original game frames only. */
+    gb[0].data = (void *)(uintptr_t)UINT64_C(0x960000000);
+    gb[1].data = (void *)(uintptr_t)UINT64_C(0x961000000); /* 16 MiB buffer stride */
+    lsfg_attr_with_dims(attr80, sdr_fmt, 2560u, 1440u);
+    assert(opti_flip_pacer_on_register_buffers2(&pacer, handle, 0, 0, gb, 2,
+                                                attr80, 0, NULL) == 0);
+    assert(pacer.scanout_width == 2560u && pacer.scanout_height == 1440u);
+    assert(pacer.scanout_bytes == (UINT64_C(16) << 20));
+    assert(pacer.swap_fg_ready == 0u);
+    opti_gpu_fg_lsfg_test_stats(pipe.fg_state, &steps, &restarts);
+
+    fin.frame_index  = 3u;
+    fin.timestamp_ns = UINT64_C(1066666666);
+    (void)opti_gpu_on_frame_after(&pipe, &fin);
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pacer.swap_fg_ready == 0u);
+    assert(strstr(pipe.last_degradation_reason,
+                  "LSFG4: pack 1920x1080 != game buffer 2560x1440") != NULL);
+    assert(strstr(pipe.last_degradation_reason, "orig") != NULL);
+    {
+        uint64_t steps_after = 0u, restarts_after = 0u;
+        opti_gpu_fg_lsfg_test_stats(pipe.fg_state, &steps_after, &restarts_after);
+        assert(steps_after == steps);
+    }
+    fg_before   = __atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED);
+    real_before = __atomic_load_n(&pacer.stat_real_presented, __ATOMIC_RELAXED);
+    g_w1_submitted_n = 0u;
+    fcb.up = &flip_dcb[0];
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &fcb, handle, 0, 1, 4, 0) != 0u);
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+    assert(__atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED) == fg_before);
+    assert(__atomic_load_n(&pacer.stat_real_presented, __ATOMIC_RELAXED) == real_before + 1u);
+    assert(g_w1_submitted_n == 1u &&
+           (g_w1_submitted_bufs[0] == 0 || g_w1_submitted_bufs[0] == 1));
+
+    /* Load the matching 1440p pack: history restarts and 1440p graph emits
+     * generated frames against the 1440p game buffer despite the 4K monitor. */
+    opti_sha256(pack1440, len1440, digest);
+    assert(opti_gpu_fg_lsfg_test_load(pipe.fg_state, pack1440, len1440, digest,
+                                      2560u, 1440u, 0u,
+                                      fixed_buf, 2u * 1024u * 1024u,
+                                      work_buf, 1024u * 1024u) == 0);
+    {
+        char st[160];
+        opti_gpu_fg_status_text(pipe.fg_state, st, sizeof(st));
+        assert(strstr(st, "ready") != NULL && strstr(st, "2560x1440") != NULL);
+    }
+    fin.frame_index  = 4u;
+    fin.timestamp_ns = UINT64_C(1100000000);
+    (void)opti_gpu_on_frame_after(&pipe, &fin);
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pacer.swap_fg_ready == 1u);
+    assert(pacer.swap_fg_adds[0][0] == 0u); /* warmup after pack change */
+    assert(strstr(pipe.last_degradation_reason, "game buffer") == NULL);
+    fg_before = __atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED);
+    g_w1_submitted_n = 0u;
+    fcb.up = &flip_dcb[0];
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &fcb, handle, 1, 1, 5, 0) != 0u);
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+    assert(__atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED) == fg_before);
+    assert(g_w1_submitted_n == 1u);
+
+    fin.frame_index  = 5u;
+    fin.timestamp_ns = UINT64_C(1133333333);
+    (void)opti_gpu_on_frame_after(&pipe, &fin);
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pacer.swap_fg_ready == 1u && pacer.swap_fg_adds[0][0] == 1u);
+    fg_before   = __atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED);
+    real_before = __atomic_load_n(&pacer.stat_real_presented, __ATOMIC_RELAXED);
+    g_w1_submitted_n = 0u;
+    fcb.up = &flip_dcb[0];
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &fcb, handle, 0, 1, 6, 0) != 0u);
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+    assert(__atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED) == fg_before + 1u);
+    assert(__atomic_load_n(&pacer.stat_real_presented, __ATOMIC_RELAXED) == real_before + 1u);
+    assert(g_w1_submitted_n == 2u && g_w1_submitted_bufs[0] >= 10 &&
+           (g_w1_submitted_bufs[1] == 0 || g_w1_submitted_bufs[1] == 1));
+
+    /* A second resolution change back to 1080p against the 1440p pack again
+     * preserves originals and the same clear dimension mismatch. */
+    gb[0].data = (void *)(uintptr_t)UINT64_C(0x970000000);
+    gb[1].data = (void *)(uintptr_t)UINT64_C(0x970A00000);
+    lsfg_attr_with_dims(attr80, sdr_fmt, 1920u, 1080u);
+    assert(opti_flip_pacer_on_register_buffers2(&pacer, handle, 0, 0, gb, 2,
+                                                attr80, 0, NULL) == 0);
+    assert(pacer.scanout_width == 1920u && pacer.scanout_height == 1080u);
+    fin.frame_index  = 6u;
+    fin.timestamp_ns = UINT64_C(1166666666);
+    (void)opti_gpu_on_frame_after(&pipe, &fin);
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pacer.swap_fg_ready == 0u);
+    assert(strstr(pipe.last_degradation_reason,
+                  "LSFG4: pack 2560x1440 != game buffer 1920x1080") != NULL);
+    assert(strstr(pipe.last_degradation_reason, "orig") != NULL);
+    fg_before   = __atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED);
+    real_before = __atomic_load_n(&pacer.stat_real_presented, __ATOMIC_RELAXED);
+    g_w1_submitted_n = 0u;
+    fcb.up = &flip_dcb[0];
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &fcb, handle, 1, 1, 7, 0) != 0u);
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+    assert(__atomic_load_n(&pacer.stat_fg_presented, __ATOMIC_RELAXED) == fg_before);
+    assert(__atomic_load_n(&pacer.stat_real_presented, __ATOMIC_RELAXED) == real_before + 1u);
+    assert(g_w1_submitted_n == 1u &&
+           (g_w1_submitted_bufs[0] == 0 || g_w1_submitted_bufs[0] == 1));
+
+    free(pack1080);
+    free(pack1440);
+    free(fixed_buf);
+    free(work_buf);
+    opti_gpu_pipeline_attach_flip_pacer(&pipe, NULL);
+    opti_flip_pacer_shutdown(&pacer);
+    assert(opti_gpu_pipeline_shutdown_checked(&pipe));
+    assert(g_lsfg_e2e_allocs == 3u * OPTI_FLIP_SCANOUT_COUNT);
+    assert(g_lsfg_e2e_allocs == g_lsfg_e2e_frees);
+}
+
+typedef struct LsfgBudgetDmemMock {
+    uint8_t *fixed_va;
+    uint8_t *work_va;
+    uint64_t free_bytes;
+    uint32_t alloc_calls;
+    uint32_t free_calls;
+    uint64_t fixed_alloc_bytes;
+    uint64_t work_alloc_bytes;
+} LsfgBudgetDmemMock;
+
+static int32_t lsfg_budget_avail(void *ctx, uint64_t *out_free) {
+    LsfgBudgetDmemMock *m = (LsfgBudgetDmemMock *)ctx;
+    if (out_free) {
+        *out_free = m->free_bytes;
+    }
+    return 0;
+}
+
+static int32_t lsfg_budget_alloc_map(void *ctx, uint64_t bytes, uint64_t align,
+                                     uint64_t min_va, uint64_t max_va,
+                                     int64_t *phys_out, void **va_out) {
+    LsfgBudgetDmemMock *m = (LsfgBudgetDmemMock *)ctx;
+    (void)align;
+    m->alloc_calls++;
+    if (min_va != 0u || max_va != 0u) {
+        m->fixed_alloc_bytes = bytes;
+        *phys_out = 0x1000;
+        *va_out = m->fixed_va;
+        return 0;
+    }
+    m->work_alloc_bytes = bytes;
+    *phys_out = 0x2000;
+    *va_out = m->work_va;
+    return 0;
+}
+
+static void lsfg_budget_unmap_release(void *ctx, int64_t phys, void *va, uint64_t bytes) {
+    LsfgBudgetDmemMock *m = (LsfgBudgetDmemMock *)ctx;
+    (void)phys; (void)va; (void)bytes;
+    m->free_calls++;
+}
+
+static int lsfg_write_file(const char *path, const void *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    size_t n;
+    int rc;
+    if (!f) {
+        return -1;
+    }
+    n = fwrite(data, 1u, len, f);
+    rc = fclose(f);
+    return (n == len && rc == 0) ? 0 : -1;
+}
+
+/* Scheduler regression: actual verified fixed+work+alignment budgets drive
+ * start/downgrade/OOM decisions, live self-credit does not double-count the
+ * running graph, and a pack change + generator re-init switches thresholds. */
+static OPTI_TEST_NOINLINE void test_lsfg4_actual_budget_decisions_and_pack_change(void) {
+    static const char *path = "./lsfg4_budget_scheduler_test.ngp";
+    static OptiGpuPipeline pipe;
+    OptiConfig             cfg;
+    OptiDmemSnapshot       dmem;
+    OptiGpuDmemOps         dops;
+    LsfgBudgetDmemMock     mock;
+    OptiLsfg4BudgetInfo    info_a, info_b;
+    uint8_t                *fixed_buf = NULL;
+    uint8_t                *work_buf  = NULL;
+    uint8_t                *pack_a = NULL;
+    uint8_t                *pack_b = NULL;
+    uint8_t                 digest_a[OPTI_SHA256_BYTES];
+    uint8_t                 digest_b[OPTI_SHA256_BYTES];
+    uint32_t                len_a = 0u, len_b = 0u;
+    void                   *state_a;
+    const uint64_t          floor = UINT64_C(80) << 20;
+
+    remove(path);
+    opti_backend_reset_registry();
+    opti_backend_register_builtins();
+    opti_fg_backend_reset_registry();
+    opti_fg_backend_register_builtins();
+
+    assert(posix_memalign((void **)&fixed_buf, 65536u, 2u * 1024u * 1024u) == 0);
+    assert(posix_memalign((void **)&work_buf, 65536u, 80u * 1024u * 1024u) == 0);
+    memset(fixed_buf, 0x5a, 2u * 1024u * 1024u);
+    memset(work_buf, 0xa5, 80u * 1024u * 1024u);
+    pack_a = opti_test_lsfg4_build_pack_full((uint32_t)((uintptr_t)fixed_buf >> 32),
+                                             1920u, 1080u, 1920u, 1080u, &len_a);
+    pack_b = opti_test_lsfg4_build_pack_full((uint32_t)((uintptr_t)fixed_buf >> 32),
+                                             3840u, 2160u, 4608u, 4095u, &len_b);
+    assert(pack_a != NULL && pack_b != NULL && len_a > 0u && len_b > 0u);
+    opti_sha256(pack_a, len_a, digest_a);
+    opti_sha256(pack_b, len_b, digest_b);
+
+    memset(&mock, 0, sizeof(mock));
+    mock.fixed_va = fixed_buf;
+    mock.work_va  = work_buf;
+    mock.free_bytes = UINT64_C(1024) << 20;
+    memset(&dops, 0, sizeof(dops));
+    dops.ctx = &mock;
+    dops.avail_bytes = lsfg_budget_avail;
+    dops.alloc_map = lsfg_budget_alloc_map;
+    dops.unmap_release = lsfg_budget_unmap_release;
+
+    memset(&pipe, 0, sizeof(pipe));
+    assert(opti_gpu_pipeline_init(&pipe, (uint32_t)OPTI_CONSOLE_PRO) == 0);
+    opti_gpu_pipeline_set_dmem_ops(&pipe, &dops);
+
+    memset(&dmem, 0, sizeof(dmem));
+    dmem.console_model      = (uint32_t)OPTI_CONSOLE_PRO;
+    dmem.free_probe_ok      = 1u;
+    dmem.total_bytes        = UINT64_C(4096) << 20;
+    dmem.safe_budget_bytes  = UINT64_C(2048) << 20;
+    dmem.ownership_sampled  = 0u;
+
+    memset(&cfg, 0, sizeof(cfg));
+    opti_config_init_defaults(&cfg);
+    cfg.upscaler       = (uint32_t)OPTI_UPSCALER_OFF;
+    cfg.fg_mode        = (uint32_t)OPTI_FG_LSFG;
+    cfg.fg_multiplier  = (uint32_t)OPTI_FG_MULT_X2;
+    cfg.generation     = 1u;
+
+    opti_lsfg4_budget_cache_reset();
+    opti_lsfg4_test_set_default_path(path);
+    opti_lsfg4_test_set_allowed_pack(digest_a, 1920u, 1080u, 50u);
+    assert(lsfg_write_file(path, pack_a, len_a) == 0);
+    assert(opti_lsfg4_budget_probe_path(path, &info_a) == 0);
+    assert(info_a.total_bytes == info_a.fixed_alloc_bytes + info_a.work_bytes);
+    assert(info_a.total_bytes < (UINT64_C(68) << 20));
+
+    /* Smaller 1080p-like pack starts below the legacy 68+80=148 MiB gate,
+     * but one byte under its real need+80 MiB floor still fails closed with
+     * no GPU allocation attempted. */
+    dmem.total_free_bytes = info_a.total_bytes + floor - 1u;
+    dmem.largest_free_bytes = dmem.total_free_bytes;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_OFF && pipe.fg_state == NULL);
+    assert(pipe.fg_oom_disabled == 1u && mock.alloc_calls == 0u);
+
+    dmem.total_free_bytes = info_a.total_bytes + floor;
+    dmem.largest_free_bytes = dmem.total_free_bytes;
+    assert(dmem.total_free_bytes < (UINT64_C(148) << 20));
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG && pipe.fg_state != NULL);
+    assert(pipe.fg_vram_bytes == info_a.total_bytes);
+    assert(opti_gpu_fg_lsfg_alloc_bytes(pipe.fg_state) == info_a.total_bytes);
+    assert(mock.alloc_calls == 2u && mock.free_calls == 0u);
+    assert(mock.fixed_alloc_bytes == info_a.fixed_alloc_bytes);
+    assert(mock.work_alloc_bytes == info_a.work_bytes);
+    state_a = pipe.fg_state;
+
+    /* Live probe now sees free reduced by the pack's own fixed+work memory.
+     * Crediting that exact owned amount once avoids double-counting G; the
+     * exact +80 MiB surface stays running without teardown. */
+    dmem.total_free_bytes = floor;
+    dmem.largest_free_bytes = floor;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG && pipe.fg_state == state_a);
+    assert(mock.alloc_calls == 2u && mock.free_calls == 0u);
+    assert(strstr(pipe.last_degradation_reason, "FG disabled") == NULL);
+
+    dmem.total_free_bytes = floor - 1u;
+    dmem.largest_free_bytes = dmem.total_free_bytes;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_OFF && pipe.fg_state == NULL);
+    assert(mock.free_calls == 2u);
+
+    /* Pack change + generator re-init: larger/high-flow-like pack must use
+     * its own actual requirement, not old 68 MiB or stale small-pack size. */
+    assert(lsfg_write_file(path, pack_b, len_b) == 0);
+    opti_lsfg4_test_set_allowed_pack(digest_b, 3840u, 2160u, 75u);
+    assert(opti_lsfg4_budget_probe_path(path, &info_b) == 0);
+    assert(info_b.total_bytes > info_a.total_bytes);
+    assert(info_b.total_bytes > (UINT64_C(68) << 20));
+    assert(info_b.total_bytes == info_b.fixed_alloc_bytes + info_b.work_bytes);
+    mock.alloc_calls = 0u;
+    mock.free_calls = 0u;
+    cfg.fg_mode = (uint32_t)OPTI_FG_OFF;
+    cfg.generation++;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    cfg.fg_mode = (uint32_t)OPTI_FG_LSFG;
+    cfg.generation++;
+
+    /* 148 MiB fits the old constant but not this pack + 80 MiB floor. */
+    dmem.total_free_bytes = UINT64_C(148) << 20;
+    dmem.largest_free_bytes = dmem.total_free_bytes;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_OFF && pipe.fg_state == NULL);
+    assert(mock.alloc_calls == 0u);
+
+    dmem.total_free_bytes = info_b.total_bytes + floor - 1u;
+    dmem.largest_free_bytes = dmem.total_free_bytes;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_OFF && pipe.fg_state == NULL);
+    assert(mock.alloc_calls == 0u);
+
+    dmem.total_free_bytes = info_b.total_bytes + floor;
+    dmem.largest_free_bytes = dmem.total_free_bytes;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG && pipe.fg_state != NULL);
+    assert(pipe.fg_vram_bytes == info_b.total_bytes);
+    assert(opti_gpu_fg_lsfg_alloc_bytes(pipe.fg_state) == info_b.total_bytes);
+    assert(mock.alloc_calls == 2u && mock.free_calls == 0u);
+    assert(mock.fixed_alloc_bytes == info_b.fixed_alloc_bytes);
+    assert(mock.work_alloc_bytes == info_b.work_bytes);
+
+    assert(opti_gpu_pipeline_shutdown_checked(&pipe));
+    assert(mock.free_calls == 2u);
+
+    opti_lsfg4_test_clear_allowed_pack();
+    opti_lsfg4_test_set_default_path("");
+    opti_lsfg4_budget_cache_reset();
+    remove(path);
+    free(pack_a);
+    free(pack_b);
+    free(fixed_buf);
+    free(work_buf);
 }
 
 /* Flip-driven LSFG 4 end-to-end without any on_frame_after/scaler callback:
@@ -10846,6 +12460,7 @@ int main(void) {
     test_anti_ghosting_fg_pc_and_live_rebuild();
     test_ps5_dynsec_pltgot_and_addr_bounds();
     test_ps5_got_by_nid_checked_rela_fallback();
+    test_metaphor_dynsec_relocation_and_dmem_fallback();
     test_hotfix_gpu_drain_timeout_breaker_and_patch_retry();
     test_lag_auto_recovery_and_120hz_min_dt_pacing();
     test_tiered_cave_write_and_force120_jit();
@@ -10854,6 +12469,8 @@ int main(void) {
     test_flicker_ring16_menu_bypass_and_vicetuner_fixes();
     test_wave1_dynsec_param_json_of_fg_zero_flicker_and_ring8();
     test_lsfg4_end_to_end_warmup_x2_x3_presentation();
+    test_lsfg4_pack_dimensions_resolution_change_fail_closed();
+    test_lsfg4_actual_budget_decisions_and_pack_change();
     test_lsfg4_flip_driven_agc_and_vo_without_frame_callback();
     test_lsfg4_flip_pacer_generation_handoff_race();
     test_pbz_60hz_x3_gate_frames_gen_sync_and_param_json();
@@ -10875,6 +12492,12 @@ int main(void) {
     test_dmem_diet_rtld_gate_and_media_app_filter();
     test_hfw_reconciled_solutions_and_running_lsfg_budget();
     test_hfw_keep_running_lsfg_upscaler_budget();
+    test_hfw03_boot_watch_and_zero_frame_classifier();
+    test_hfw03_nodiet_selection_and_marker_preserved();
+    test_param_identity_cache_per_attach();
+    test_hfw_unknown_identity_startup_decisions();
+    test_gy06_cave_tail_reserve_variants();
+    test_hfw07_descriptor_readability_gate();
     test_loader_flex_mem_fallback_and_passthrough_refresh_measure();
     test_sandbox_copyin_boot_va_and_remote_shm_merge();
     test_pbz_pro_pssr_fsr4_report_sequence();

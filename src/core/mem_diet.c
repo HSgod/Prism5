@@ -558,10 +558,11 @@ void opti_dmem_evaluate_budget(const OptiDmemSnapshot *snap,
  * LSFG 4 allocates its fixed/work Direct Memory directly (not through the
  * Vulkan context or pacer scanout ring). Once running, the next probe sees
  * that memory already subtracted from true free DMEM, while the normal
- * budget check still requires the full 68 MiB estimate + 80 MiB floor.
- * Keep the running instance only for the exact title gate selected by the
- * caller, and only while at least 32 MiB is really free. Never credits
- * future allocations and never relaxes the start requirement.
+ * budget check uses the verified pack's actual aligned fixed+work estimate
+ * + 80 MiB floor (with the pipeline crediting the running graph once so it
+ * is not double-counted). Keep the running instance only for the exact title
+ * gate selected by the caller, and only while at least 32 MiB is really free.
+ * Never credits future allocations and never relaxes the start requirement.
  */
 int opti_dmem_keep_running_lsfg(const OptiDmemSnapshot *live_snap,
                                 const OptiConfig       *cfg,

@@ -500,12 +500,25 @@ typedef struct OptiFlipPacer {
     volatile uint32_t   swap_order_gen;        /* Incremented when live flip order differs from baked swap_fg */
     uint32_t            swap_fg_built_order_gen;
     uint32_t            swap_fg_building_order_gen;
-    volatile uint32_t   diag_fg_reject_code;   /* 1-shot render-thread inline-FG reject reason code */
-    volatile uint32_t   diag_fg_reject_n;      /* 1-shot reject word count */
-    volatile uint32_t   diag_fg_reject_room;   /* 1-shot reject DCB room words */
-    volatile int32_t    diag_fg_reject_cur;    /* 1-shot reject cur_slot */
-    volatile int32_t    diag_fg_reject_prev;   /* 1-shot reject prev_idx */
-    volatile uint8_t    diag_fg_reject_logged; /* 1 = worker already logged reject/fallback diagnostic */
+    volatile uint32_t   diag_fg_epoch;         /* Config epoch; bumped on actual mode/multiplier change */
+    volatile uint64_t   diag_fg_mode_key;      /* Last observed (mode<<32)|multiplier config key */
+    volatile uint32_t   diag_fg_reject_seq;    /* Seqlock sequence; odd while publishing latest reject */
+    volatile uint32_t   diag_fg_reject_epoch;  /* Config epoch captured with latest reject */
+    volatile uint32_t   diag_fg_reject_code;   /* Latest render-thread inline-FG reject reason code */
+    volatile uint32_t   diag_fg_reject_n;      /* Latest reject word count */
+    volatile uint32_t   diag_fg_reject_room;   /* Latest reject DCB room words */
+    volatile int32_t    diag_fg_reject_cur;    /* Latest reject cur_slot */
+    volatile int32_t    diag_fg_reject_prev;   /* Latest reject prev_idx */
+    volatile uint8_t    diag_fg_reject_logged; /* 1 = worker already logged reject/fallback diagnostic for epoch */
+    volatile uint32_t   diag_fg_standby_seq;   /* Seqlock sequence for standby-entry reason snapshot */
+    volatile uint32_t   diag_fg_standby_epoch; /* Config epoch captured when entering small-DCB standby */
+    volatile uint32_t   diag_fg_standby_code;  /* Standby-entry reject reason code */
+    volatile uint32_t   diag_fg_standby_n;     /* Standby-entry reject word count */
+    volatile uint32_t   diag_fg_standby_room;  /* Standby-entry reject room words */
+    volatile int32_t    diag_fg_standby_cur;   /* Standby-entry cur_slot */
+    volatile int32_t    diag_fg_standby_prev;  /* Standby-entry prev_idx */
+    volatile uint32_t   diag_fg_standby_rt_st; /* Standby-entry rt_append_state */
+    volatile uint32_t   diag_fg_standby_probes;/* Standby-entry rt_append_probes */
     volatile uint8_t    diag_fg_fallback_used; /* 1 = AGC inline fail fell back to render-thread DCB append */
     volatile uint8_t    fg_presenting_active;  /* 1 = recent flip scheduled generated frames (gates Anti-Lag) */
     volatile uint8_t    small_dcb_standby;     /* 1 = present DCB too small for inline FG -> fail-closed passthrough */
@@ -514,6 +527,8 @@ typedef struct OptiFlipPacer {
     uint8_t             consec_no_gen_flips;   /* Consecutive real-only flips before clearing fg_presenting_active */
     uint8_t             consec_small_dcb_rejects; /* Consecutive small-DCB passthroughs before latching standby */
     uint8_t             refresh_invalid_retries;  /* Bounded retries when median vblank falls outside valid buckets */
+    uint32_t            consec_small_dcb_epoch;   /* Render-owned epoch for consec_small_dcb_rejects */
+    uint32_t            rt_append_cfg_epoch;      /* Render-owned epoch of current probe/append state */
     volatile uint8_t    rt_append_active;         /* 1 = SubmitDcb hook checks render-thread FG IB1 append */
     volatile uint8_t    rt_append_state;          /* 0=untried, 1=probing, 2=verified, 3=failed, 4=probe exhausted, 5=await usable head */
     volatile uint8_t    rt_append_need_bufs;      /* 1 = worker lazily allocates 2x64 KiB WB_ONION staging slots */
@@ -660,6 +675,8 @@ int      opti_flip_pacer_gy10_pair(const OptiFlipPacer *p, uint64_t base[2],
                                    uint32_t *generation, uint32_t *hdr);
 int      opti_flip_pacer_gy12_source_ready(const OptiFlipPacer *p, uint32_t mode);
 int      opti_flip_pacer_gy23_next(OptiFlipPacer *p);
+/* Total Direct Memory currently owned by the pacer: scanout ring + GY23 metadata. */
+uint64_t opti_flip_pacer_owned_dmem_bytes(const OptiFlipPacer *p);
 int      opti_flip_pacer_get_swapchain_info(const OptiFlipPacer *p,
                                             uint32_t            *swap_gen_out,
                                             uint32_t            *buf_count_out,

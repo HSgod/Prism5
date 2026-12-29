@@ -900,6 +900,7 @@ int opti_gpu_pipeline_shutdown_checked(OptiGpuPipeline *pipe) {
     free(pipe->lsfg_tmp_words);
     pipe->lsfg_tmp_words = NULL;
     pipe->lsfg_tmp_cap   = 0u;
+    opti_lsfg4_budget_cache_reset();
     splice_ib_free(pipe);
     sync_page_free(pipe);
     if (g_drain_zero_pipe == pipe) {
@@ -1416,6 +1417,21 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
 #endif
 
     cfg = *desired_cfg;
+    /* One cached pack probe per LSFG generator lifecycle/re-init. Normal
+     * requested-mode ticks do zero file I/O; switching away (or away while
+     * budget-blocked and back with a new config generation) invalidates it. */
+    if (cfg.fg_mode != (uint32_t)OPTI_FG_LSFG) {
+        if (pipe->lsfg_budget_cache_armed) {
+            opti_lsfg4_budget_cache_reset();
+            pipe->lsfg_budget_cache_armed = 0u;
+        }
+    } else if (pipe->fg_mode != (uint32_t)OPTI_FG_LSFG &&
+               (!pipe->lsfg_budget_cache_armed ||
+                pipe->lsfg_budget_cfg_gen != cfg.generation)) {
+        opti_lsfg4_budget_cache_reset();
+        pipe->lsfg_budget_cache_armed = 1u;
+        pipe->lsfg_budget_cfg_gen = cfg.generation;
+    }
     seen_n   = read_published_keys(pipe, seen_keys, seen_inputs, &pub_key, &pub_in, &pub_frame);
     if (seen_n == UINT32_MAX) return 0;
     have_pub = (seen_n > 0u);
@@ -1572,6 +1588,7 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                 if (pipe->fg && pipe->fg_mode != (uint32_t)OPTI_FG_OFF) {
                     uint64_t fg_vk_rem = (vk_held > up_credit) ? (vk_held - up_credit) : 0u;
                     uint64_t pacer_held = 0u;
+                    uint64_t lsfg_graph_held = 0u;
                     uint64_t fg_held;
                     uint64_t cur_fg_est = (pipe->fg_multiplier == (uint32_t)OPTI_FG_MULT_X3)
                                               ? fg_x3
@@ -1579,11 +1596,16 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                     if (opti_vk_ctx_is_ready(pipe->vk_ctx) && pipe->flip_pacer &&
                         pipe->flip_pacer->scanout_alloc_count > 0u &&
                         pipe->flip_pacer->scanout_bytes > 0u) {
-                        pacer_held = (uint64_t)pipe->flip_pacer->scanout_alloc_count *
-                                     pipe->flip_pacer->scanout_bytes;
+                        pacer_held = opti_flip_pacer_owned_dmem_bytes(pipe->flip_pacer);
                     }
                     if (dmem->ownership_sampled) pacer_held = dmem->scanout_at_probe;
-                    fg_held = fg_vk_rem + pacer_held;
+                    if (pipe->fg_mode == (uint32_t)OPTI_FG_LSFG) {
+                        /* Graph fixed/work Direct Memory is separate from Vulkan
+                         * and pacer scanout allocations; credit its actual owned
+                         * bytes once so the live probe never double-counts it. */
+                        lsfg_graph_held = opti_gpu_fg_lsfg_alloc_bytes(pipe->fg_state);
+                    }
+                    fg_held = fg_vk_rem + pacer_held + lsfg_graph_held;
                     if (fg_held > 0u && cur_fg_est > 0u) {
                         fg_credit = (fg_held < cur_fg_est) ? fg_held : cur_fg_est;
                     }
@@ -1594,7 +1616,8 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                         eval_dmem.total_free_bytes += self_credit;
                     }
                     /* Reuse existing resources without claiming freed fragments are contiguous. */
-                    if ((!dmem->ownership_sampled ||
+                    if (eval_dmem.largest_free_bytes > 0u &&
+                        (!dmem->ownership_sampled ||
                          (pipe->upscaler_type == cfg.upscaler && pipe->upscaler_out_w == ip.output_width &&
                           pipe->upscaler_out_h == ip.output_height && pipe->fg_mode == cfg.fg_mode)) &&
                         eval_dmem.largest_free_bytes <= UINT64_MAX - self_credit) {
@@ -1617,7 +1640,8 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                     if (keep_dmem.total_free_bytes <= UINT64_MAX - up_credit) {
                         keep_dmem.total_free_bytes += up_credit;
                     }
-                    if ((!dmem->ownership_sampled ||
+                    if (keep_dmem.largest_free_bytes > 0u &&
+                        (!dmem->ownership_sampled ||
                          (pipe->upscaler_type == cfg.upscaler && pipe->upscaler_out_w == ip.output_width &&
                           pipe->upscaler_out_h == ip.output_height && pipe->fg_mode == cfg.fg_mode)) &&
                         keep_dmem.largest_free_bytes <= UINT64_MAX - up_credit) {
@@ -1877,9 +1901,15 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                  pipe->failed_fg_gen == cfg.generation &&
                  pipe->failed_fg_w == fg_target_w &&
                  pipe->failed_fg_h == fg_target_h);
+            /* LSFG 4 loads one verified graph pack independent of swapchain size;
+             * keep that instance across resolution changes and let prepare_swap_fg
+             * fail closed (originals) or resume when the game buffer matches the
+             * pack's own graph dimensions. */
+            const int      fg_keep_lsfg =
+                pipe->fg && pipe->fg_mode == (uint32_t)OPTI_FG_LSFG && pipe->fg_state;
             const int      fg_res_changed =
                 (have_swap || have_pub) && pipe->fg &&
-                pipe->fg_mode != (uint32_t)OPTI_FG_OFF &&
+                pipe->fg_mode != (uint32_t)OPTI_FG_OFF && !fg_keep_lsfg &&
                 (pipe->fg_out_w != fg_target_w || pipe->fg_out_h != fg_target_h);
             if (fg_latched_fail) {
                 pipe->fg_oom_disabled = 1u;
@@ -1969,6 +1999,10 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                 restore_live_ready_if_active(pipe);
             } else {
                 pipe->fg_multiplier = bd.effective_fg_multiplier;
+                if (pipe->fg_mode == (uint32_t)OPTI_FG_LSFG) {
+                    pipe->fg_out_w = fg_target_w;
+                    pipe->fg_out_h = fg_target_h;
+                }
             }
         }
         }
@@ -2031,6 +2065,11 @@ prepare_swap_fg:
                 const uint64_t lsfg_token = is_lsfg
                                                 ? opti_flip_pacer_real_flip_seq(pipe->flip_pacer)
                                                 : 0u;
+                uint32_t       lsfg_pack_w = 0u;
+                uint32_t       lsfg_pack_h = 0u;
+                uint32_t       lsfg_flow   = 0u;
+                int            lsfg_pack_known = 0;
+                int            lsfg_dims_ok = 0;
                 int            lsfg_reconfig = 0;
                 int            lsfg_need = 0;
                 int            lsfg_restart = 0;
@@ -2039,12 +2078,22 @@ prepare_swap_fg:
                 uint32_t       build_cap   = OPTI_FLIP_FG_MAX_WORDS - 64u;
 
                 if (is_lsfg) {
+                    lsfg_pack_known = opti_gpu_fg_lsfg_pack_info(pipe->fg_state,
+                                                                  &lsfg_pack_w,
+                                                                  &lsfg_pack_h,
+                                                                  &lsfg_flow);
+                    /* The verified pack is matched to the actual game swapchain
+                     * buffer, never to the monitor/VideoOut output resolution. */
+                    lsfg_dims_ok = (lsfg_pack_known && have_swap &&
+                                    swap_w > 0u && swap_h > 0u &&
+                                    swap_w == lsfg_pack_w && swap_h == lsfg_pack_h);
                     lsfg_reconfig = (pipe->lsfg_last_swap_gen != swap_gen ||
                                      pipe->lsfg_last_order_gen != order_gen ||
                                      pipe->lsfg_last_cfg_hash != fg_cfg_hash ||
                                      pipe->lsfg_last_hdr != swap_hdr ||
                                      pipe->lsfg_last_cut_seq != cut_seq);
-                    if (lsfg_token != 0u && sc_count >= OPTI_FLIP_SCANOUT_MIN) {
+                    if (lsfg_token != 0u && sc_count >= OPTI_FLIP_SCANOUT_MIN &&
+                        lsfg_dims_ok) {
                         if (lsfg_reconfig || lsfg_token != pipe->lsfg_built_token) {
                             lsfg_need = 1;
                         }
@@ -2255,10 +2304,12 @@ prepare_swap_fg:
                     if (st[0] && strstr(st, "unavailable")) {
                         set_preserved_frames_reason(pipe->last_degradation_reason,
                                                     sizeof(pipe->last_degradation_reason), st);
-                    } else if (have_swap && (swap_w != OPTI_LSFG4_FRAME_W || swap_h != OPTI_LSFG4_FRAME_H)) {
+                    } else if (have_swap && lsfg_pack_known &&
+                               (swap_w != lsfg_pack_w || swap_h != lsfg_pack_h)) {
                         char mismatch[96];
                         snprintf(mismatch, sizeof(mismatch),
-                                 "LSFG 4 needs 3840x2160 swapchain (got %ux%u)",
+                                 "LSFG4: pack %ux%u != game buffer %ux%u",
+                                 (unsigned)lsfg_pack_w, (unsigned)lsfg_pack_h,
                                  (unsigned)swap_w, (unsigned)swap_h);
                         set_preserved_frames_reason(pipe->last_degradation_reason,
                                                     sizeof(pipe->last_degradation_reason), mismatch);

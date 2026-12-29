@@ -1008,8 +1008,8 @@ static int module_tick_internal(OptiModuleRuntime *m, int fast_only) {
                 opti_dmem_probe(&m->cfg, pssr_live, &m->dmem);
                 m->dmem.ownership_sampled = 1u;
                 m->dmem.vk_at_probe = opti_vk_ctx_allocated_bytes(m->gpu.vk_ctx);
-                m->dmem.scanout_at_probe = (uint64_t)m->flip_pacer.scanout_alloc_count *
-                                           m->flip_pacer.scanout_bytes;
+                m->dmem.scanout_at_probe =
+                    opti_flip_pacer_owned_dmem_bytes(&m->flip_pacer);
                 if (m->dmem.free_probe_ok && m->boot_copy.dmem_budget_bytes > 0u &&
                     m->dmem.safe_budget_bytes > m->boot_copy.dmem_budget_bytes) {
                     m->dmem.safe_budget_bytes = m->boot_copy.dmem_budget_bytes;
@@ -1247,7 +1247,7 @@ static int module_tick_internal(OptiModuleRuntime *m, int fast_only) {
                     if (m->dmem.free_probe_ok) {
                         static const uint64_t k_sc_floor = UINT64_C(80) << 20;
                         const uint64_t        pacer_held =
-                            (uint64_t)m->flip_pacer.scanout_alloc_count * m->flip_pacer.scanout_bytes;
+                            opti_flip_pacer_owned_dmem_bytes(&m->flip_pacer);
                         const uint64_t sc_credit = m->dmem.ownership_sampled ? m->dmem.scanout_at_probe : pacer_held;
                         const uint64_t vk_now = opti_vk_ctx_allocated_bytes(m->gpu.vk_ctx);
                         const uint64_t added = m->dmem.ownership_sampled && vk_now > m->dmem.vk_at_probe

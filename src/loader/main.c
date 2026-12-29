@@ -101,6 +101,7 @@ typedef struct OptiDaemon {
     int                gy04_scope;
     int32_t            gy04_last_claim_pid;
     uint8_t            gy12_active;
+    OptiParamIdentityCache param_identity;
     OptiGtaVersionCache gta_version;
     uint64_t           attach_done_ms;
 } OptiDaemon;
@@ -364,15 +365,17 @@ static void lc_on_drain_and_teardown(void *user, int target_already_exiting) {
             }
         }
         {
-            int boot_crash = opti_early_diet_teardown_is_boot_crash(d->inject.injected,
-                                                                    d->inject.loader_spawned,
-                                                                    (int)d->early_diet_saw_frames,
-                                                                    d->attach_done_ms,
-                                                                    now_ms,
-                                                                    hb_ms,
-                                                                    d->cfg.upscaler,
-                                                                    d->cfg.fg_mode,
-                                                                    tel_ptr);
+            int boot_crash = opti_early_diet_teardown_is_boot_crash_ex(
+                d->inject.injected,
+                d->inject.loader_spawned,
+                (int)d->early_diet_saw_frames,
+                d->attach_done_ms,
+                now_ms,
+                hb_ms,
+                d->cfg.upscaler,
+                d->cfg.fg_mode,
+                tel_ptr,
+                d->hfw03_cut_mib != 0u);
             if (!boot_crash && d->gy12_active && !d->early_diet_saw_frames) {
                 /* GY starts with forced OFF/OFF, so the shared helper treats
                  * zero frames as legitimate passthrough. GY25 has no marker:
@@ -491,6 +494,7 @@ static void lc_on_drain_and_teardown(void *user, int target_already_exiting) {
     d->hfw03_cut_mib               = 0u;
     d->gy04_scope                  = 0;
     d->gy12_active                 = 0u;
+    opti_param_identity_reset(&d->param_identity);
     opti_gta_version_reset(&d->gta_version);
     d->attach_done_ms              = 0u;
 #ifdef __PROSPERO__
@@ -783,11 +787,12 @@ static void attach_to_game(OptiDaemon            *d,
     uint32_t          fp_total        = 0u;
     const int         orig_allow_disk = opti_rest_allow_disk_io(&d->rest);
     int               hfw_target      = 0;
+    int               allow_metaphor_got_reloc = 0;
 #ifdef __PROSPERO__
     int               diet_skipped_nodiet = 0;
     int               gy04_target = 0;
     int               gy12_active = 0;
-    char              gy_version[32] = {0};
+    const char       *gy_version = "";
 #endif
 
     /* Defer synchronous log file I/O until AFTER early DMEM GOT hooks land */
@@ -806,6 +811,7 @@ static void attach_to_game(OptiDaemon            *d,
     d->hfw03_cut_mib               = 0u;
     d->gy04_scope                  = 0;
     d->gy12_active                 = 0u;
+    opti_param_identity_reset(&d->param_identity);
     opti_gta_version_reset(&d->gta_version);
     d->attach_done_ms              = 0u;
 #ifdef __PROSPERO__
@@ -814,11 +820,8 @@ static void attach_to_game(OptiDaemon            *d,
      * live-module reattach. Unknown version blocks generic diet too. */
     if (d->dmem.console_model == (uint32_t)OPTI_CONSOLE_BASE &&
         strcmp(proc->title_id, OPTI_GY04_TITLE) == 0) {
-        char gy_name[128];
-        char gy_path[192];
-        if (opti_proc_read_param_json(proc->title_id, gy_name, gy_version, gy_path) != 0) {
-            gy_version[0] = '\0';
-        }
+        (void)opti_param_identity_read_cached(&d->param_identity, proc->title_id);
+        gy_version = opti_param_identity_version(&d->param_identity);
         gy04_target = opti_gy04_scope(proc->title_id, gy_version, d->dmem.console_model);
         d->gy04_scope = gy04_target;
         if (gy04_target) {
@@ -846,20 +849,20 @@ static void attach_to_game(OptiDaemon            *d,
                     opti_profile_init(&d->active_profile);
                     (void)opti_profile_resolve_for_title(proc->title_id, d->profiles_dir,
                                                          &d->active_profile);
-                    {
-                        char pj_name[128];
-                        char pj_ver[32];
-                        char pj_path[192];
-                        if (opti_proc_read_param_json(proc->title_id, pj_name, pj_ver, pj_path) == 0 &&
-                            (strcmp(d->active_profile.id, "default") == 0 ||
-                             d->active_profile.game_name[0] == '\0' ||
-                             strstr(d->active_profile.game_name, "Generic PS5") != NULL)) {
+                    (void)opti_param_identity_read_cached(&d->param_identity, proc->title_id);
+                    if (d->param_identity.known &&
+                        (strcmp(d->active_profile.id, "default") == 0 ||
+                         d->active_profile.game_name[0] == '\0' ||
+                         strstr(d->active_profile.game_name, "Generic PS5") != NULL)) {
+                        if (d->param_identity.name[0] != '\0') {
                             snprintf(d->active_profile.game_name,
-                                     sizeof(d->active_profile.game_name), "%.95s", pj_name);
-                            if (pj_ver[0] != '\0') {
-                                snprintf(d->active_profile.min_game_version,
-                                         sizeof(d->active_profile.min_game_version), "%.23s", pj_ver);
-                            }
+                                     sizeof(d->active_profile.game_name), "%.95s",
+                                     d->param_identity.name);
+                        }
+                        if (d->param_identity.version[0] != '\0') {
+                            snprintf(d->active_profile.min_game_version,
+                                     sizeof(d->active_profile.min_game_version), "%.23s",
+                                     d->param_identity.version);
                         }
                     }
                     pthread_mutex_lock(&g_config_mu);
@@ -893,17 +896,26 @@ static void attach_to_game(OptiDaemon            *d,
      * A failed later read must never erase a verified version or let risky
      * generic diet/profile automation run before identification. */
     if (opti_gta_title_id(proc->title_id)) {
-        char gv_name[128] = {0};
-        char gv_ver[32]   = {0};
-        char gv_path[192] = {0};
-        const int gv_ok = (opti_proc_read_param_json(proc->title_id, gv_name, gv_ver, gv_path) == 0);
-        (void)opti_gta_version_merge(&d->gta_version, gv_ok, gv_ver);
+        const int gv_ok = opti_param_identity_read_cached(&d->param_identity, proc->title_id);
+        (void)opti_gta_version_merge(&d->gta_version, gv_ok,
+                                     opti_param_identity_version(&d->param_identity));
         if (!d->gta_version.known) {
             opti_core_logf((uint8_t)OPTI_LOG_WARN, "compat",
                            "GTA VI %s: version identification failed; risky diet/profile automation disabled until recognized",
                            proc->title_id);
         }
     }
+    /* Exact Metaphor PPSA20800 01.013.000 Base is the only confirmed layout
+     * where dynsec r_offset is image-base-relative while vaddrbase=0x400000.
+     * Read its already-cheap param identity before fast discovery; all other
+     * titles/versions keep the legacy relocation path. */
+    if (d->dmem.console_model == (uint32_t)OPTI_CONSOLE_BASE &&
+        strcmp(proc->title_id, "PPSA20800") == 0) {
+        (void)opti_param_identity_read_cached(&d->param_identity, proc->title_id);
+    }
+    allow_metaphor_got_reloc = opti_ps5_metaphor_reloc_scope(
+        proc->title_id, opti_param_identity_version(&d->param_identity),
+        d->dmem.console_model);
     /* Fast-path Universal Early Direct Memory Diet FIRST (before opti_dmem_probe,
      * opendir(profiles_dir), param.json, and 512-PRX discovery).
      * Uses tight non-stopping polling (ZERO SIGSTOP/SIGCONT signals so libScePad /
@@ -928,13 +940,10 @@ static void attach_to_game(OptiDaemon            *d,
          * on PS5 Base so all other launches keep the fast no-disk path. */
         if (d->dmem.console_model == (uint32_t)OPTI_CONSOLE_BASE &&
             strcmp(proc->title_id, OPTI_HFW_TITLE_ID) == 0) {
-            char pj_name[128];
-            char pj_ver[32];
-            char pj_path[192];
-            if (opti_proc_read_param_json(proc->title_id, pj_name, pj_ver, pj_path) == 0) {
-                hfw_target = opti_title_is_hfw_base(d->dmem.console_model,
-                                                    proc->title_id, pj_ver);
-            }
+            (void)opti_param_identity_read_cached(&d->param_identity, proc->title_id);
+            hfw_target = opti_title_is_hfw_base(
+                d->dmem.console_model, proc->title_id,
+                opti_param_identity_version(&d->param_identity));
         }
         g_opti_hfw12_want = hfw_target;
 
@@ -951,6 +960,19 @@ static void attach_to_game(OptiDaemon            *d,
                     diet_mode    = ov_cfg.mem_diet_mode;
                     eff_upscaler = ov_cfg.upscaler;
                     eff_force120 = ov_cfg.force_120hz;
+                }
+            }
+            {
+                const char *early_identity_ver =
+                    opti_param_identity_version(&d->param_identity);
+                if (opti_hfw_identity_unknown_base(d->dmem.console_model, proc->title_id,
+                                                    early_identity_ver)) {
+                    if (opti_title_has_early_diet_nodiet(d->data_dir, proc->title_id)) {
+                        diet_skipped_nodiet = 1;
+                    }
+                    opti_core_logf((uint8_t)OPTI_LOG_INFO, "compat",
+                        "HFW %s: version identification failed; generic early-diet automation suppressed until identified",
+                        proc->title_id);
                 }
             }
             if (opti_gta_1003_generic_diet_blocked(proc->title_id, gta_ver)) {
@@ -975,8 +997,14 @@ static void attach_to_game(OptiDaemon            *d,
                     gy_eligible, (unsigned)diet_mode, (unsigned)eff_upscaler,
                     (unsigned)eff_force120, diet_skipped_nodiet, (unsigned)live_cfg.fg_mode);
             } else if (diet_mode == (uint32_t)OPTI_MEM_DIET_ON) {
-                if (opti_title_has_early_diet_nodiet(d->data_dir, proc->title_id)) {
-                    diet_skipped_nodiet = 1;
+                const int nodiet = opti_title_has_early_diet_nodiet(d->data_dir, proc->title_id);
+                if (!opti_generic_early_diet_allowed(
+                        d->dmem.console_model, proc->title_id,
+                        opti_param_identity_version(&d->param_identity),
+                        diet_mode, 0, nodiet)) {
+                    if (nodiet) {
+                        diet_skipped_nodiet = 1;
+                    }
                 } else {
                     const uint64_t max_cut = opti_title_early_diet_max_cut_bytes(d->data_dir, proc->title_id);
                     want_early_diet = 1;
@@ -984,7 +1012,12 @@ static void attach_to_game(OptiDaemon            *d,
                 }
             } else if (diet_mode == (uint32_t)OPTI_MEM_DIET_AUTO) {
                 const uint64_t auto_cut = opti_title_early_diet_cut_bytes(d->data_dir, proc->title_id);
-                if (auto_cut > 0u) {
+                if (auto_cut > 0u &&
+                    opti_generic_early_diet_allowed(
+                        d->dmem.console_model, proc->title_id,
+                        opti_param_identity_version(&d->param_identity),
+                        diet_mode, 1,
+                        opti_title_has_early_diet_nodiet(d->data_dir, proc->title_id))) {
                     want_early_diet = 1;
                     cut_bytes       = (auto_cut >= (UINT64_C(512) << 20))
                                           ? auto_cut
@@ -998,11 +1031,14 @@ static void attach_to_game(OptiDaemon            *d,
         }
         if (hfw_target) {
             /* HFW03: exact title/version/Base profile keeps its own marker and
-             * instruction signature. Diet OFF and 120 Hz still disable the cut. */
-            hfw03_cut_mib = (diet_mode != (uint32_t)OPTI_MEM_DIET_OFF &&
-                             !eff_force120 && orig_allow_disk)
-                                ? opti_hfw03_cut_mib(d->data_dir)
-                                : 0u;
+             * instruction signature. Diet OFF, 120 Hz and authoritative v2+
+             * .nodiet markers disable the cut without modifying the marker. */
+            if (opti_title_has_early_diet_nodiet(d->data_dir, proc->title_id)) {
+                diet_skipped_nodiet = 1;
+            }
+            hfw03_cut_mib = opti_hfw03_selected_cut_mib(d->data_dir, proc->title_id,
+                                                         diet_mode, (int)eff_force120,
+                                                         orig_allow_disk);
             cut_bytes      = (uint64_t)hfw03_cut_mib << 20;
             want_early_diet = hfw03_cut_mib > 0u;
             if (hfw03_cut_mib > 0u) {
@@ -1054,7 +1090,8 @@ static void attach_to_game(OptiDaemon            *d,
                     gy_done = gy_rc != OPTI_GY04_NOT_READY;
                 }
                 if (!fast_ready && !va_done) {
-                    if (opti_eboot_discover_dmem_fast_ps5(proc->pid, eboot_info) == 0 &&
+                    if (opti_eboot_discover_dmem_fast_ps5(proc->pid, eboot_info,
+                                                          allow_metaphor_got_reloc) == 0 &&
                         eboot_info->eboot_base != 0u && eboot_info->cave_va != 0u &&
                         (eboot_info->has_dynsec_got_map != 0u || disc_try >= 5)) {
                         fast_ready = 1;
@@ -1172,41 +1209,50 @@ static void attach_to_game(OptiDaemon            *d,
     }
 
     {
-        char pj_name[128] = {0};
-        char pj_ver[32]   = {0};
-        char pj_path[192] = {0};
         memset(&d->auto_diag_scratch, 0, sizeof(d->auto_diag_scratch));
-        const int pj_ok = (opti_proc_read_param_json(proc->title_id, pj_name, pj_ver, pj_path) == 0);
-        if (pj_ok) {
+        (void)opti_param_identity_read_cached(&d->param_identity, proc->title_id);
+        const int identity_known = d->param_identity.known;
+        if (opti_gta_title_id(proc->title_id)) {
+            (void)opti_gta_version_merge(&d->gta_version, identity_known,
+                                         opti_param_identity_version(&d->param_identity));
+        }
+        if (identity_known) {
             snprintf(d->auto_diag_scratch.param_json_name,
-                     sizeof(d->auto_diag_scratch.param_json_name), "%.127s", pj_name);
+                     sizeof(d->auto_diag_scratch.param_json_name), "%.127s",
+                     d->param_identity.name);
             snprintf(d->auto_diag_scratch.param_json_version,
-                     sizeof(d->auto_diag_scratch.param_json_version), "%.31s", pj_ver);
+                     sizeof(d->auto_diag_scratch.param_json_version), "%.31s",
+                     d->param_identity.version);
             snprintf(d->auto_diag_scratch.param_json_path,
-                     sizeof(d->auto_diag_scratch.param_json_path), "%.191s", pj_path);
+                     sizeof(d->auto_diag_scratch.param_json_path), "%.191s",
+                     d->param_identity.path);
             if (strcmp(d->active_profile.id, "default") == 0 ||
                 d->active_profile.game_name[0] == '\0' ||
                 strstr(d->active_profile.game_name, "Generic PS5") != NULL) {
-                snprintf(d->active_profile.game_name, sizeof(d->active_profile.game_name),
-                         "%.95s", pj_name);
-                if (pj_ver[0] != '\0') {
+                if (d->param_identity.name[0] != '\0') {
+                    snprintf(d->active_profile.game_name,
+                             sizeof(d->active_profile.game_name), "%.95s",
+                             d->param_identity.name);
+                }
+                if (d->param_identity.version[0] != '\0') {
                     snprintf(d->active_profile.min_game_version,
-                             sizeof(d->active_profile.min_game_version), "%.23s", pj_ver);
+                             sizeof(d->active_profile.min_game_version), "%.23s",
+                             d->param_identity.version);
                 }
             }
             opti_core_logf((uint8_t)OPTI_LOG_INFO, "autodetect",
                            "identity: %s -> '%s' ver=%s (%s)",
-                           proc->title_id, pj_name, pj_ver[0] ? pj_ver : "?", pj_path);
+                           proc->title_id, d->param_identity.name,
+                           d->param_identity.version[0] ? d->param_identity.version : "?",
+                           d->param_identity.path);
         }
-        if (opti_gta_title_id(proc->title_id)) {
-            (void)opti_gta_version_merge(&d->gta_version, pj_ok, pj_ver);
-            if (d->gta_version.known) {
-                snprintf(d->auto_diag_scratch.param_json_version,
-                         sizeof(d->auto_diag_scratch.param_json_version),
-                         "%.31s", d->gta_version.version);
-            }
+        if (opti_gta_title_id(proc->title_id) && d->gta_version.known) {
+            snprintf(d->auto_diag_scratch.param_json_version,
+                     sizeof(d->auto_diag_scratch.param_json_version),
+                     "%.31s", d->gta_version.version);
         }
     }
+    const char *identity_ver = opti_param_identity_version(&d->param_identity);
 
     /* GTA VI 01.003.001 (or an unresolved GTA VI revision): gta-vi profile
      * carries 01.002.x patch/hook sites that cannot be trusted. Keep generic
@@ -1231,14 +1277,14 @@ static void attach_to_game(OptiDaemon            *d,
 
 #ifdef __PROSPERO__
     hfw_target = opti_title_is_hfw_base(d->dmem.console_model, proc->title_id,
-                                        d->auto_diag_scratch.param_json_version);
+                                        identity_ver);
     g_opti_hfw12_want = hfw_target;
     OptiCompatRule compat;
     const int compat_src = opti_compat_resolve(d->profiles_dir, proc->title_id,
-        d->auto_diag_scratch.param_json_version, d->dmem.console_model,
+        identity_ver, d->dmem.console_model,
         d->active_profile.engine, &compat);
     opti_core_logf(OPTI_LOG_INFO, "compat", "%s v%s policy=%s r%u %s native60=%u wait_swap=%u defer120=%u prefer60=%u guard=%u",
-        proc->title_id, d->auto_diag_scratch.param_json_version, compat.id, compat.revision,
+        proc->title_id, identity_ver, compat.id, compat.revision,
         compat_src > 0 ? "test" : (compat_src < 0 ? "test rejected, embedded" : "embedded"),
         (unsigned)compat.native60, (unsigned)compat.wait_swap, (unsigned)compat.defer120, (unsigned)compat.prefer60, (unsigned)compat.guard);
 #endif
@@ -1300,7 +1346,8 @@ static void attach_to_game(OptiDaemon            *d,
         int disc_try;
         memset(eboot_info, 0, sizeof(*eboot_info));
         for (disc_try = 0; disc_try < 10; ++disc_try) {
-            if (opti_eboot_discover_ps5(proc->pid, eboot_info) == 0 && eboot_info->eboot_base != 0u) {
+            if (opti_eboot_discover_ps5(proc->pid, eboot_info, allow_metaphor_got_reloc) == 0 &&
+                eboot_info->eboot_base != 0u) {
                 break;
             }
             if (opti_proc_query_state(proc->pid) == OPTI_PROC_GONE) {
@@ -1465,11 +1512,15 @@ static void attach_to_game(OptiDaemon            *d,
     /* 3a. Deferred Universal Early Direct Memory Diet fallback if config loaded above enabled ON
      * (or if no model-applicable mem_diet byte patches applied and tight_dmem flag is armed). */
     const int deferred_nodiet = opti_title_has_early_diet_nodiet(d->data_dir, proc->title_id);
+    const int hfw_identity_unknown = opti_hfw_identity_unknown_base(
+        d->dmem.console_model, proc->title_id, identity_ver);
     if (hfw_target) {
         if (!d->inject.dmem_diet_hooked && d->mem_diet_patches_applied == 0u &&
             d->cfg.mem_diet_mode != (uint32_t)OPTI_MEM_DIET_OFF &&
             !d->cfg.force_120hz && orig_allow_disk) {
-            uint32_t cut_mib = opti_hfw03_cut_mib(d->data_dir);
+            uint32_t cut_mib = opti_hfw03_selected_cut_mib(
+                d->data_dir, proc->title_id, d->cfg.mem_diet_mode,
+                (int)d->cfg.force_120hz, orig_allow_disk);
             uint8_t  sig[OPTI_HFW03_SIG_BYTES] = {0};
             if (cut_mib != 0u &&
                 (opti_proc_mem_read(proc->pid, OPTI_HFW03_SIG_VA,
@@ -1489,7 +1540,7 @@ static void attach_to_game(OptiDaemon            *d,
                     d->hfw03_cut_mib = cut_mib;
                     opti_core_logf((uint8_t)OPTI_LOG_INFO, "loader",
                                    "HFW03 deferred early diet for %s %s: cut=%u MiB",
-                                   proc->title_id, d->auto_diag_scratch.param_json_version,
+                                   proc->title_id, identity_ver,
                                    (unsigned)cut_mib);
                     if (d->inject.va_guard_hooked && d->inject.va_guard_once_va != 0u &&
                         d->inject.dmem_diet_data_va != 0u) {
@@ -1516,10 +1567,21 @@ static void attach_to_game(OptiDaemon            *d,
         opti_core_logf((uint8_t)OPTI_LOG_INFO, "compat",
             "GTA VI %s: deferred generic early diet refused for %s (unverified/unknown memory profile)",
             d->gta_version.known ? d->gta_version.version : "(unknown)", proc->title_id);
+    } else if (hfw_identity_unknown) {
+        if (deferred_nodiet) {
+            diet_skipped_nodiet = 1;
+        }
+        opti_core_logf((uint8_t)OPTI_LOG_INFO, "compat",
+            "HFW %s: version identification failed; deferred generic early diet refused until identified",
+            proc->title_id);
     } else if (!d->inject.dmem_diet_hooked && d->mem_diet_patches_applied == 0u &&
-        ((d->cfg.mem_diet_mode == (uint32_t)OPTI_MEM_DIET_ON && !deferred_nodiet) ||
-         (d->cfg.mem_diet_mode == (uint32_t)OPTI_MEM_DIET_AUTO &&
-          opti_title_should_arm_auto_early_diet(d->data_dir, proc->title_id)))) {
+        opti_generic_early_diet_allowed(
+            d->dmem.console_model, proc->title_id, identity_ver,
+            d->cfg.mem_diet_mode,
+            d->cfg.mem_diet_mode == (uint32_t)OPTI_MEM_DIET_AUTO
+                ? opti_title_should_arm_auto_early_diet(d->data_dir, proc->title_id)
+                : 0,
+            deferred_nodiet)) {
         const uint64_t auto_cut  = opti_title_early_diet_cut_bytes(d->data_dir, proc->title_id);
         const uint64_t max_cut   = opti_title_early_diet_max_cut_bytes(d->data_dir, proc->title_id);
         const uint64_t on_cut    = opti_dmem_diet_on_cut_bytes(max_cut, d->cfg.upscaler);
@@ -1566,7 +1628,7 @@ static void attach_to_game(OptiDaemon            *d,
     /* 3b. Optional Universal HDMI 120 Hz Negotiator FIRST (games call sceVideoOutOpen before RegisterBuffers2!) */
     const int native_refresh = opti_keep_native_refresh(
         compat.defer120 && d->dmem.console_model == OPTI_CONSOLE_BASE, proc->title_id,
-        d->auto_diag_scratch.param_json_version, d->patches_applied, d->patches_skipped);
+        identity_ver, d->patches_applied, d->patches_skipped);
     OptiDmemSnapshot display_mem = d->dmem;
     if (compat.defer120 && d->dmem.console_model == OPTI_CONSOLE_BASE && d->cfg.force_120hz && !native_refresh) {
         OptiDmemSnapshot fresh;
@@ -1635,8 +1697,8 @@ static void attach_to_game(OptiDaemon            *d,
 
     memset(&d->adapter_ctx, 0, sizeof(d->adapter_ctx));
     d->adapter_ctx.title_id        = d->lifecycle.attached_title;
-    d->adapter_ctx.game_version    = d->auto_diag_scratch.param_json_version[0] != '\0'
-                                         ? d->auto_diag_scratch.param_json_version
+    d->adapter_ctx.game_version    = identity_ver[0] != '\0'
+                                         ? identity_ver
                                          : d->active_profile.min_game_version;
     d->adapter_ctx.eboot_base      = eboot_base;
     d->adapter_ctx.eboot_size      = eboot_size;
@@ -1706,9 +1768,10 @@ static void attach_to_game(OptiDaemon            *d,
 #endif
         strncpy(boot->shared_state_path, d->shm_path, sizeof(boot->shared_state_path) - 1u);
         strncpy(boot->title_id, d->lifecycle.attached_title, sizeof(boot->title_id) - 1u);
-        strncpy(boot->game_version, d->active_profile.min_game_version, sizeof(boot->game_version) - 1u);
-        strncpy(boot->param_version, d->auto_diag_scratch.param_json_version,
-                sizeof(boot->param_version) - 1u);
+        strncpy(boot->game_version,
+                identity_ver[0] != '\0' ? identity_ver : d->active_profile.min_game_version,
+                sizeof(boot->game_version) - 1u);
+        strncpy(boot->param_version, identity_ver, sizeof(boot->param_version) - 1u);
         strncpy(boot->data_dir, d->data_dir, sizeof(boot->data_dir) - 1u);
         boot->active_profile = d->active_profile;
 
@@ -1740,7 +1803,9 @@ static void attach_to_game(OptiDaemon            *d,
                 }
             }
             if (inj_rc == 0) {
-                if ((d->inject.dmem_diet_hooked && !hfw_target) || gy12_active) {
+                if (opti_early_diet_boot_watch_should_arm_after_inject(
+                        d->inject.dmem_diet_hooked, hfw_target,
+                        d->hfw03_cut_mib, gy12_active)) {
                     d->early_diet_boot_watch = 1u;
                     d->attach_done_ms        = opti_core_now_ms();
                 }
@@ -1762,7 +1827,10 @@ static void attach_to_game(OptiDaemon            *d,
                 if (inj_rc == -14 &&
                     strstr(d->inject.last_detail, "stage=0xe1") != NULL &&
                     d->mem_diet_patches_applied == 0u &&
-                    !d->tight_dmem_recorded) {
+                    !d->tight_dmem_recorded &&
+                    opti_tight_dmem_automation_allowed(d->dmem.console_model,
+                                                       proc->title_id,
+                                                       identity_ver)) {
                     d->tight_dmem_recorded = 1u;
                     (void)opti_title_mark_tight_dmem(d->data_dir, proc->title_id, 0u,
                                                      opti_rest_allow_disk_io(&d->rest));
@@ -2296,6 +2364,10 @@ int main(int argc, char **argv) {
         if (daemon.lifecycle.state == (uint32_t)OPTI_STATE_ACTIVE &&
             daemon.inject.injected &&
             daemon.shm != NULL &&
+            opti_tight_dmem_automation_allowed(
+                daemon.dmem.console_model,
+                daemon.lifecycle.attached_title,
+                opti_param_identity_version(&daemon.param_identity)) &&
             !opti_gta_1003_generic_diet_blocked(
                 daemon.lifecycle.attached_title,
                 daemon.gta_version.known ? daemon.gta_version.version : "") &&

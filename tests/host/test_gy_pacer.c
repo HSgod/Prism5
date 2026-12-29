@@ -380,6 +380,8 @@ static void test_gy23_metadata_and_source_dcc(void) {
     assert(p.reg_set_index == 3 && p.reg_start_index == 12);
     assert(p.gen_buf_count == 2u && p.gen_bufs[0] == 12 && p.gen_bufs[1] == 13);
     assert(g_meta_alloc == 2u && g_scan_alloc == 2u);
+    assert(p.scanout_alloc_count == 2u && p.scanout_bytes == (UINT64_C(32) << 20));
+    assert(opti_flip_pacer_owned_dmem_bytes(&p) == (UINT64_C(68) << 20));
     assert(g_reg_call_count == 1u && g_reg_calls[0].set == 3 &&
            g_reg_calls[0].start == 12 && g_reg_calls[0].count == 2);
     assert(g_reg_calls[0].metadata[0] == (uint8_t *)p.gy23_meta_va[0] + 0x8000u);
@@ -390,6 +392,13 @@ static void test_gy23_metadata_and_source_dcc(void) {
         memcpy(reg_attr, g_reg_calls[0].attr, sizeof(reg_attr));
         assert(reg_attr[6] == 0x208u);
     }
+    /* Re-ensuring/re-applying the same generator never double-counts metadata
+     * or reallocates already owned planes. */
+    assert(opti_flip_pacer_ensure_buffers(&p) == 0);
+    assert(opti_flip_pacer_gy23_next(&p) == 2);
+    assert(opti_flip_pacer_owned_dmem_bytes(&p) == (UINT64_C(68) << 20));
+    assert(g_meta_alloc == 2u && g_scan_alloc == 2u &&
+           g_meta_free == 0u && g_scan_free == 0u);
     for (i = 0u; i < 2u; ++i) {
         const uint8_t *m = (const uint8_t *)p.gy23_meta_va[i];
         assert(m != NULL && m[0] == 0xFFu && m[0x7FFFu] == 0xFFu &&
@@ -397,6 +406,7 @@ static void test_gy23_metadata_and_source_dcc(void) {
     }
     opti_flip_pacer_shutdown(&p);
     assert(g_meta_free == 2u && g_scan_free == 2u);
+    assert(opti_flip_pacer_owned_dmem_bytes(&p) == 0u);
 
     /* Missing/out-of-range metadata delta fails closed before any allocation. */
     gy_reset_mocks();
@@ -423,6 +433,8 @@ static void test_gy23_metadata_and_source_dcc(void) {
     assert(opti_flip_pacer_ensure_buffers(&p) == 0);
     assert(p.buffers_registered == 1u && p.reg_set_index == 3 && p.reg_start_index == 12);
     assert(g_meta_alloc == 0u && g_scan_alloc == 2u && g_reg_call_count == 1u);
+    assert(p.scanout_alloc_count == 2u && p.scanout_bytes == (UINT64_C(32) << 20));
+    assert(opti_flip_pacer_owned_dmem_bytes(&p) == (UINT64_C(64) << 20));
     assert(g_reg_calls[0].metadata[0] == NULL && g_reg_calls[0].metadata[1] == NULL);
     assert(g_reg_calls[0].reserved0[0] == NULL && g_reg_calls[0].reserved0[1] == NULL);
     {
@@ -431,6 +443,26 @@ static void test_gy23_metadata_and_source_dcc(void) {
         assert(reg_attr[6] == 0u && reg_attr[4] == UINT64_C(0x8000000022000000));
     }
     opti_flip_pacer_shutdown(&p);
+    assert(opti_flip_pacer_owned_dmem_bytes(&p) == 0u);
+
+    /* Partial GY23 metadata allocation failure releases the first plane,
+     * scanouts, and ownership accounting without leaked credits. */
+    gy_reset_mocks();
+    gy_init_pacer(&p, 1, NULL);
+    gb[0].metadata = (void *)(uintptr_t)UINT64_C(0x702000000);
+    gy_test_attr(attr, UINT64_C(0x8100000022000000), 0x208u);
+    assert(opti_flip_pacer_on_register_buffers2(&p, 9, 1, 2, gb, 2, attr, 0, NULL) == 0);
+    assert(opti_flip_pacer_gy23_next(&p) == 2);
+    opti_flip_pacer_set_enabled(&p, 1, (uint32_t)OPTI_FG_MULT_X2, 0);
+    g_meta_alloc = 1u; /* first plane succeeds, second fails */
+    assert(opti_flip_pacer_ensure_buffers(&p) == -2);
+    assert(p.buffers_registered == 0u && p.scanout_alloc_count == 0u);
+    assert(p.gy23_meta_va[0] == NULL && p.gy23_meta_va[1] == NULL);
+    assert(g_meta_alloc == 2u && g_meta_free == 1u);
+    assert(g_scan_alloc == 2u && g_scan_free == 2u);
+    assert(opti_flip_pacer_owned_dmem_bytes(&p) == 0u);
+    opti_flip_pacer_shutdown(&p);
+    assert(opti_flip_pacer_owned_dmem_bytes(&p) == 0u);
 
     /* Native opt=0 registration refusal retries once with opt=8, fail-closed. */
     gy_reset_mocks();
@@ -628,6 +660,103 @@ static void test_gy26_budget_hypothesis(void) {
     assert(opti_gpu_pipeline_shutdown_checked(&pipe4));
     assert(opti_gpu_pipeline_shutdown_checked(&pipe5));
     puts("GY26 running-LSFG budget before/after/reconfigure/release/OOM PASS");
+}
+
+static void test_gy23_metadata_budget_accounting(void) {
+    static OptiGpuPipeline pipe;
+    static OptiFlipPacer   pacer;
+    OptiVideoOutBuffer     gb[2];
+    uint64_t               attr[10];
+    OptiConfig             cfg;
+    OptiDmemSnapshot       dm;
+
+    opti_backend_reset_registry();
+    opti_backend_register_builtins();
+    opti_fg_backend_reset_registry();
+    opti_fg_backend_register_builtins();
+
+    /* Real compressed GY23 registration allocates 2x32 MiB scanout + 2x2 MiB
+     * metadata = 68 MiB pacer-owned DMEM. */
+    gy_reset_mocks();
+    gy_init_pacer(&pacer, 1, NULL);
+    memset(gb, 0, sizeof(gb));
+    gb[0].data     = (void *)(uintptr_t)UINT64_C(0x700000000);
+    gb[1].data     = (void *)(uintptr_t)UINT64_C(0x704000000);
+    gb[0].metadata = (void *)(uintptr_t)UINT64_C(0x702000000);
+    gy_test_attr(attr, UINT64_C(0x8100000022000000), 0x208u);
+    assert(opti_flip_pacer_on_register_buffers2(&pacer, 9, 1, 2, gb, 2, attr, 0, NULL) == 0);
+    assert(opti_flip_pacer_gy23_next(&pacer) == 2);
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 0);
+    assert(opti_flip_pacer_ensure_buffers(&pacer) == 0);
+    assert(pacer.buffers_registered == 1u);
+    assert(opti_flip_pacer_owned_dmem_bytes(&pacer) == (UINT64_C(68) << 20));
+    /* This host test drives only budget accounting; skip the swap-FG block
+     * build path that would overwrite the degradation reason with missing-pack text. */
+    pacer.swap_captured  = 0u;
+    pacer.swap_buf_count = 0u;
+
+    memset(&pipe, 0, sizeof(pipe));
+    assert(opti_gpu_pipeline_init(&pipe, (uint32_t)OPTI_CONSOLE_BASE) == 0);
+    pipe.keep_running_lsfg = 1u;
+    opti_gpu_pipeline_attach_flip_pacer(&pipe, &pacer);
+
+    opti_config_init_defaults(&cfg);
+    cfg.upscaler      = (uint32_t)OPTI_UPSCALER_OFF;
+    cfg.fg_mode       = (uint32_t)OPTI_FG_LSFG;
+    cfg.fg_multiplier = (uint32_t)OPTI_FG_MULT_X2;
+    cfg.output_width  = 3840u;
+    cfg.output_height = 2160u;
+
+    gy_test_dmem(&dm, 4096u);
+    dm.ownership_sampled = 0u;
+    dm.scanout_at_probe  = 0u;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dm) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG && pipe.fg_state != NULL);
+    assert(pipe.fg_vram_bytes == (UINT64_C(68) << 20));
+
+    /* The module probe snapshots pacer ownership via the shared helper, so
+     * metadata is included once. Sampled ownership is paired with the sampled
+     * free probe and must be used alone (never add current metadata on top). */
+    dm.ownership_sampled  = 1u;
+    dm.scanout_at_probe   = UINT64_C(64) << 20; /* stale scanout-only sample */
+    dm.total_free_bytes   = UINT64_C(80) << 20;
+    dm.largest_free_bytes = dm.total_free_bytes;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dm) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG);
+    assert(strstr(pipe.last_degradation_reason, "keep LSFG") != NULL); /* 80+64<148 */
+    dm.scanout_at_probe   = opti_flip_pacer_owned_dmem_bytes(&pacer);
+    assert(dm.scanout_at_probe == (UINT64_C(68) << 20));
+    dm.total_free_bytes   = UINT64_C(80) << 20;
+    dm.largest_free_bytes = dm.total_free_bytes;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dm) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG);
+    assert(strstr(pipe.last_degradation_reason, "keep LSFG") == NULL); /* 80+68=148 */
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dm) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG);
+    assert(strstr(pipe.last_degradation_reason, "keep LSFG") == NULL);
+    dm.total_free_bytes   = UINT64_C(79) << 20;
+    dm.largest_free_bytes = dm.total_free_bytes;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dm) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG);
+    assert(strstr(pipe.last_degradation_reason, "keep LSFG") != NULL); /* 79+68<148 */
+
+    /* 32 MiB keep floor remains based on true free memory with GY23 active. */
+    dm.total_free_bytes   = UINT64_C(32) << 20;
+    dm.largest_free_bytes = dm.total_free_bytes;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dm) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG);
+    assert(strstr(pipe.last_degradation_reason, "keep LSFG") != NULL);
+    dm.total_free_bytes   = (UINT64_C(32) << 20) - 1u;
+    dm.largest_free_bytes = dm.total_free_bytes;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dm) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_OFF && pipe.fg_state == NULL);
+
+    opti_gpu_pipeline_attach_flip_pacer(&pipe, NULL);
+    assert(opti_gpu_pipeline_shutdown_checked(&pipe));
+    opti_flip_pacer_shutdown(&pacer);
+    assert(opti_flip_pacer_owned_dmem_bytes(&pacer) == 0u);
+    assert(g_meta_free == 2u && g_scan_free == 2u);
+    puts("GY23 metadata ownership alloc/switch/free + budget thresholds PASS");
 }
 
 static uint32_t *gy_pacer_prepare_big_lsfg(OptiFlipPacer *p, uint32_t n) {
@@ -835,6 +964,7 @@ int main(void) {
     test_gy23_metadata_and_source_dcc();
     test_gy25_pacer_segmented_and_fallback();
     test_gy26_budget_hypothesis();
+    test_gy23_metadata_budget_accounting();
     test_gy06_emitter_and_scope();
     puts("[PASS] test_gy_pacer");
     return 0;

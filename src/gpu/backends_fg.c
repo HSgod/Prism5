@@ -1175,7 +1175,7 @@ static int fg_lsfg_desc_to_image(const OptiGfx10Desc *d,
                                  struct ng_image     *out,
                                  uint8_t              keep_dcc) {
     uint64_t addr;
-    if (!d || !out || !d->valid || w != OPTI_LSFG4_FRAME_W || h != OPTI_LSFG4_FRAME_H) {
+    if (!d || !out || !d->valid || w == 0u || h == 0u) {
         return -1;
     }
     if (opti_tsharp_width(d->words) != w || opti_tsharp_height(d->words) != h) {
@@ -1229,10 +1229,11 @@ static uint32_t fg_lsfg_prepare_swapchain_block(OptiFgState           *st,
     if (token == 0u) {
         return 0u;
     }
-    if (swap_w != OPTI_LSFG4_FRAME_W || swap_h != OPTI_LSFG4_FRAME_H) {
+    if (!opti_lsfg4_ready(st->lsfg)) {
         return 0u;
     }
-    if (!opti_lsfg4_ready(st->lsfg)) {
+    if (swap_w != opti_lsfg4_frame_width(st->lsfg) ||
+        swap_h != opti_lsfg4_frame_height(st->lsfg)) {
         return 0u;
     }
     if (fg_lsfg_desc_to_image(prev_swap_desc, swap_w, swap_h, swap_hdr, &older, st->keep_src_dcc) != 0 ||
@@ -1781,11 +1782,16 @@ static int fg_common_init(void **state_out, const OptiBackendInitParams *p, uint
             free(st);
             return -3;
         }
-        if (opti_lsfg4_load_path(st->lsfg, OPTI_LSFG4_DEFAULT_PATH) != 0) {
+        if (opti_lsfg4_load_path(st->lsfg, opti_lsfg4_default_path()) != 0) {
             char status[160];
             opti_lsfg4_format_status(st->lsfg, status, sizeof(status));
             st->lsfg_logged = 1u;
             opti_core_logf((uint8_t)OPTI_LOG_WARN, "lsfg4", "%s; original frames preserved", status);
+        } else {
+            const uint64_t actual = opti_lsfg4_alloc_bytes(st->lsfg);
+            if (actual > 0u) {
+                st->vram_bytes = actual;
+            }
         }
         *state_out = st;
         return 0;
@@ -1936,8 +1942,16 @@ const OptiFgBackend g_opti_fg_motion = {
 
 /* LSFG 4 (optional verified graph pack): independent of scaler/MV/depth, x2/x3. */
 static uint64_t fg_lsfg_vram(const OptiBackendInitParams *p) {
+    OptiLsfg4BudgetInfo info;
     (void)p;
-    return (UINT64_C(68) << 20); /* 4K 50% pack work images (~62 MiB) + fixed part margin */
+    /* CPU-only probe/cache of the verified pack layout: aligned fixed+work
+     * bytes, with no GPU allocation and no repeated file I/O per frame. Only
+     * unprobeable/unavailable packs use the conservative legacy fallback. */
+    if (opti_lsfg4_budget_probe_path(opti_lsfg4_default_path(), &info) == 0 &&
+        info.total_bytes > 0u) {
+        return info.total_bytes;
+    }
+    return OPTI_LSFG4_FALLBACK_BUDGET_BYTES;
 }
 static int fg_lsfg_init(void **s, const OptiBackendInitParams *p) {
     return fg_common_init(s, p, (uint32_t)OPTI_FG_LSFG, fg_lsfg_vram(p));
@@ -1985,6 +1999,32 @@ void opti_gpu_fg_status_text(const void *state, char *buf, size_t cap) {
 int opti_gpu_fg_is_lsfg(const void *state) {
     const OptiFgState *st = (const OptiFgState *)state;
     return (st && st->mode == (uint32_t)OPTI_FG_LSFG) ? 1 : 0;
+}
+
+uint64_t opti_gpu_fg_lsfg_alloc_bytes(const void *state) {
+    const OptiFgState *st = (const OptiFgState *)state;
+    if (!st || st->mode != (uint32_t)OPTI_FG_LSFG || !st->lsfg) {
+        return 0u;
+    }
+    return opti_lsfg4_alloc_bytes(st->lsfg);
+}
+
+int opti_gpu_fg_lsfg_pack_info(const void *state, uint32_t *w, uint32_t *h,
+                               uint32_t *flow_scale) {
+    const OptiFgState *st = (const OptiFgState *)state;
+    uint32_t pw, ph;
+    if (!st || st->mode != (uint32_t)OPTI_FG_LSFG || !st->lsfg) {
+        return 0;
+    }
+    pw = opti_lsfg4_frame_width(st->lsfg);
+    ph = opti_lsfg4_frame_height(st->lsfg);
+    if (pw == 0u || ph == 0u) {
+        return 0;
+    }
+    if (w)          { *w = pw; }
+    if (h)          { *h = ph; }
+    if (flow_scale) { *flow_scale = opti_lsfg4_flow_scale(st->lsfg); }
+    return 1;
 }
 
 #ifndef __PROSPERO__

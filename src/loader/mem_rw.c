@@ -872,6 +872,101 @@ uint64_t opti_ps5_relocate_pltgot_vaddr(uint64_t val,
     return 0u;
 }
 
+/* Direct image-base-relative fallback candidate (mapbase + r_offset) for
+ * dynsec tables whose r_offset is 0-based while dynlib_obj.vaddrbase carries
+ * the executable load address. Only consulted after the primary relocation
+ * fails hardware page validation; executable/non-data ranges stay rejected. */
+static uint64_t ps5_pltgot_direct_fallback(uint64_t val,
+                                           uint64_t mapbase,
+                                           uint64_t text_size,
+                                           uint64_t data_base,
+                                           uint64_t span) {
+    uint64_t img_end;
+    uint64_t non_exec_lo = 0u;
+    uint64_t direct_va;
+
+    if (val == 0u || mapbase == 0u || span == 0u || mapbase > UINT64_MAX - span ||
+        val >= span || mapbase > UINT64_MAX - val) {
+        return 0u;
+    }
+    img_end = mapbase + span;
+    direct_va = mapbase + val;
+    if (direct_va <= mapbase || direct_va >= img_end) {
+        return 0u;
+    }
+    if (data_base > mapbase && data_base < img_end) {
+        non_exec_lo = data_base;
+    } else if (text_size > 0u && text_size < span) {
+        non_exec_lo = mapbase + text_size;
+    }
+    if (non_exec_lo != 0u && direct_va < non_exec_lo) {
+        /* Same bounded RELRO prefix as Step 4 of the primary relocator. */
+        if (!(data_base > mapbase && data_base < img_end)) {
+            return 0u;
+        }
+        {
+            const uint64_t relro_lo =
+                (data_base - mapbase > UINT64_C(0x400000))
+                    ? (data_base - UINT64_C(0x400000))
+                    : mapbase;
+            if (direct_va < relro_lo) {
+                return 0u;
+            }
+        }
+    }
+    return direct_va;
+}
+
+static uint64_t ps5_relocate_pltgot_validated(uint64_t val,
+                                              uint64_t mapbase,
+                                              uint64_t vaddrbase,
+                                              uint64_t text_size,
+                                              uint64_t data_base,
+                                              uint64_t data_size,
+                                              uint64_t span,
+                                              int    (*is_valid)(void *ctx, uint64_t got_va),
+                                              void    *valid_ctx,
+                                              int      allow_direct_got_fallback,
+                                              int     *valid_out) {
+    const uint64_t primary = opti_ps5_relocate_pltgot_vaddr(
+        val, mapbase, vaddrbase, text_size, data_base, data_size, span);
+    int            pv = 1;
+    uint64_t       alt;
+
+    if (valid_out) {
+        *valid_out = 1;
+    }
+    if (!is_valid) {
+        return primary;
+    }
+    if (primary != 0u) {
+        pv = is_valid(valid_ctx, primary);
+        if (pv > 0) {
+            return primary;
+        }
+        if (pv < 0) {
+            /* Transient protection-query failure is not evidence for a
+             * different relocation convention. Never fall back on it. */
+            if (valid_out) {
+                *valid_out = 0;
+            }
+            return primary;
+        }
+    }
+    /* Only a confirmed-invalid primary and an explicitly scoped title/layout
+     * may retry the image-base-relative candidate. */
+    if (allow_direct_got_fallback) {
+        alt = ps5_pltgot_direct_fallback(val, mapbase, text_size, data_base, span);
+        if (alt != 0u && alt != primary && is_valid(valid_ctx, alt) > 0) {
+            return alt;
+        }
+    }
+    if (valid_out) {
+        *valid_out = 0;
+    }
+    return primary;
+}
+
 uint64_t opti_ps5_parse_dynamic_pltgot_ex(const uint8_t *dyn_bytes,
                                           size_t         dyn_len,
                                           uint64_t       mapbase,
@@ -1098,6 +1193,9 @@ static void dynsec_scan_one_rela_table(const uint8_t         *rela_bytes,
                                        uint64_t               data_base,
                                        uint64_t               data_size,
                                        uint64_t               span,
+                                       int    (*is_valid)(void *ctx, uint64_t got_va),
+                                       void                  *valid_ctx,
+                                       int                    allow_direct_got_fallback,
                                        uint64_t               got_out[OPTI_AUTO_DIAG_MAX_HOOKS],
                                        OptiUnmatchedNidEntry *unmatched_out,
                                        uint32_t               unmatched_cap,
@@ -1121,6 +1219,9 @@ static void dynsec_scan_one_rela_table(const uint8_t         *rela_bytes,
         uint64_t    va;
         uint32_t    hi;
         int         matched = 0;
+        int         want_unm = 0;
+        const char *lib_nm = NULL;
+        char        lit_lib[24];
 
         memcpy(&r_offset, rela_bytes + off, sizeof(r_offset));
         memcpy(&r_info, rela_bytes + off + 8u, sizeof(r_info));
@@ -1150,32 +1251,21 @@ static void dynsec_scan_one_rela_table(const uint8_t         *rela_bytes,
         if (nid_len == 0u) {
             continue;
         }
-        va = opti_ps5_relocate_pltgot_vaddr(r_offset, mapbase, vaddrbase,
-                                            text_size, data_base, data_size, span);
-        if (va == 0u || (va & 7u) != 0u || va + 8u > img_end) {
-            continue;
-        }
 
         for (hi = 0u; hi < OPTI_AUTO_DIAG_MAX_HOOKS; ++hi) {
             const char *want = g_opti_dynsec_nid_specs[hi].nid;
             if (nid_len == 11u && memcmp(sym_str, want, 11u) == 0) {
-                if (got_out[hi] == 0u) {
-                    got_out[hi] = va;
-                }
                 matched = 1;
                 break;
             }
         }
+        memset(lit_lib, 0, sizeof(lit_lib));
         if (!matched && unmatched_out && unmatched_count_inout &&
             *unmatched_count_inout < unmatched_cap && nid_len == 11u &&
             nid_len < max_slen && sym_str[nid_len] == '#') {
             const char *p1     = sym_str + nid_len + 1u;
             size_t      rem1   = max_slen - nid_len - 1u;
             size_t      len1   = 0u;
-            const char *lib_nm = NULL;
-            char        lit_lib[24];
-            memset(lit_lib, 0, sizeof(lit_lib));
-
             while (len1 < rem1 && p1[len1] != '\0' && p1[len1] != '#') {
                 len1++;
             }
@@ -1205,49 +1295,72 @@ static void dynsec_scan_one_rela_table(const uint8_t         *rela_bytes,
                 }
             }
             if (lib_nm) {
-                uint32_t dup = 0u;
-                uint32_t ui;
-                for (ui = 0u; ui < *unmatched_count_inout; ++ui) {
-                    if (memcmp(unmatched_out[ui].nid, sym_str, 11u) == 0 &&
-                        unmatched_out[ui].got_va == va) {
-                        dup = 1u;
-                        break;
-                    }
+                want_unm = 1;
+            }
+        }
+        if (!matched && !want_unm) {
+            continue;
+        }
+
+        va = ps5_relocate_pltgot_validated(r_offset, mapbase, vaddrbase,
+                                           text_size, data_base, data_size, span,
+                                           is_valid, valid_ctx,
+                                           allow_direct_got_fallback, NULL);
+        if (va == 0u || (va & 7u) != 0u || va + 8u > img_end) {
+            continue;
+        }
+        if (matched) {
+            if (got_out[hi] == 0u) {
+                got_out[hi] = va;
+            }
+            continue;
+        }
+        if (want_unm && lib_nm) {
+            uint32_t dup = 0u;
+            uint32_t ui;
+            for (ui = 0u; ui < *unmatched_count_inout; ++ui) {
+                if (memcmp(unmatched_out[ui].nid, sym_str, 11u) == 0 &&
+                    unmatched_out[ui].got_va == va) {
+                    dup = 1u;
+                    break;
                 }
-                if (!dup) {
-                    OptiUnmatchedNidEntry *e = &unmatched_out[*unmatched_count_inout];
-                    memset(e, 0, sizeof(*e));
-                    strncpy(e->lib, lib_nm, sizeof(e->lib) - 1u);
-                    memcpy(e->nid, sym_str, 11u);
-                    e->nid[11] = '\0';
-                    e->got_va  = va;
-                    (*unmatched_count_inout)++;
-                }
+            }
+            if (!dup) {
+                OptiUnmatchedNidEntry *e = &unmatched_out[*unmatched_count_inout];
+                memset(e, 0, sizeof(*e));
+                strncpy(e->lib, lib_nm, sizeof(e->lib) - 1u);
+                memcpy(e->nid, sym_str, 11u);
+                e->nid[11] = '\0';
+                e->got_va  = va;
+                (*unmatched_count_inout)++;
             }
         }
     }
 }
 
-uint32_t opti_ps5_scan_dynsec_nids(const uint8_t         *pltrela_bytes,
-                                   size_t                 pltrela_len,
-                                   const uint8_t         *rela_bytes,
-                                   size_t                 rela_len,
-                                   const uint8_t         *sym_bytes,
-                                   size_t                 sym_len,
-                                   const char            *str_bytes,
-                                   size_t                 str_len,
-                                   const uint8_t         *dyn_bytes,
-                                   size_t                 dyn_len,
-                                   uint64_t               mapbase,
-                                   uint64_t               vaddrbase,
-                                   uint64_t               text_size,
-                                   uint64_t               data_base,
-                                   uint64_t               data_size,
-                                   uint64_t               span,
-                                   uint64_t               got_out[OPTI_AUTO_DIAG_MAX_HOOKS],
-                                   OptiUnmatchedNidEntry *unmatched_out,
-                                   uint32_t               unmatched_cap,
-                                   uint32_t              *unmatched_count_out) {
+static uint32_t ps5_scan_dynsec_nids_internal(const uint8_t         *pltrela_bytes,
+                                              size_t                 pltrela_len,
+                                              const uint8_t         *rela_bytes,
+                                              size_t                 rela_len,
+                                              const uint8_t         *sym_bytes,
+                                              size_t                 sym_len,
+                                              const char            *str_bytes,
+                                              size_t                 str_len,
+                                              const uint8_t         *dyn_bytes,
+                                              size_t                 dyn_len,
+                                              uint64_t               mapbase,
+                                              uint64_t               vaddrbase,
+                                              uint64_t               text_size,
+                                              uint64_t               data_base,
+                                              uint64_t               data_size,
+                                              uint64_t               span,
+                                              int    (*is_valid)(void *ctx, uint64_t got_va),
+                                              void                  *valid_ctx,
+                                              int                    allow_direct_got_fallback,
+                                              uint64_t               got_out[OPTI_AUTO_DIAG_MAX_HOOKS],
+                                              OptiUnmatchedNidEntry *unmatched_out,
+                                              uint32_t               unmatched_cap,
+                                              uint32_t              *unmatched_count_out) {
     DynsecGfxIdMap lib_map[32];
     DynsecGfxIdMap mod_map[32];
     uint32_t       lib_cnt = 0u;
@@ -1274,11 +1387,13 @@ uint32_t opti_ps5_scan_dynsec_nids(const uint8_t         *pltrela_bytes,
                                sym_bytes, sym_len, str_bytes, str_len,
                                lib_map, lib_cnt, mod_map, mod_cnt,
                                mapbase, vaddrbase, text_size, data_base, data_size, span,
+                               is_valid, valid_ctx, allow_direct_got_fallback,
                                got_out, unmatched_out, unmatched_cap, &unm_cnt);
     dynsec_scan_one_rela_table(rela_bytes, rela_len,
                                sym_bytes, sym_len, str_bytes, str_len,
                                lib_map, lib_cnt, mod_map, mod_cnt,
                                mapbase, vaddrbase, text_size, data_base, data_size, span,
+                               is_valid, valid_ctx, allow_direct_got_fallback,
                                got_out, unmatched_out, unmatched_cap, &unm_cnt);
 
     for (i = 0u; i < OPTI_AUTO_DIAG_MAX_HOOKS; ++i) {
@@ -1292,22 +1407,83 @@ uint32_t opti_ps5_scan_dynsec_nids(const uint8_t         *pltrela_bytes,
     return found;
 }
 
+uint32_t opti_ps5_scan_dynsec_nids(const uint8_t         *pltrela_bytes,
+                                   size_t                 pltrela_len,
+                                   const uint8_t         *rela_bytes,
+                                   size_t                 rela_len,
+                                   const uint8_t         *sym_bytes,
+                                   size_t                 sym_len,
+                                   const char            *str_bytes,
+                                   size_t                 str_len,
+                                   const uint8_t         *dyn_bytes,
+                                   size_t                 dyn_len,
+                                   uint64_t               mapbase,
+                                   uint64_t               vaddrbase,
+                                   uint64_t               text_size,
+                                   uint64_t               data_base,
+                                   uint64_t               data_size,
+                                   uint64_t               span,
+                                   uint64_t               got_out[OPTI_AUTO_DIAG_MAX_HOOKS],
+                                   OptiUnmatchedNidEntry *unmatched_out,
+                                   uint32_t               unmatched_cap,
+                                   uint32_t              *unmatched_count_out) {
+    return ps5_scan_dynsec_nids_internal(
+        pltrela_bytes, pltrela_len, rela_bytes, rela_len,
+        sym_bytes, sym_len, str_bytes, str_len, dyn_bytes, dyn_len,
+        mapbase, vaddrbase, text_size, data_base, data_size, span,
+        NULL, NULL, 0, got_out, unmatched_out, unmatched_cap, unmatched_count_out);
+}
+
+uint32_t opti_ps5_scan_dynsec_nids_checked(const uint8_t         *pltrela_bytes,
+                                           size_t                 pltrela_len,
+                                           const uint8_t         *rela_bytes,
+                                           size_t                 rela_len,
+                                           const uint8_t         *sym_bytes,
+                                           size_t                 sym_len,
+                                           const char            *str_bytes,
+                                           size_t                 str_len,
+                                           const uint8_t         *dyn_bytes,
+                                           size_t                 dyn_len,
+                                           uint64_t               mapbase,
+                                           uint64_t               vaddrbase,
+                                           uint64_t               text_size,
+                                           uint64_t               data_base,
+                                           uint64_t               data_size,
+                                           uint64_t               span,
+                                           int    (*is_valid)(void *ctx, uint64_t got_va),
+                                           void                  *valid_ctx,
+                                           int                    allow_direct_got_fallback,
+                                           uint64_t               got_out[OPTI_AUTO_DIAG_MAX_HOOKS],
+                                           OptiUnmatchedNidEntry *unmatched_out,
+                                           uint32_t               unmatched_cap,
+                                           uint32_t              *unmatched_count_out) {
+    return ps5_scan_dynsec_nids_internal(
+        pltrela_bytes, pltrela_len, rela_bytes, rela_len,
+        sym_bytes, sym_len, str_bytes, str_len, dyn_bytes, dyn_len,
+        mapbase, vaddrbase, text_size, data_base, data_size, span,
+        is_valid, valid_ctx, allow_direct_got_fallback,
+        got_out, unmatched_out, unmatched_cap, unmatched_count_out);
+}
+
 /* Pure-C11, host-testable PS5 dynsec NID -> GOT VA resolver (zero hardcoded game RVAs):
  * Matches `<11-char-NID>#...` in strtab via pltrela -> symtab -> strtab and relocates
  * r_offset using opti_ps5_relocate_pltgot_vaddr (handles both PIE & FW 13.xx ET_SCE_DYNEXEC). */
-uint64_t opti_ps5_find_got_by_nid(const uint8_t *rela_bytes,
-                                  size_t         rela_len,
-                                  const uint8_t *sym_bytes,
-                                  size_t         sym_len,
-                                  const char    *str_bytes,
-                                  size_t         str_len,
-                                  const char    *nid_prefix,
-                                  uint64_t       mapbase,
-                                  uint64_t       vaddrbase,
-                                  uint64_t       text_size,
-                                  uint64_t       data_base,
-                                  uint64_t       data_size,
-                                  uint64_t       span) {
+static uint64_t ps5_find_got_by_nid_internal(const uint8_t *rela_bytes,
+                                             size_t         rela_len,
+                                             const uint8_t *sym_bytes,
+                                             size_t         sym_len,
+                                             const char    *str_bytes,
+                                             size_t         str_len,
+                                             const char    *nid_prefix,
+                                             uint64_t       mapbase,
+                                             uint64_t       vaddrbase,
+                                             uint64_t       text_size,
+                                             uint64_t       data_base,
+                                             uint64_t       data_size,
+                                             uint64_t       span,
+                                             int    (*is_valid)(void *ctx, uint64_t got_va),
+                                             void          *valid_ctx,
+                                             int            allow_direct_got_fallback) {
     size_t   nid_len;
     size_t   off;
     uint64_t img_end;
@@ -1331,6 +1507,7 @@ uint64_t opti_ps5_find_got_by_nid(const uint8_t *rela_bytes,
         size_t   sym_off;
         uint32_t st_name  = 0u;
         uint64_t va;
+        int      va_ok = 1;
 
         memcpy(&r_offset, rela_bytes + off, sizeof(r_offset));
         memcpy(&r_info, rela_bytes + off + 8u, sizeof(r_info));
@@ -1359,13 +1536,35 @@ uint64_t opti_ps5_find_got_by_nid(const uint8_t *rela_bytes,
                 continue;
             }
         }
-        va = opti_ps5_relocate_pltgot_vaddr(r_offset, mapbase, vaddrbase,
-                                            text_size, data_base, data_size, span);
-        if (va != 0u && (va & 7u) == 0u && va + 8u <= img_end) {
+        va = ps5_relocate_pltgot_validated(r_offset, mapbase, vaddrbase,
+                                           text_size, data_base, data_size, span,
+                                           is_valid, valid_ctx,
+                                           allow_direct_got_fallback, &va_ok);
+        if (va != 0u && (va & 7u) == 0u && va + 8u <= img_end &&
+            (!is_valid || va_ok)) {
             return va;
         }
     }
     return 0u;
+}
+
+uint64_t opti_ps5_find_got_by_nid(const uint8_t *rela_bytes,
+                                  size_t         rela_len,
+                                  const uint8_t *sym_bytes,
+                                  size_t         sym_len,
+                                  const char    *str_bytes,
+                                  size_t         str_len,
+                                  const char    *nid_prefix,
+                                  uint64_t       mapbase,
+                                  uint64_t       vaddrbase,
+                                  uint64_t       text_size,
+                                  uint64_t       data_base,
+                                  uint64_t       data_size,
+                                  uint64_t       span) {
+    return ps5_find_got_by_nid_internal(rela_bytes, rela_len, sym_bytes, sym_len,
+                                        str_bytes, str_len, nid_prefix,
+                                        mapbase, vaddrbase, text_size,
+                                        data_base, data_size, span, NULL, NULL, 0);
 }
 
 uint64_t opti_ps5_find_got_by_nid_checked(const uint8_t *pltrela_bytes,
@@ -1384,24 +1583,27 @@ uint64_t opti_ps5_find_got_by_nid_checked(const uint8_t *pltrela_bytes,
                                           uint64_t       data_size,
                                           uint64_t       span,
                                           int          (*is_valid)(void *ctx, uint64_t got_va),
-                                          void          *ctx) {
+                                          void          *ctx,
+                                          int            allow_direct_got_fallback) {
     uint64_t gva;
 
     if (pltrela_bytes && pltrela_len >= 24u) {
-        gva = opti_ps5_find_got_by_nid(pltrela_bytes, pltrela_len,
-                                       sym_bytes, sym_len, str_bytes, str_len,
-                                       nid_prefix, mapbase, vaddrbase, text_size,
-                                       data_base, data_size, span);
-        if (gva != 0u && (!is_valid || is_valid(ctx, gva))) {
+        gva = ps5_find_got_by_nid_internal(pltrela_bytes, pltrela_len,
+                                           sym_bytes, sym_len, str_bytes, str_len,
+                                           nid_prefix, mapbase, vaddrbase, text_size,
+                                           data_base, data_size, span, is_valid, ctx,
+                                           allow_direct_got_fallback);
+        if (gva != 0u) {
             return gva;
         }
     }
     if (rela_bytes && rela_len >= 24u) {
-        gva = opti_ps5_find_got_by_nid(rela_bytes, rela_len,
-                                       sym_bytes, sym_len, str_bytes, str_len,
-                                       nid_prefix, mapbase, vaddrbase, text_size,
-                                       data_base, data_size, span);
-        if (gva != 0u && (!is_valid || is_valid(ctx, gva))) {
+        gva = ps5_find_got_by_nid_internal(rela_bytes, rela_len,
+                                           sym_bytes, sym_len, str_bytes, str_len,
+                                           nid_prefix, mapbase, vaddrbase, text_size,
+                                           data_base, data_size, span, is_valid, ctx,
+                                           allow_direct_got_fallback);
+        if (gva != 0u) {
             return gva;
         }
     }
@@ -1425,20 +1627,23 @@ int opti_dmem_diet_tables_complete(int sym_str_ok,
     return 1;
 }
 
-uint32_t opti_ps5_scan_dmem_nids(const uint8_t *rela_bytes,
-                                 size_t         rela_len,
-                                 const uint8_t *sym_bytes,
-                                 size_t         sym_len,
-                                 const char    *str_bytes,
-                                 size_t         str_len,
-                                 uint64_t       mapbase,
-                                 uint64_t       vaddrbase,
-                                 uint64_t       text_size,
-                                 uint64_t       data_base,
-                                 uint64_t       data_size,
-                                 uint64_t       span,
-                                 uint64_t       dmem_out[4],
-                                 uint64_t       sib_out[4]) {
+static uint32_t ps5_scan_dmem_nids_internal(const uint8_t *rela_bytes,
+                                            size_t         rela_len,
+                                            const uint8_t *sym_bytes,
+                                            size_t         sym_len,
+                                            const char    *str_bytes,
+                                            size_t         str_len,
+                                            uint64_t       mapbase,
+                                            uint64_t       vaddrbase,
+                                            uint64_t       text_size,
+                                            uint64_t       data_base,
+                                            uint64_t       data_size,
+                                            uint64_t       span,
+                                            int    (*is_valid)(void *ctx, uint64_t got_va),
+                                            void          *valid_ctx,
+                                            int            allow_direct_got_fallback,
+                                            uint64_t       dmem_out[4],
+                                            uint64_t       sib_out[4]) {
     static const char *const k_dmem_nids[4] = {
         "pO96TwzOm5E", /* sceKernelGetDirectMemorySize */
         "C0f7TJcbfac", /* sceKernelAvailableDirectMemorySize */
@@ -1516,9 +1721,12 @@ uint32_t opti_ps5_scan_dmem_nids(const uint8_t *rela_bytes,
             }
         }
         if (hit_dmem >= 0 || hit_sib >= 0) {
-            const uint64_t va = opti_ps5_relocate_pltgot_vaddr(
-                r_offset, mapbase, vaddrbase, text_size, data_base, data_size, span);
-            if (va != 0u && (va & 7u) == 0u && va + 8u <= img_end) {
+            int            va_ok = 1;
+            const uint64_t va = ps5_relocate_pltgot_validated(
+                r_offset, mapbase, vaddrbase, text_size, data_base, data_size, span,
+                is_valid, valid_ctx, allow_direct_got_fallback, &va_ok);
+            if (va != 0u && (va & 7u) == 0u && va + 8u <= img_end &&
+                (!is_valid || va_ok)) {
                 if (hit_dmem >= 0) {
                     dmem_out[hit_dmem] = va;
                     dmem_found++;
@@ -1533,6 +1741,50 @@ uint32_t opti_ps5_scan_dmem_nids(const uint8_t *rela_bytes,
         }
     }
     return dmem_found;
+}
+
+uint32_t opti_ps5_scan_dmem_nids(const uint8_t *rela_bytes,
+                                 size_t         rela_len,
+                                 const uint8_t *sym_bytes,
+                                 size_t         sym_len,
+                                 const char    *str_bytes,
+                                 size_t         str_len,
+                                 uint64_t       mapbase,
+                                 uint64_t       vaddrbase,
+                                 uint64_t       text_size,
+                                 uint64_t       data_base,
+                                 uint64_t       data_size,
+                                 uint64_t       span,
+                                 uint64_t       dmem_out[4],
+                                 uint64_t       sib_out[4]) {
+    return ps5_scan_dmem_nids_internal(rela_bytes, rela_len, sym_bytes, sym_len,
+                                       str_bytes, str_len, mapbase, vaddrbase,
+                                       text_size, data_base, data_size, span,
+                                       NULL, NULL, 0, dmem_out, sib_out);
+}
+
+uint32_t opti_ps5_scan_dmem_nids_checked(const uint8_t *rela_bytes,
+                                         size_t         rela_len,
+                                         const uint8_t *sym_bytes,
+                                         size_t         sym_len,
+                                         const char    *str_bytes,
+                                         size_t         str_len,
+                                         uint64_t       mapbase,
+                                         uint64_t       vaddrbase,
+                                         uint64_t       text_size,
+                                         uint64_t       data_base,
+                                         uint64_t       data_size,
+                                         uint64_t       span,
+                                         int    (*is_valid)(void *ctx, uint64_t got_va),
+                                         void          *valid_ctx,
+                                         int            allow_direct_got_fallback,
+                                         uint64_t       dmem_out[4],
+                                         uint64_t       sib_out[4]) {
+    return ps5_scan_dmem_nids_internal(rela_bytes, rela_len, sym_bytes, sym_len,
+                                       str_bytes, str_len, mapbase, vaddrbase,
+                                       text_size, data_base, data_size, span,
+                                       is_valid, valid_ctx, allow_direct_got_fallback,
+                                       dmem_out, sib_out);
 }
 
 /* PS5 dynlib_obj_t & dynlib_dynsec_t layouts (from ps5-payload-dev/sdk crt/kernel.h & LPZ ehcave.h) */
@@ -1806,12 +2058,13 @@ static int ps5_kernel_copyout_chunked(intptr_t kaddr, void *dst, size_t len) {
 }
 
 /* Hardware cross-check (3x retry against transient vm_map walk):
- * real .got.plt MUST be readable & non-executable */
-static int ps5_is_valid_pltgot_page(int32_t pid, uint64_t pg) {
+ * returns >0 readable+non-exec, 0 confirmed-invalid page, -1 protection read
+ * error/unknown. Only a confirmed-invalid page is eligible for scoped fallback. */
+static int ps5_pltgot_page_state(int32_t pid, uint64_t pg) {
     const uint64_t pg_page = pg & ~(OPTI_PS5_PAGE_SIZE - 1u);
     int            ptry;
     if (pid <= 0 || pg == 0u) {
-        return 0;
+        return -1;
     }
     for (ptry = 0; ptry < 3; ++ptry) {
         const int pprot = kernel_get_vmem_protection(
@@ -1821,25 +2074,36 @@ static int ps5_is_valid_pltgot_page(int32_t pid, uint64_t pg) {
         }
         ps5_sleep_10ms();
     }
-    return 0;
+    return -1;
 }
 
-static int ps5_is_valid_pltgot_page_fast(int32_t pid, uint64_t pg) {
+static int ps5_is_valid_pltgot_page(int32_t pid, uint64_t pg) {
+    return ps5_pltgot_page_state(pid, pg) > 0;
+}
+
+static int ps5_pltgot_page_state_fast(int32_t pid, uint64_t pg) {
     const uint64_t pg_page = pg & ~(OPTI_PS5_PAGE_SIZE - 1u);
     int            pprot;
     if (pid <= 0 || pg == 0u) {
-        return 0;
+        return -1;
     }
     pprot = kernel_get_vmem_protection((pid_t)pid, (intptr_t)pg_page, (size_t)OPTI_PS5_PAGE_SIZE);
-    return (pprot >= 0 && (pprot & PROT_READ) != 0 && (pprot & PROT_EXEC) == 0) ? 1 : 0;
+    if (pprot < 0) {
+        return -1;
+    }
+    return ((pprot & PROT_READ) != 0 && (pprot & PROT_EXEC) == 0) ? 1 : 0;
+}
+
+static int ps5_is_valid_pltgot_page_fast(int32_t pid, uint64_t pg) {
+    return ps5_pltgot_page_state_fast(pid, pg) > 0;
 }
 
 static int ps5_got_valid_page_cb(void *ctx, uint64_t gva) {
-    return ps5_is_valid_pltgot_page(*((const int32_t *)ctx), gva);
+    return ps5_pltgot_page_state(*((const int32_t *)ctx), gva);
 }
 
 static int ps5_got_valid_page_fast_cb(void *ctx, uint64_t gva) {
-    return ps5_is_valid_pltgot_page_fast(*((const int32_t *)ctx), gva);
+    return ps5_pltgot_page_state_fast(*((const int32_t *)ctx), gva);
 }
 #endif
 
@@ -1904,7 +2168,8 @@ int opti_gy04_discover_bounds_ps5(int32_t pid, OptiGy04Bounds *out) {
  * skips multi-MiB ds.rela unless ds.pltrela finds 0 DMEM slots, and validates
  * only the <= 8 found DMEM + sibling GOT slots without sleeping retries.
  */
-int opti_eboot_discover_dmem_fast_ps5(int32_t pid, OptiPs5EbootInfo *out) {
+int opti_eboot_discover_dmem_fast_ps5(int32_t pid, OptiPs5EbootInfo *out,
+                                      int allow_direct_got_fallback) {
     if (!out) {
         return -1;
     }
@@ -2069,9 +2334,11 @@ int opti_eboot_discover_dmem_fast_ps5(int32_t pid, OptiPs5EbootInfo *out) {
                     pt_load1_size = img_end - pt_load1_base;
                 }
 
-                pg = opti_ps5_relocate_pltgot_vaddr((uint64_t)o.pltgot, (uint64_t)o.mapbase,
-                                                    vb, eff_text_size,
-                                                    pt_load1_base, pt_load1_size, span);
+                pg = ps5_relocate_pltgot_validated((uint64_t)o.pltgot, (uint64_t)o.mapbase,
+                                                   vb, eff_text_size,
+                                                   pt_load1_base, pt_load1_size, span,
+                                                   ps5_got_valid_page_fast_cb, &pid,
+                                                   allow_direct_got_fallback, NULL);
                 if (pg != 0u && !ps5_is_valid_pltgot_page_fast(pid, pg)) {
                     pg = 0u;
                 }
@@ -2125,11 +2392,13 @@ int opti_eboot_discover_dmem_fast_ps5(int32_t pid, OptiPs5EbootInfo *out) {
                                 ps5_kernel_copyout_chunked((intptr_t)ds.pltrela, plt_b, plt_sz) == 0) {
                                 got_plt = plt_sz;
                                 plt_read_ok = 1;
-                                (void)opti_ps5_scan_dmem_nids(
+                                (void)opti_ps5_scan_dmem_nids_checked(
                                     plt_b, got_plt, sym_b, (size_t)ds.symtabsize,
                                     str_b, (size_t)ds.strtabsize,
                                     (uint64_t)o.mapbase, vb, eff_text_size,
                                     pt_load1_base, pt_load1_size, span,
+                                    ps5_got_valid_page_fast_cb, &pid,
+                                    allow_direct_got_fallback,
                                     dmem_gots, sib_gots);
                                 map_got = opti_ps5_find_got_by_nid_checked(
                                     plt_b, got_plt, NULL, 0u,
@@ -2138,7 +2407,8 @@ int opti_eboot_discover_dmem_fast_ps5(int32_t pid, OptiPs5EbootInfo *out) {
                                     "L-Q3LEjIbgA",
                                     (uint64_t)o.mapbase, vb, eff_text_size,
                                     pt_load1_base, pt_load1_size, span,
-                                    ps5_got_valid_page_fast_cb, &pid);
+                                    ps5_got_valid_page_fast_cb, &pid,
+                                    allow_direct_got_fallback);
                                 for (i = 0u; i < 4u; ++i) {
                                     if (dmem_gots[i] != 0u &&
                                         !ps5_is_valid_pltgot_page_fast(pid, dmem_gots[i])) {
@@ -2168,11 +2438,13 @@ int opti_eboot_discover_dmem_fast_ps5(int32_t pid, OptiPs5EbootInfo *out) {
                                     };
                                     got_rel = rel_sz;
                                     rel_read_ok = 1;
-                                    (void)opti_ps5_scan_dmem_nids(
+                                    (void)opti_ps5_scan_dmem_nids_checked(
                                         rel_b, got_rel, sym_b, (size_t)ds.symtabsize,
                                         str_b, (size_t)ds.strtabsize,
                                         (uint64_t)o.mapbase, vb, eff_text_size,
                                         pt_load1_base, pt_load1_size, span,
+                                        ps5_got_valid_page_fast_cb, &pid,
+                                        allow_direct_got_fallback,
                                         dmem_gots, sib_gots);
                                     if (map_got == 0u) {
                                         map_got = opti_ps5_find_got_by_nid_checked(
@@ -2182,7 +2454,8 @@ int opti_eboot_discover_dmem_fast_ps5(int32_t pid, OptiPs5EbootInfo *out) {
                                             "L-Q3LEjIbgA",
                                             (uint64_t)o.mapbase, vb, eff_text_size,
                                             pt_load1_base, pt_load1_size, span,
-                                            ps5_got_valid_page_fast_cb, &pid);
+                                            ps5_got_valid_page_fast_cb, &pid,
+                                            allow_direct_got_fallback);
                                     }
                                     dmem_valid = 0u;
                                     for (i = 0u; i < 4u; ++i) {
@@ -2272,11 +2545,13 @@ int opti_eboot_discover_dmem_fast_ps5(int32_t pid, OptiPs5EbootInfo *out) {
         return found_eboot ? 0 : -1;
     }
 #else
-    return opti_eboot_discover_ps5(pid, out);
+    (void)allow_direct_got_fallback;
+    return opti_eboot_discover_ps5(pid, out, 0);
 #endif
 }
 
-int opti_eboot_discover_ps5(int32_t pid, OptiPs5EbootInfo *out) {
+int opti_eboot_discover_ps5(int32_t pid, OptiPs5EbootInfo *out,
+                            int allow_direct_got_fallback) {
     if (!out) {
         return -1;
     }
@@ -2469,9 +2744,11 @@ int opti_eboot_discover_ps5(int32_t pid, OptiPs5EbootInfo *out) {
                     }
 
                     /* Validate o.pltgot BEFORE deciding whether to fall back to dynsec! */
-                    pg = opti_ps5_relocate_pltgot_vaddr((uint64_t)o.pltgot, (uint64_t)o.mapbase,
-                                                        vb, eff_text_size,
-                                                        pt_load1_base, pt_load1_size, span);
+                    pg = ps5_relocate_pltgot_validated((uint64_t)o.pltgot, (uint64_t)o.mapbase,
+                                                       vb, eff_text_size,
+                                                       pt_load1_base, pt_load1_size, span,
+                                                       ps5_got_valid_page_cb, &pid,
+                                                       allow_direct_got_fallback, NULL);
                     if (pg != 0u && !ps5_is_valid_pltgot_page(pid, pg)) {
                         pg = 0u;
                     }
@@ -2553,7 +2830,7 @@ int opti_eboot_discover_ps5(int32_t pid, OptiPs5EbootInfo *out) {
                                             (uint8_t)opti_dmem_diet_tables_complete(
                                                 1, plt_present, plt_read_ok,
                                                 rel_present, rel_read_ok);
-                                        (void)opti_ps5_scan_dynsec_nids(
+                                        (void)opti_ps5_scan_dynsec_nids_checked(
                                             got_plt ? plt_b : NULL, got_plt,
                                             got_rel ? rel_b : NULL, got_rel,
                                             sym_b, (size_t)ds.symtabsize,
@@ -2561,6 +2838,8 @@ int opti_eboot_discover_ps5(int32_t pid, OptiPs5EbootInfo *out) {
                                             got_dyn ? dyn_b : NULL, got_dyn,
                                             (uint64_t)o.mapbase, vb, eff_text_size,
                                             pt_load1_base, pt_load1_size, span,
+                                            ps5_got_valid_page_cb, &pid,
+                                            allow_direct_got_fallback,
                                             out->dynsec_got,
                                             out->unmatched_gfx_nids,
                                             OPTI_AUTO_DIAG_MAX_UNMATCHED,
@@ -2646,7 +2925,8 @@ int opti_eboot_discover_ps5(int32_t pid, OptiPs5EbootInfo *out) {
                                                     k_extra_nids[di],
                                                     (uint64_t)o.mapbase, vb, eff_text_size,
                                                     pt_load1_base, pt_load1_size, span,
-                                                    ps5_got_valid_page_cb, &pid);
+                                                    ps5_got_valid_page_cb, &pid,
+                                                    allow_direct_got_fallback);
                                                 if (gva != 0u) {
                                                     *(k_extra_dst[di]) = gva;
                                                 }
@@ -2735,6 +3015,7 @@ int opti_eboot_discover_ps5(int32_t pid, OptiPs5EbootInfo *out) {
     }
 #else
     (void)pid;
+    (void)allow_direct_got_fallback;
     out->eboot_base = 0x400000u;
     out->eboot_size = 0x8000000u;
     return 0;
@@ -2747,7 +3028,7 @@ int opti_cave_discover_ps5(int32_t   pid,
                            uint64_t *cave_va_out,
                            size_t   *cave_len_out) {
     OptiPs5EbootInfo info;
-    if (opti_eboot_discover_ps5(pid, &info) != 0) {
+    if (opti_eboot_discover_ps5(pid, &info, 0) != 0) {
         return -1;
     }
     if (eboot_base_out) *eboot_base_out = info.eboot_base;

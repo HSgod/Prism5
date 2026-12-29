@@ -418,7 +418,9 @@ typedef struct OptiGpuPipeline {
     uint32_t          lsfg_last_cfg_hash;
     uint8_t           lsfg_last_hdr;
     uint8_t           lsfg_hud_logged;
-    uint16_t          _pad_lsfg2;
+    uint8_t           lsfg_budget_cache_armed;
+    uint8_t           _pad_lsfg2;
+    uint32_t          lsfg_budget_cfg_gen;
     char              lsfg_status[128];
 
     OptiGpuTelemetry  telemetry;
@@ -602,6 +604,9 @@ int      opti_gpu_fg_lsfg_begin_frame(void *fg_state, uint64_t token, int restar
 void     opti_gpu_fg_lsfg_abort_frame(void *fg_state);
 void     opti_gpu_fg_status_text(const void *state, char *buf, size_t cap);
 int      opti_gpu_fg_is_lsfg(const void *state);
+uint64_t opti_gpu_fg_lsfg_alloc_bytes(const void *state);
+int      opti_gpu_fg_lsfg_pack_info(const void *state, uint32_t *w, uint32_t *h,
+                                    uint32_t *flow_scale);
 #ifndef __PROSPERO__
 int      opti_gpu_fg_lsfg_test_load(void *fg_state,
                                     const void *data, size_t len,

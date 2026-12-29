@@ -418,6 +418,11 @@ async function run() {
     assert.ok(html.indexOf("id=\"fg-lsfg-hud-note\"") >= 0 &&
       html.indexOf("HUD Protection is not supported by the verified graph pack") >= 0,
       "LSFG 4 HUD Protection must be marked unsupported in the UI");
+    assert.ok(html.indexOf("Verified 1080p-4K pack") >= 0,
+      "LSFG 4 UI must describe the verified multi-resolution graph packs");
+    assert.ok(html.indexOf("Flow Scale") < 0 && appJs.indexOf("Flow Scale") < 0 &&
+      appJs.indexOf("flow_scale") < 0,
+      "LSFG 4 must not expose a Flow Scale UI control");
     const env = makeApi({
       config: { upscaler: "fsr31", fg_mode: "lsfg4", generation: 12, fg_hud_protect: true },
       elements: { "cfg-hud": { checked: true, disabled: true } }

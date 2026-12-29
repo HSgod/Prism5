@@ -1282,31 +1282,37 @@ static uint64_t calc_scanout_buf_bytes(uint32_t w, uint32_t h) {
     return (raw + UINT64_C(0x1FFFFF)) & ~UINT64_C(0x1FFFFF);
 }
 
-static void pacer_resolve_swapchain_dims(const OptiFlipPacer      *p,
-                                         int32_t                   handle,
-                                         const OptiVideoOutBuffer *gb,
+/* Resolve dimensions from the actual game buffer attribute (or, when a host
+ * mock omits it, the registered game-buffer VA stride). Deliberately never use
+ * the monitor/VideoOut output resolution: a 1440p/1080p game buffer can be
+ * presented on a 4K display and must still match its own LSFG graph size. */
+static void pacer_resolve_swapchain_dims(const OptiVideoOutBuffer *gb,
                                          int32_t                   count,
+                                         const void               *attr80,
                                          uint32_t                 *w_out,
                                          uint32_t                 *h_out) {
     uint32_t w        = 0u;
     uint32_t h        = 0u;
     uint32_t stride_w = 0u;
 
-    /* 1. True VideoOut HDMI resolution (64-byte buffer: SceVideoOutResolutionStatus is 48 bytes!) */
-    if (p && handle >= 0 && p->ops.vo_get_res_status) {
-        uint32_t res[16];
-        memset(res, 0, sizeof(res));
-        if (p->ops.vo_get_res_status(handle, res) == 0 &&
-            res[0] >= 640u && res[0] <= 7680u &&
-            res[1] >= 360u && res[1] <= 4320u) {
-            w = res[0];
-            h = res[1];
+    /* 1. SceVideoOutBufferAttribute2 dimensions: qword 1 upper dword width,
+     *    qword 2 lower dword height. */
+    if (attr80) {
+        uint64_t attr[10];
+        uint32_t aw, ah;
+        memcpy(attr, attr80, sizeof(attr));
+        aw = (uint32_t)(attr[1] >> 32);
+        ah = (uint32_t)(attr[2] & UINT64_C(0xffffffff));
+        if (aw >= 640u && aw <= 7680u && ah >= 360u && ah <= 4320u) {
+            w = aw;
+            h = ah;
         }
     }
 
     /* 2. Cross-check actual game swapchain buffer VA stride |gb[1].data - gb[0].data|
      *    (per ViceTuner fg_runtime.c:814-820: 1080p ~8-10 MiB, 1440p ~16 MiB, 4K ~32 MiB). */
-    if (gb && count >= 2 && gb[0].data != NULL && gb[1].data != NULL) {
+    if ((w == 0u || h == 0u) && gb && count >= 2 &&
+        gb[0].data != NULL && gb[1].data != NULL) {
         const uint64_t b0   = (uint64_t)(uintptr_t)gb[0].data;
         const uint64_t b1   = (uint64_t)(uintptr_t)gb[1].data;
         const uint64_t diff = (b1 > b0) ? (b1 - b0) : (b0 - b1);
@@ -1322,7 +1328,7 @@ static void pacer_resolve_swapchain_dims(const OptiFlipPacer      *p,
             h = (stride_w * 9u) >> 4;
         } else {
             /* Safe 4K default so VideoOut never overruns a 4K game attr80!
-             * NEVER let TAA2U internal 1440p hint override unknown swapchain dimensions. */
+             * NEVER let a display/TAA2U hint override unknown swapchain dimensions. */
             w = 3840u;
             h = 2160u;
         }
@@ -1575,6 +1581,24 @@ static void pacer_build_swap_descs_locked(OptiFlipPacer *p,
     }
 }
 
+#define GY23_META_BYTES UINT64_C(0x200000)
+#define GY23_META_OFFSET 0x8000u /* same low bits as the native metadata pointer */
+
+uint64_t opti_flip_pacer_owned_dmem_bytes(const OptiFlipPacer *p) {
+    uint64_t owned;
+    unsigned i;
+    if (!p) {
+        return 0u;
+    }
+    owned = (uint64_t)p->scanout_alloc_count * p->scanout_bytes;
+    for (i = 0u; i < 2u; ++i) {
+        if (p->gy23_meta_va[i]) {
+            owned += GY23_META_BYTES;
+        }
+    }
+    return owned;
+}
+
 static void pacer_detach_scanout_bufs(OptiFlipPacer *p) {
     uint32_t i;
     if (!p) {
@@ -1590,9 +1614,6 @@ static void pacer_detach_scanout_bufs(OptiFlipPacer *p) {
     p->scanout_alloc_count = 0u;
     pacer_desc_write_end(p);
 }
-
-#define GY23_META_BYTES UINT64_C(0x200000)
-#define GY23_META_OFFSET 0x8000u /* same low bits as the native metadata pointer */
 
 static void gy23_free_meta(OptiFlipPacer *p) {
     unsigned i;
@@ -1740,12 +1761,151 @@ static void pacer_reset_rt_append(OptiFlipPacer *p) {
     p->gy25_seg_logged = 0u;
 }
 
+typedef struct PacerFgRejectDiag {
+    uint32_t epoch;
+    uint32_t code;
+    uint32_t n_words;
+    uint32_t room_words;
+    int32_t  cur_slot;
+    int32_t  prev_idx;
+    uint32_t rt_st;
+    uint32_t probes;
+} PacerFgRejectDiag;
+
+static uint32_t pacer_fg_epoch(const OptiFlipPacer *p) {
+    return p ? __atomic_load_n(&p->diag_fg_epoch, __ATOMIC_ACQUIRE) : 0u;
+}
+
+/* Reset diagnostic/standby state on an actual mode, multiplier or enable
+ * transition. The render path publishes reject events lock-free (seqlock);
+ * config transitions only bump the epoch so the render thread never waits.
+ * reset_rt_append is used by explicit enable/pause/registration edges; mode
+ * and multiplier changes leave active append state intact and let the render
+ * thread retire stale probe state at the next safe hook entry. */
+static void pacer_reset_fg_diag(OptiFlipPacer *p, int reset_rt_append) {
+    if (!p) {
+        return;
+    }
+    __atomic_add_fetch(&p->diag_fg_epoch, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&p->diag_fg_reject_logged, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->diag_fg_fallback_used, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->small_dcb_logged, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->pbz_invalid_head, 0u, __ATOMIC_RELEASE);
+    if (reset_rt_append) {
+        pacer_reset_rt_append(p);
+    }
+}
+
+/* Only a real mode/multiplier change resets diagnostics; periodic 50 ms
+ * set_enabled() ticks and same-mode LSFG rebuild commits keep the current
+ * diagnostic epoch and one-shot logs intact. */
+static void pacer_sync_fg_mode(OptiFlipPacer *p, uint32_t fg_mode, uint32_t fg_mult) {
+    uint64_t prev;
+    const uint64_t want =
+        ((uint64_t)fg_mode << 32) | (uint64_t)(fg_mult & 0xFFFFFFFFu);
+    if (!p) {
+        return;
+    }
+    prev = __atomic_load_n(&p->diag_fg_mode_key, __ATOMIC_RELAXED);
+    if (prev == want) {
+        return;
+    }
+    if (__atomic_compare_exchange_n(&p->diag_fg_mode_key, &prev, want, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        pacer_reset_fg_diag(p, 0);
+    }
+}
+
+/* Render-thread-safe lazy probe reset after mode/multiplier changes. Never
+ * cancels a staged append that SubmitDcb may still consume in this present. */
+static void pacer_sync_rt_append_cfg_rt(OptiFlipPacer *p) {
+    const uint32_t epoch = pacer_fg_epoch(p);
+    if (!p || p->rt_append_cfg_epoch == epoch) {
+        return;
+    }
+    if (__atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&p->rt_append_active, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
+    __atomic_store_n(&p->rt_append_state, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->pbz_reset_retry, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->gy25_seg_failed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->gy25_seg_count, 0u, __ATOMIC_RELEASE);
+    p->gy25_seg_logged = 0u;
+    p->rt_append_cfg_epoch = epoch;
+}
+
+static int pacer_read_fg_reject_diag(const OptiFlipPacer *p, PacerFgRejectDiag *out) {
+    uint32_t tries;
+    if (!p || !out) {
+        return 0;
+    }
+    for (tries = 0u; tries < 4u; ++tries) {
+        const uint32_t s1 = __atomic_load_n(&p->diag_fg_reject_seq, __ATOMIC_ACQUIRE);
+        PacerFgRejectDiag d;
+        uint32_t          s2;
+        if ((s1 & 1u) != 0u) {
+            pacer_cpu_pause();
+            continue;
+        }
+        memset(&d, 0, sizeof(d));
+        d.epoch      = __atomic_load_n(&p->diag_fg_reject_epoch, __ATOMIC_RELAXED);
+        d.code       = __atomic_load_n(&p->diag_fg_reject_code, __ATOMIC_RELAXED);
+        d.n_words    = __atomic_load_n(&p->diag_fg_reject_n, __ATOMIC_RELAXED);
+        d.room_words = __atomic_load_n(&p->diag_fg_reject_room, __ATOMIC_RELAXED);
+        d.cur_slot   = __atomic_load_n(&p->diag_fg_reject_cur, __ATOMIC_RELAXED);
+        d.prev_idx   = __atomic_load_n(&p->diag_fg_reject_prev, __ATOMIC_RELAXED);
+        s2           = __atomic_load_n(&p->diag_fg_reject_seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2) {
+            *out = d;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int pacer_read_fg_standby_diag(const OptiFlipPacer *p, PacerFgRejectDiag *out) {
+    uint32_t tries;
+    if (!p || !out) {
+        return 0;
+    }
+    for (tries = 0u; tries < 4u; ++tries) {
+        const uint32_t s1 = __atomic_load_n(&p->diag_fg_standby_seq, __ATOMIC_ACQUIRE);
+        PacerFgRejectDiag d;
+        uint32_t          s2;
+        if ((s1 & 1u) != 0u) {
+            pacer_cpu_pause();
+            continue;
+        }
+        memset(&d, 0, sizeof(d));
+        d.epoch      = __atomic_load_n(&p->diag_fg_standby_epoch, __ATOMIC_RELAXED);
+        d.code       = __atomic_load_n(&p->diag_fg_standby_code, __ATOMIC_RELAXED);
+        d.n_words    = __atomic_load_n(&p->diag_fg_standby_n, __ATOMIC_RELAXED);
+        d.room_words = __atomic_load_n(&p->diag_fg_standby_room, __ATOMIC_RELAXED);
+        d.cur_slot   = __atomic_load_n(&p->diag_fg_standby_cur, __ATOMIC_RELAXED);
+        d.prev_idx   = __atomic_load_n(&p->diag_fg_standby_prev, __ATOMIC_RELAXED);
+        d.rt_st      = __atomic_load_n(&p->diag_fg_standby_rt_st, __ATOMIC_RELAXED);
+        d.probes     = __atomic_load_n(&p->diag_fg_standby_probes, __ATOMIC_RELAXED);
+        s2           = __atomic_load_n(&p->diag_fg_standby_seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2) {
+            *out = d;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static uint64_t pacer_vo_submit_need_bytes(const OptiFlipPacer *p) {
     /* Crimson and PBZ Base/Pro may switch FSR -> LSFG without restarting. Reserve
      * the aligned LSFG staging size from the first allocation so a live
      * GPU-visible slot never needs to be resized or replaced. Other titles
      * retain legacy capacity unless their actual built mode is LSFG. */
-    if (p && (p->cfg.crimson_base || p->cfg.pbz_base || p->cfg.gy12_active ||
+    if (p && (p->cfg.crimson_base || p->cfg.pbz_base || p->cfg.pbz_pro ||
+              p->cfg.gy12_active ||
               __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG)) {
         return OPTI_FLIP_LSFG_VO_SUBMIT_BYTES;
     }
@@ -3668,30 +3828,52 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
         }
     }
 
-    if (__atomic_load_n(&p->diag_fg_reject_code, __ATOMIC_ACQUIRE) != 0u &&
-        __atomic_exchange_n(&p->diag_fg_reject_logged, 1u, __ATOMIC_ACQ_REL) == 0u) {
-        opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
-                       "agc_fg_diag: fb=%u code=%u n=%u room=%u cur=%d prev=%d cnt=%u start=%d bad=%u",
-                       (unsigned)__atomic_load_n(&p->diag_fg_fallback_used, __ATOMIC_ACQUIRE),
-                       (unsigned)__atomic_load_n(&p->diag_fg_reject_code, __ATOMIC_ACQUIRE),
-                       (unsigned)__atomic_load_n(&p->diag_fg_reject_n, __ATOMIC_ACQUIRE),
-                       (unsigned)__atomic_load_n(&p->diag_fg_reject_room, __ATOMIC_ACQUIRE),
-                       (int)__atomic_load_n(&p->diag_fg_reject_cur, __ATOMIC_ACQUIRE),
-                       (int)__atomic_load_n(&p->diag_fg_reject_prev, __ATOMIC_ACQUIRE),
-                       (unsigned)p->swap_buf_count,
-                       (int)p->swap_start_index,
-                       (unsigned)__atomic_load_n(&p->dcb_layout_bad, __ATOMIC_ACQUIRE));
+    {
+        PacerFgRejectDiag rj;
+        const uint32_t    epoch = __atomic_load_n(&p->diag_fg_epoch, __ATOMIC_ACQUIRE);
+        if (pacer_read_fg_reject_diag(p, &rj) && rj.code != 0u && rj.epoch == epoch) {
+            uint8_t expected = 0u;
+            if (__atomic_compare_exchange_n(&p->diag_fg_reject_logged, &expected, 1u, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                if (__atomic_load_n(&p->diag_fg_epoch, __ATOMIC_ACQUIRE) != rj.epoch) {
+                    __atomic_store_n(&p->diag_fg_reject_logged, 0u, __ATOMIC_RELEASE);
+                } else {
+                    opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
+                                   "agc_fg_diag: fb=%u code=%u n=%u room=%u cur=%d prev=%d cnt=%u start=%d bad=%u",
+                                   (unsigned)__atomic_load_n(&p->diag_fg_fallback_used, __ATOMIC_ACQUIRE),
+                                   (unsigned)rj.code,
+                                   (unsigned)rj.n_words,
+                                   (unsigned)rj.room_words,
+                                   (int)rj.cur_slot,
+                                   (int)rj.prev_idx,
+                                   (unsigned)p->swap_buf_count,
+                                   (int)p->swap_start_index,
+                                   (unsigned)__atomic_load_n(&p->dcb_layout_bad, __ATOMIC_ACQUIRE));
+                }
+            }
+        }
     }
 
-    if (__atomic_load_n(&p->small_dcb_standby, __ATOMIC_ACQUIRE) != 0u &&
-        __atomic_exchange_n(&p->small_dcb_logged, 1u, __ATOMIC_ACQ_REL) == 0u) {
-        opti_core_logf((uint8_t)OPTI_LOG_WARN, "pacer",
-                       "small_dcb_standby: rc=%u min_w=%u room=%u rt_st=%u probes=%u",
-                       (unsigned)__atomic_load_n(&p->diag_fg_reject_code, __ATOMIC_ACQUIRE),
-                       (unsigned)__atomic_load_n(&p->diag_fg_reject_n, __ATOMIC_ACQUIRE),
-                       (unsigned)__atomic_load_n(&p->diag_fg_reject_room, __ATOMIC_ACQUIRE),
-                       (unsigned)__atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE),
-                       (unsigned)__atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED));
+    if (__atomic_load_n(&p->small_dcb_standby, __ATOMIC_ACQUIRE) != 0u) {
+        PacerFgRejectDiag rj;
+        const uint32_t    epoch = __atomic_load_n(&p->diag_fg_epoch, __ATOMIC_ACQUIRE);
+        if (pacer_read_fg_standby_diag(p, &rj) && rj.code != 0u && rj.epoch == epoch) {
+            uint8_t expected = 0u;
+            if (__atomic_compare_exchange_n(&p->small_dcb_logged, &expected, 1u, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                if (__atomic_load_n(&p->diag_fg_epoch, __ATOMIC_ACQUIRE) != rj.epoch) {
+                    __atomic_store_n(&p->small_dcb_logged, 0u, __ATOMIC_RELEASE);
+                } else {
+                    opti_core_logf((uint8_t)OPTI_LOG_WARN, "pacer",
+                                   "small_dcb_standby: rc=%u min_w=%u room=%u rt_st=%u probes=%u",
+                                   (unsigned)rj.code,
+                                   (unsigned)rj.n_words,
+                                   (unsigned)rj.room_words,
+                                   (unsigned)rj.rt_st,
+                                   (unsigned)rj.probes);
+                }
+            }
+        }
     }
 
     if (!__atomic_load_n(&p->stop_flag, __ATOMIC_ACQUIRE) &&
@@ -4302,6 +4484,7 @@ void opti_flip_pacer_set_enabled(OptiFlipPacer *p,
                                  int            enabled,
                                  uint32_t       fg_multiplier,
                                  int            antilag_enabled) {
+    uint32_t prev_mult;
     if (!p) {
         return;
     }
@@ -4311,20 +4494,25 @@ void opti_flip_pacer_set_enabled(OptiFlipPacer *p,
     if (fg_multiplier > 3u) {
         fg_multiplier = 3u;
     }
+    prev_mult = __atomic_load_n(&p->fg_multiplier, __ATOMIC_RELAXED);
     __atomic_store_n(&p->fg_multiplier, fg_multiplier, __ATOMIC_RELEASE);
     __atomic_store_n(&p->antilag_enabled, antilag_enabled ? 1 : 0, __ATOMIC_RELEASE);
 
     if (enabled) {
         const int prev_en = __atomic_exchange_n(&p->enabled, 1, __ATOMIC_SEQ_CST);
         if (prev_en == 0) {
+            pacer_reset_fg_diag(p, 1);
+        } else if (prev_mult != fg_multiplier) {
+            pacer_sync_fg_mode(p,
+                               __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE),
+                               fg_multiplier);
+        }
+        if (prev_en == 0) {
             /* Clear auto-pause latches ONLY on an explicit 0 -> 1 edge (not periodic 50 ms ticks!) */
             __atomic_store_n(&p->lag_paused, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&p->lag_paused_since_ns, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&p->gpu_fault_paused, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&p->consec_label_timeouts, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
-            p->consec_small_dcb_rejects = 0u;
-            pacer_reset_rt_append(p);
         }
         if (!__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&p->lag_paused, __ATOMIC_ACQUIRE) &&
@@ -4350,11 +4538,9 @@ void opti_flip_pacer_set_enabled(OptiFlipPacer *p,
         __atomic_store_n(&p->menu_bypass_active, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
         pacer_hfw10_clear_pairs(p);
-        __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
         p->consec_no_gen_flips      = 0u;
-        p->consec_small_dcb_rejects = 0u;
         p->stale_3d_flips           = 0u;
-        pacer_reset_rt_append(p);
+        pacer_reset_fg_diag(p, 1);
         pacer_restore_flip_rate(p);
         if (!__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&p->state, (uint32_t)OPTI_PACER_IDLE, __ATOMIC_RELEASE);
@@ -4376,11 +4562,9 @@ void opti_flip_pacer_pause(OptiFlipPacer *p) {
     __atomic_store_n(&p->menu_bypass_active, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
     pacer_hfw10_clear_pairs(p);
-    __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
     p->consec_no_gen_flips      = 0u;
-    p->consec_small_dcb_rejects = 0u;
     p->stale_3d_flips           = 0u;
-    pacer_reset_rt_append(p);
+    pacer_reset_fg_diag(p, 1);
     __atomic_store_n(&p->state, (uint32_t)OPTI_PACER_PAUSED, __ATOMIC_RELEASE);
     pacer_restore_flip_rate(p);
     pacer_set_detail(p, "paused (Rest Mode)");
@@ -4398,11 +4582,9 @@ void opti_flip_pacer_resume(OptiFlipPacer *p) {
     __atomic_store_n(&p->menu_bypass_active, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
     pacer_hfw10_clear_pairs(p);
-    __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
     p->consec_no_gen_flips      = 0u;
-    p->consec_small_dcb_rejects = 0u;
     p->stale_3d_flips           = 0u;
-    pacer_reset_rt_append(p);
+    pacer_reset_fg_diag(p, 1);
     __atomic_store_n(&p->paused, 0, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&p->state, (uint32_t)OPTI_PACER_ARMED, __ATOMIC_RELEASE);
@@ -4428,9 +4610,7 @@ void opti_flip_pacer_clear_auto_pause(OptiFlipPacer *p) {
     __atomic_store_n(&p->lag_paused_since_ns, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->gpu_fault_paused, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&p->consec_label_timeouts, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
-    p->consec_small_dcb_rejects = 0u;
-    pacer_reset_rt_append(p);
+    pacer_reset_fg_diag(p, 1);
     __atomic_store_n(&p->prev_game_buf, -1, __ATOMIC_RELEASE);
     if (__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE) &&
@@ -5030,6 +5210,7 @@ void opti_flip_pacer_commit_swap_fg_update(OptiFlipPacer       *p,
         pacer_reg_unlock(p);
         return;
     }
+    pacer_sync_fg_mode(p, fg_mode, (uint32_t)new_mult);
     p->swap_fg_built_gen       = swap_gen;
     p->swap_fg_built_order_gen = p->swap_fg_building_order_gen;
     __atomic_store_n(&p->swap_fg_built_mode, fg_mode, __ATOMIC_RELEASE);
@@ -5394,21 +5575,57 @@ static void pacer_record_flip_order(OptiFlipPacer *p, int32_t buf_idx, int32_t p
 }
 
 static void pacer_note_fg_reject_rt(OptiFlipPacer *p,
+                                    uint32_t       epoch,
                                     uint32_t       code,
                                     uint32_t       n_words,
                                     uint32_t       room_words,
                                     int32_t        cur_slot,
                                     int32_t        prev_idx) {
+    uint32_t seq;
     if (!p || code == 0u) {
         return;
     }
-    if (__atomic_load_n(&p->diag_fg_reject_code, __ATOMIC_RELAXED) == 0u) {
-        __atomic_store_n(&p->diag_fg_reject_n, n_words, __ATOMIC_RELAXED);
-        __atomic_store_n(&p->diag_fg_reject_room, room_words, __ATOMIC_RELAXED);
-        __atomic_store_n(&p->diag_fg_reject_cur, cur_slot, __ATOMIC_RELAXED);
-        __atomic_store_n(&p->diag_fg_reject_prev, prev_idx, __ATOMIC_RELAXED);
-        __atomic_store_n(&p->diag_fg_reject_code, code, __ATOMIC_RELEASE);
+    /* Render-thread-only writer: publish every reject as one consistent latest
+     * event without retrying/spinning behind config updates. */
+    seq = __atomic_load_n(&p->diag_fg_reject_seq, __ATOMIC_RELAXED);
+    seq = (seq & ~1u) + 1u;
+    __atomic_store_n(&p->diag_fg_reject_seq, seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->diag_fg_reject_epoch, epoch, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_reject_n, n_words, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_reject_room, room_words, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_reject_cur, cur_slot, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_reject_prev, prev_idx, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_reject_code, code, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_reject_seq, seq + 1u, __ATOMIC_RELEASE);
+}
+
+static void pacer_note_fg_standby_rt(OptiFlipPacer *p,
+                                     uint32_t       epoch,
+                                     uint32_t       code,
+                                     uint32_t       n_words,
+                                     uint32_t       room_words,
+                                     int32_t        cur_slot,
+                                     int32_t        prev_idx,
+                                     uint32_t       rt_st,
+                                     uint32_t       probes) {
+    uint32_t seq;
+    if (!p || code == 0u) {
+        return;
     }
+    /* Separate render-thread snapshot of the exact event that entered standby;
+     * later rejects in the same epoch must not repaint this log. */
+    seq = __atomic_load_n(&p->diag_fg_standby_seq, __ATOMIC_RELAXED);
+    seq = (seq & ~1u) + 1u;
+    __atomic_store_n(&p->diag_fg_standby_seq, seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->diag_fg_standby_epoch, epoch, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_standby_n, n_words, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_standby_room, room_words, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_standby_cur, cur_slot, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_standby_prev, prev_idx, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_standby_rt_st, rt_st, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_standby_probes, probes, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_standby_code, code, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->diag_fg_standby_seq, seq + 1u, __ATOMIC_RELEASE);
 }
 
 static int pacer_gy25_inject_segmented(OptiFlipPacer *p, void *dcb, const uint32_t *src,
@@ -5493,7 +5710,7 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
                 (cur_slot < 0 || cur_slot >= (int32_t)p->swap_buf_count) ? 6u
                 : (in_flight > max_in_flight)                             ? 7u
                                                                           : 8u;
-            pacer_note_fg_reject_rt(p, rcode, 0u, 0u, cur_slot, prev_idx);
+            pacer_note_fg_reject_rt(p, pacer_fg_epoch(p), rcode, 0u, 0u, cur_slot, prev_idx);
         }
         return 0;
     }
@@ -5674,10 +5891,10 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
                 fail_code = 4u; /* Invalid/non-standard AGC CB header pointers */
             }
             if (!injected) {
-                pacer_note_fg_reject_rt(p, fail_code, n, room_words, cur_slot, prev_idx);
+                pacer_note_fg_reject_rt(p, pacer_fg_epoch(p), fail_code, n, room_words, cur_slot, prev_idx);
             }
         } else if (__atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE)) {
-            pacer_note_fg_reject_rt(p, 5u, 0u, 0u, cur_slot, prev_idx);
+            pacer_note_fg_reject_rt(p, pacer_fg_epoch(p), 5u, 0u, 0u, cur_slot, prev_idx);
         }
     }
     if (injected == 1 && hold_reader_out) {
@@ -5906,7 +6123,7 @@ static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
                 __atomic_store_n(&p->rt_append_match_va, (uint64_t)(uintptr_t)flush_pkt, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->rt_append_active, 1u, __ATOMIC_RELEASE);
                 __atomic_store_n(&p->diag_fg_fallback_used, 1u, __ATOMIC_RELEASE);
-                pacer_note_fg_reject_rt(p, 1u, n, room_words, cur_slot, prev_idx);
+                pacer_note_fg_reject_rt(p, pacer_fg_epoch(p), 1u, n, room_words, cur_slot, prev_idx);
 
                 {
                     const uint32_t adds = pacer_swap_fg_adds(p, cur_slot, rot);
@@ -6015,13 +6232,34 @@ static int pacer_agc_owns_output(const OptiFlipPacer *p, int32_t handle) {
     return __atomic_load_n(&p->agc_flips_seen, __ATOMIC_ACQUIRE) != 0u;
 }
 
-/* PBZ Base/Pro x2 LSFG uses the same proven native-cursor/SubmitDcb handshake
- * as FSR, but not the legacy FSR-sized staging limit. Keep this route
- * disabled on x3 and every other title. */
-static int pacer_pbz_lsfg_x2(const OptiFlipPacer *p, uint32_t mode) {
-    return p && (p->cfg.pbz_base != p->cfg.pbz_pro) &&
-        mode == (uint32_t)OPTI_FG_LSFG &&
-        __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2;
+/* PBZ Base/Pro LSFG x2/x3 uses the same proven native-cursor/SubmitDcb
+ * handshake as FSR, but not the legacy FSR-sized staging limit. The verified
+ * LSFG 4 4K x3 graph block is at most 22,072 words; with the opening fence,
+ * timestamps and staged closing barrier (~22,122 words / 86.4 KiB) it fits
+ * the existing 192 KiB PBZ staging slot as one top-level IB1, so GY25
+ * segmentation is not needed here. Keep this route disabled on ambiguous
+ * flags, on a block whose built multiplier no longer matches the configured
+ * one, on x3 without four owned scanout buffers / a 100+ Hz display path,
+ * and on every other title. */
+static int pacer_pbz_lsfg_route(const OptiFlipPacer *p, uint32_t mode) {
+    uint32_t mult;
+    if (!p || (p->cfg.pbz_base == p->cfg.pbz_pro) ||
+        mode != (uint32_t)OPTI_FG_LSFG) {
+        return 0;
+    }
+    mult = __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE);
+    if (mult != (uint32_t)OPTI_FG_MULT_X2 && mult != (uint32_t)OPTI_FG_MULT_X3) {
+        return 0;
+    }
+    if (p->swap_fg_mult != (uint8_t)mult) {
+        return 0; /* stale built block across a multiplier switch */
+    }
+    if (mult == (uint32_t)OPTI_FG_MULT_X3 &&
+        (__atomic_load_n(&p->gen_buf_count, __ATOMIC_ACQUIRE) < OPTI_FLIP_SCANOUT_4BUF ||
+         __atomic_load_n(&p->refresh_hz, __ATOMIC_ACQUIRE) < 100u)) {
+        return 0; /* x3 requires four owned scanout buffers and 100+ Hz */
+    }
+    return 1;
 }
 
 uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
@@ -6068,6 +6306,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             __atomic_store_n(&p->agc_output, (uint32_t)handle + 1u, __ATOMIC_RELEASE);
         }
     }
+    pacer_sync_rt_append_cfg_rt(p);
     lsfg_gen = pacer_lsfg_claim_ready(p);
     __atomic_fetch_add(&p->real_flip_seq, 1u, __ATOMIC_ACQ_REL);
     __atomic_fetch_add(&p->stat_hooks_seen, 1u, __ATOMIC_RELAXED);
@@ -6083,7 +6322,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
     if ((((p->cfg.pbz_base && __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == OPTI_FG_MULT_X2) ||
           (p->cfg.pbz_pro && __atomic_exchange_n(&p->pbz_last_probe_late, 0u, __ATOMIC_ACQ_REL))) &&
          flip_fg_mode == OPTI_FG_FSR3) ||
-        pacer_pbz_lsfg_x2(p, flip_fg_mode)) {
+        pacer_pbz_lsfg_route(p, flip_fg_mode)) {
         if (__atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 1u) {
             __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
@@ -6147,7 +6386,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 !cb_chk->down && !__atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) &&
                 __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == OPTI_FG_MULT_X2;
             const uint32_t built_mode = __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE);
-            const int pbz_lsfg = pacer_pbz_lsfg_x2(p, built_mode);
+            const int pbz_lsfg = pacer_pbz_lsfg_route(p, built_mode);
             /* LSFG opens an empty native cursor ONLY after a matching SubmitDcb
              * probe and allocation. Initial invalid heads use native SetFlip
              * read-only observation instead. */
@@ -6216,14 +6455,14 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                                                 : 0;
                 uint8_t        st_app     = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
 
-                const int pbz_x2 = (p->cfg.pbz_base &&
+                const int pbz_route = (p->cfg.pbz_base &&
                     built_mode == (uint32_t)OPTI_FG_FSR3 &&
                     __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2) ||
                     pbz_lsfg;
                 /* A later PBZ present can reuse the same allocation with its
                  * cursor reset. A submit covering the old address no longer
                  * verifies that packet. Ignore unrelated allocations. */
-                if (!pbz_x2 && (p->cfg.pbz_pro || p->cfg.pbz_base) &&
+                if (!pbz_route && (p->cfg.pbz_pro || p->cfg.pbz_base) &&
                     st_app == 1u && rcode == 4u && !cb_chk->up && cb_chk->bottom &&
                     built_mode == OPTI_FG_FSR3) {
                     const uintptr_t base = (uintptr_t)cb_chk->bottom;
@@ -6260,7 +6499,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 }
                 /* A missing head separates menu and gameplay batches. Discard only
                  * unverified probes. Never retry a failed allocation or submission. */
-                if (pbz_x2 && st_app == 1u &&
+                if (pbz_route && st_app == 1u &&
                     __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) >= 4u &&
                     (rcode == 4u || (can_append &&
                      __atomic_load_n(&p->pbz_last_probe_late, __ATOMIC_ACQUIRE)))) {
@@ -6271,7 +6510,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
                     st_app = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
                 }
-                if (pbz_x2 && ((rcode == 4u && st_app == 4u) || (can_append && st_app == 5u))) {
+                if (pbz_route && ((rcode == 4u && st_app == 4u) || (can_append && st_app == 5u))) {
                     __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELEASE);
@@ -6296,7 +6535,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         pacer_lsfg_retire_claim(p, lsfg_gen);
                         return orig_fn ? orig_fn(dcb, handle, buf_idx, flip_mode, flip_arg, r9) : 0u;
                     }
-                    __atomic_store_n(&p->rt_append_state, pbz_x2 ? 4u : 3u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&p->rt_append_state, pbz_route ? 4u : 3u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
                     __atomic_store_n(&p->rt_append_need_bufs, 0u, __ATOMIC_RELEASE);
                     st_app = 3u;
@@ -6324,6 +6563,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     } else {
                         use_rt_append = 1;
                         rt_room_words = room_u32;
+                        p->consec_small_dcb_epoch   = pacer_fg_epoch(p);
                         p->consec_small_dcb_rejects = 0u;
                         if (__atomic_load_n(&p->small_dcb_standby, __ATOMIC_ACQUIRE)) {
                             __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
@@ -6333,18 +6573,30 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 }
 
                 if (!use_rt_append) {
-                    pacer_note_fg_reject_rt(p, rcode, min_w, room_u32, cur_slot, prev_idx);
+                    const uint32_t fg_epoch = pacer_fg_epoch(p);
+                    pacer_note_fg_reject_rt(p, fg_epoch, rcode, min_w, room_u32, cur_slot, prev_idx);
                     __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
                     p->consec_no_gen_flips = 0u;
+                    if (p->consec_small_dcb_epoch != fg_epoch) {
+                        p->consec_small_dcb_epoch   = fg_epoch;
+                        p->consec_small_dcb_rejects = 0u;
+                    }
                     if (p->consec_small_dcb_rejects < 255u) {
                         p->consec_small_dcb_rejects++;
                     }
                     if (st_app >= 3u || p->consec_small_dcb_rejects >= 4u) {
                         const int entering = !__atomic_load_n(&p->small_dcb_standby, __ATOMIC_ACQUIRE);
-                        const int pbz = pbz_x2 || p->cfg.pbz_pro;
+                        const int pbz = pbz_route || p->cfg.pbz_pro;
                         const uint8_t invalid = pbz && rcode == 4u;
                         if (entering) {
+                            pacer_note_fg_standby_rt(p, fg_epoch, rcode, min_w, room_u32,
+                                                     cur_slot, prev_idx,
+                                                     (uint32_t)st_app,
+                                                     __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED));
                             __atomic_store_n(&p->small_dcb_standby, 1u, __ATOMIC_RELEASE);
+                            if (pacer_fg_epoch(p) != fg_epoch) {
+                                __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
+                            }
                             pacer_restore_flip_rate(p);
                         }
                         /* A PBZ menu can exhaust small-buffer probes before gameplay
@@ -6367,7 +6619,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     const int pro_first = p->cfg.pbz_pro && st_app == 0u &&
                         __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) == 0u &&
                         __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == OPTI_FG_FSR3;
-                    if ((pbz_x2 || pro_first) && rcode == 4u && st_app <= 1u && orig_fn &&
+                    if ((pbz_route || pro_first) && rcode == 4u && st_app <= 1u && orig_fn &&
                         __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) < 4u && p->ops.dmem_alloc &&
                         (!cb_chk->bottom || !cb_chk->up || !cb_chk->down) &&
                         ((uint64_t)min_w + 17u) * sizeof(uint32_t) <=
@@ -6420,6 +6672,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                 if (__atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE) != 0u) {
                     pacer_cancel_unclaimed_rt_append(p);
                 }
+                p->consec_small_dcb_epoch   = pacer_fg_epoch(p);
                 p->consec_small_dcb_rejects = 0u;
                 if (__atomic_load_n(&p->small_dcb_standby, __ATOMIC_ACQUIRE)) {
                     __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
@@ -7123,11 +7376,8 @@ int32_t opti_flip_pacer_on_register_buffers2(OptiFlipPacer *p,
             __atomic_store_n(&p->prev_game_buf, -1, __ATOMIC_RELEASE);
             __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
             pacer_hfw10_clear_pairs(p);
-            __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&p->small_dcb_logged, 0u, __ATOMIC_RELEASE);
-            p->consec_small_dcb_rejects = 0u;
             p->consec_no_gen_flips     = 0u;
-            pacer_reset_rt_append(p);
+            pacer_reset_fg_diag(p, 1);
             for (i = 0u; i < OPTI_FLIP_MAX_SWAP_BUFS; ++i) {
                 __atomic_store_n(&p->observed_prev_slot[i], -1, __ATOMIC_RELEASE);
             }
@@ -7146,7 +7396,7 @@ int32_t opti_flip_pacer_on_register_buffers2(OptiFlipPacer *p,
                     uint8_t            hdr = 0u;
                     memcpy(gb, buffers, sizeof(gb));
                     memcpy(attrs, attr80, sizeof(attrs));
-                    pacer_resolve_swapchain_dims(p, handle, gb, count, &w, &h);
+                    pacer_resolve_swapchain_dims(gb, count, attrs, &w, &h);
                     if (pacer_gy_validate_buffers(p, handle, gb, attrs, w, h, &hdr)) {
                         __atomic_store_n(&p->swap_unsupported_fmt, 0u, __ATOMIC_RELEASE);
                         pacer_capture_swapchain_locked(p, handle, set_index, start_index, gb, count,
@@ -7234,10 +7484,8 @@ int32_t opti_flip_pacer_on_register_buffers2(OptiFlipPacer *p,
         __atomic_store_n(&p->prev_game_buf, -1, __ATOMIC_RELEASE);
         __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
         pacer_hfw10_clear_pairs(p);
-        __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
         p->consec_no_gen_flips      = 0u;
-        p->consec_small_dcb_rejects = 0u;
-        pacer_reset_rt_append(p);
+        pacer_reset_fg_diag(p, 1);
         __atomic_store_n(&p->swap_order_rebuilds, 0u, __ATOMIC_RELAXED);
         for (i = 0u; i < OPTI_FLIP_MAX_SWAP_BUFS; ++i) {
             __atomic_store_n(&p->observed_prev_slot[i], -1, __ATOMIC_RELEASE);
@@ -7283,7 +7531,7 @@ int32_t opti_flip_pacer_on_register_buffers2(OptiFlipPacer *p,
                             hdr_conf = 1u;
                         }
                     }
-                    pacer_resolve_swapchain_dims(p, handle, gb, count, &w, &h);
+                    pacer_resolve_swapchain_dims(gb, count, attr80, &w, &h);
                     pacer_capture_swapchain_locked(p, handle, set_index, start_index, gb, count,
                                                    attr80, category, w, h, hdr, hdr_conf, reconf);
                     if (is_fp16) {
@@ -7324,7 +7572,7 @@ int32_t opti_flip_pacer_on_register_buffers2(OptiFlipPacer *p,
                     hdr_conf = 1u;
                 }
             }
-            pacer_resolve_swapchain_dims(p, handle, gb, count, &w, &h);
+            pacer_resolve_swapchain_dims(gb, count, attr80, &w, &h);
 
             /* Fallback strategy (if separate sets were rejected on this firmware):
              * ride-along append 6 (or 4 / 2 fallback) buffers onto game set using exact attr80! */
@@ -7524,7 +7772,7 @@ int opti_flip_pacer_seed_early_swapchain(OptiFlipPacer           *p,
             hdr      = 0u;
             hdr_conf = 1u;
         }
-        pacer_resolve_swapchain_dims(p, early->handle, tmp, count, &w, &h);
+        pacer_resolve_swapchain_dims(tmp, count, early->attr80, &w, &h);
 
         pacer_reg_lock(p);
         if (p->cfg.gy05_capture &&
