@@ -388,7 +388,10 @@ typedef struct OptiGpuPipeline {
     uint8_t           half_mv;
     uint8_t           wukong_base;
     uint8_t           gta_vi_fg;
-    uint8_t           _pad1[3];
+    uint8_t           keep_running_lsfg; /* Exact-title gate: keep running LSFG while >=32 MiB truly free */
+    uint8_t           lsfg_keep_logged;
+    uint8_t           gy26_teardown_logs;
+    uint8_t           _pad1;
     volatile uint32_t active_adapter_kind;
     uint32_t          _pad_ad;
     char              last_degradation_reason[96];
@@ -609,6 +612,11 @@ int      opti_gpu_fg_lsfg_test_load(void *fg_state,
                                     uint8_t *work_buf, uint64_t work_cap);
 void     opti_gpu_fg_lsfg_test_stats(const void *fg_state,
                                      uint64_t *steps, uint64_t *restarts);
+int      opti_gpu_fg_test_keep_src_dcc(const void *fg_state);
+int      opti_gpu_fg_test_lsfg_desc_image(const OptiGfx10Desc *d,
+                                          uint32_t w, uint32_t h, uint8_t swap_hdr,
+                                          uint8_t keep_dcc, uint32_t out_words[8],
+                                          uint64_t *address_out);
 #endif
 
 uint32_t opti_gpu_fg_prepare_swapchain_block(void                  *fg_state,

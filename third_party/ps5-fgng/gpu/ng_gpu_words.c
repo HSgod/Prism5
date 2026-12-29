@@ -49,6 +49,7 @@ int ng_image_linear(struct ng_image *image, enum ng_format format, uint32_t widt
     image->bytes = (uint64_t)row * height;
     image->format = (uint8_t)format;
     image->layout = NG_LINEAR;
+    image->dcc6 = image->dcc7 = 0;
     return 0;
 }
 
@@ -67,6 +68,7 @@ int ng_image_tiled(struct ng_image *image, enum ng_format format, uint32_t width
     image->bytes = (uint64_t)((width + TILE_TEXELS - 1) / TILE_TEXELS) * ((height + TILE_TEXELS - 1) / TILE_TEXELS) * TILE_BYTES;
     image->format = (uint8_t)format;
     image->layout = NG_TILED;
+    image->dcc6 = image->dcc7 = 0;
     return 0;
 }
 
@@ -102,8 +104,8 @@ static void image_words(uint32_t out[8], const struct ng_image *image)
     out[3] = IMG_TYPE_2D | (image->layout == NG_TILED ? IMG_TILE_64K_R_X : 0u) | formats[image->format].select;
     out[4] = image->layout == NG_LINEAR && image->pitch != image->width ? image->pitch - 1 : 0u;
     out[5] = IMG_ONE_LEVEL;
-    out[6] = 0;
-    out[7] = 0;
+    out[6] = image->dcc6;
+    out[7] = image->dcc7;
 }
 
 void ng_desc_storage_image(uint32_t out[8], const struct ng_image *image)

@@ -9,6 +9,8 @@
  */
 
 #include "flip_pacer.h"
+#include "gy06_capture.h"
+#include "gy25_segment.h"
 #include "ps5vk/ps5vk_opti.h"
 
 #include <stdarg.h>
@@ -209,6 +211,22 @@ static void default_flush_cache(const void *addr, size_t bytes) {
     opti_ps5vk_flush_cache(addr, bytes);
 }
 
+int opti_flip_pacer_dmem_type_order(uint64_t bytes, uint64_t align, int types_out[3]) {
+    static const int k_types_scan[3] = { 12, 12, 0 };
+    static const int k_types_ib[3]   = { 0, 0, 12 };
+    const int is_ib =
+        ((bytes == (uint64_t)OPTI_FLIP_VO_SUBMIT_BYTES ||
+          bytes == OPTI_FLIP_LSFG_VO_SUBMIT_BYTES) &&
+         align == OPTI_FLIP_VO_SUBMIT_ALIGN);
+    const int *types = is_ib ? k_types_ib : k_types_scan;
+    if (types_out) {
+        types_out[0] = types[0];
+        types_out[1] = types[1];
+        types_out[2] = types[2];
+    }
+    return is_ib;
+}
+
 static int32_t default_dmem_alloc(void     *ctx,
                                   uint64_t  bytes,
                                   uint64_t  align,
@@ -231,12 +249,7 @@ static int32_t default_dmem_alloc(void     *ctx,
     int64_t                       total = 0;
     int64_t                       phys  = -1;
     void                         *va    = NULL;
-    static const int              k_types_scan[3] = { 12, 12, 0 };
-    static const int              k_types_ib[3]   = { 0, 0, 12 };
-    const int                    *k_types         =
-        (bytes == (uint64_t)OPTI_FLIP_VO_SUBMIT_BYTES && align == UINT64_C(0x10000))
-            ? k_types_ib
-            : k_types_scan;
+    int                           k_types[3] = { 12, 12, 0 };
     const size_t                  k_aligns[3] = {
         (size_t)(align > 0u ? align : UINT64_C(0x200000)),
         0x20000u,
@@ -247,6 +260,7 @@ static int32_t default_dmem_alloc(void     *ctx,
     if (!phys_out || !va_out || bytes == 0u || !alloc_fn || !map_fn) {
         return -1;
     }
+    (void)opti_flip_pacer_dmem_type_order(bytes, align, k_types);
     *phys_out = -1;
     *va_out   = NULL;
 
@@ -420,6 +434,7 @@ static void pacer_sleep_us(const OptiFlipPacer *p, uint32_t us) {
  * pacing wait or a flip retry. Real frames still drain and present. */
 static int pacer_gen_submit_allowed(const OptiFlipPacer *p) {
     return p != NULL &&
+           (!p->cfg.gy05_capture || __atomic_load_n(&p->gy05_target_valid, __ATOMIC_ACQUIRE)) &&
            __atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) != 0 &&
            __atomic_load_n(&p->paused, __ATOMIC_ACQUIRE) == 0 &&
            __atomic_load_n(&p->lag_paused, __ATOMIC_ACQUIRE) == 0 &&
@@ -1316,6 +1331,85 @@ static void pacer_resolve_swapchain_dims(const OptiFlipPacer      *p,
     *h_out = h;
 }
 
+/* GY: a whole readable interval, even across adjacent VMAs. Never skip a
+ * hole, probe outside the range, or reduce the required span. */
+static int pacer_gy_span_readable(uint64_t base, uint64_t need) {
+#ifdef __PROSPERO__
+    uint64_t limit, cursor;
+    uint32_t segs = 0u;
+    if (!base || !need || need > UINT64_MAX - base || !sceKernelQueryMemoryProtection) {
+        return 0;
+    }
+    limit  = base + need;
+    cursor = base;
+    while (cursor < limit && segs < 32u) {
+        void    *lo = NULL;
+        void    *hi = NULL;
+        uint32_t prot = 0u;
+        uint64_t l, h;
+        if (sceKernelQueryMemoryProtection((const void *)(uintptr_t)cursor, &lo, &hi, &prot) != 0) {
+            return 0;
+        }
+        l = (uint64_t)(uintptr_t)lo;
+        h = (uint64_t)(uintptr_t)hi;
+        if (l > cursor || h <= cursor || !(prot & 1u)) {
+            return 0;
+        }
+        cursor = (h < limit) ? h : limit;
+        segs++;
+    }
+    return cursor == limit;
+#else
+    return base != 0u && need != 0u && need <= UINT64_MAX - base;
+#endif
+}
+
+/* Exact Ghost of Yotei native pair validation (Douglas GY07/GY08 gates):
+ * 3840x2160 SDR/HDR10 attribute, VideoOut resolution match, distinct 256B
+ * aligned read-only 32 MiB surfaces. Host mocks skip native VMA query only. */
+static int pacer_gy_validate_buffers(OptiFlipPacer *p, int32_t handle,
+                                     const OptiVideoOutBuffer *gb, const void *attr80,
+                                     uint32_t w, uint32_t h, uint8_t *hdr_out) {
+    uint64_t attr[10], fmt, need;
+    uint64_t va[2];
+    int cls;
+    if (!p || !gb || !attr80 || w != 3840u || h != 2160u) {
+        return 0;
+    }
+    va[0] = (uint64_t)(uintptr_t)gb[0].data;
+    va[1] = (uint64_t)(uintptr_t)gb[1].data;
+    if (!va[0] || !va[1] || va[0] == va[1]) {
+        return 0;
+    }
+    memcpy(attr, attr80, sizeof(attr));
+    fmt = attr[4];
+    if (fmt == UINT64_C(0x8000000022000000)) {
+        cls = 0;
+    } else if (fmt == UINT64_C(0x8100000022000000)) {
+        cls = 1;
+    } else {
+        return 0;
+    }
+    if (!p->ops.vo_get_res_status || handle < 0) {
+        return 0;
+    }
+    {
+        uint32_t res[16];
+        memset(res, 0, sizeof(res));
+        if (p->ops.vo_get_res_status(handle, res) != 0 || res[0] != w || res[1] != h) {
+            return 0;
+        }
+    }
+    need = calc_scanout_buf_bytes(3840u, 2160u);
+    if (!pacer_gy_span_readable(va[0], need) || !pacer_gy_span_readable(va[1], need)) {
+        return 0;
+    }
+    if (hdr_out) {
+        *hdr_out = (uint8_t)cls;
+    }
+    return 1;
+}
+
 #ifdef __PROSPERO__
 /* Read-only 4096-pixel top-byte HDR10 probe (adapted from ps5-vicefx mvfg.inc:162).
  * 10-bit A2B10G10R10 has 2-bit opaque alpha (top bits >= 0xC0) over 6 varying color bits;
@@ -1468,6 +1562,7 @@ static void pacer_build_swap_descs_locked(OptiFlipPacer *p,
                                           uint8_t        hdr,
                                           uint8_t        tiled) {
     uint32_t i;
+    __atomic_store_n(&p->gy12_source_gen, 0u, __ATOMIC_RELEASE);
     for (i = 0u; i < OPTI_FLIP_MAX_SWAP_BUFS; ++i) {
         memset(&p->game_swap_descs[i], 0, sizeof(p->game_swap_descs[i]));
         if (i < p->swap_buf_count && p->game_swap_va[i] != NULL) {
@@ -1496,6 +1591,65 @@ static void pacer_detach_scanout_bufs(OptiFlipPacer *p) {
     pacer_desc_write_end(p);
 }
 
+#define GY23_META_BYTES UINT64_C(0x200000)
+#define GY23_META_OFFSET 0x8000u /* same low bits as the native metadata pointer */
+
+static void gy23_free_meta(OptiFlipPacer *p) {
+    unsigned i;
+    if (!p) {
+        return;
+    }
+    for (i = 0u; i < 2u; ++i) {
+        if (p->gy23_meta_va[i] && p->ops.dmem_free) {
+            p->ops.dmem_free(p->ops.ctx, p->gy23_meta_phys[i], p->gy23_meta_va[i], GY23_META_BYTES);
+        }
+        p->gy23_meta_va[i]   = NULL;
+        p->gy23_meta_phys[i] = -1;
+    }
+}
+
+/* 0xFF keys mean "uncompressed" on this GPU family; variant 4 writes 0x00. */
+static void gy23_fill_meta(OptiFlipPacer *p) {
+    const int key = p->gy23_variant == 4u ? 0x00 : 0xFF;
+    unsigned  i;
+    if (!p) {
+        return;
+    }
+    for (i = 0u; i < 2u; ++i) {
+        if (!p->gy23_meta_va[i]) {
+            continue;
+        }
+        memset(p->gy23_meta_va[i], key, (size_t)GY23_META_BYTES);
+#ifdef __PROSPERO__
+        opti_ps5vk_flush_cache(p->gy23_meta_va[i], GY23_META_BYTES);
+#endif
+    }
+}
+
+static int gy23_alloc_meta(OptiFlipPacer *p) {
+    unsigned i;
+    if (!p) {
+        return -1;
+    }
+    for (i = 0u; i < 2u; ++i) {
+        int64_t phys = -1;
+        void   *va   = NULL;
+        if (p->gy23_meta_va[i]) {
+            continue;
+        }
+        if (!p->ops.dmem_alloc ||
+            p->ops.dmem_alloc(p->ops.ctx, GY23_META_BYTES, UINT64_C(0x200000), &phys, &va) != 0 ||
+            !va) {
+            gy23_free_meta(p);
+            return -1;
+        }
+        p->gy23_meta_va[i]   = va;
+        p->gy23_meta_phys[i] = phys;
+    }
+    gy23_fill_meta(p);
+    return 0;
+}
+
 static void pacer_free_scanout_bufs(OptiFlipPacer *p) {
     void    *va_copy[OPTI_FLIP_SCANOUT_COUNT];
     int64_t  phys_copy[OPTI_FLIP_SCANOUT_COUNT];
@@ -1516,6 +1670,7 @@ static void pacer_free_scanout_bufs(OptiFlipPacer *p) {
     p->scanout_bytes       = 0u;
     p->scanout_alloc_count = 0u;
     pacer_desc_write_end(p);
+    gy23_free_meta(p);
 
     if (bytes_copy > 0u && p->ops.dmem_free) {
         for (i = 0u; i < OPTI_FLIP_SCANOUT_COUNT; ++i) {
@@ -1580,11 +1735,19 @@ static void pacer_reset_rt_append(OptiFlipPacer *p) {
     __atomic_store_n(&p->rt_append_probes, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->pbz_last_probe_late, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->pbz_reset_retry, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->gy25_seg_failed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->gy25_seg_count, 0u, __ATOMIC_RELEASE);
+    p->gy25_seg_logged = 0u;
 }
 
 static uint64_t pacer_vo_submit_need_bytes(const OptiFlipPacer *p) {
-    if (p && __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG) {
-        return (uint64_t)(OPTI_FLIP_LSFG_MAX_WORDS + 17u) * sizeof(uint32_t);
+    /* Crimson and PBZ Base/Pro may switch FSR -> LSFG without restarting. Reserve
+     * the aligned LSFG staging size from the first allocation so a live
+     * GPU-visible slot never needs to be resized or replaced. Other titles
+     * retain legacy capacity unless their actual built mode is LSFG. */
+    if (p && (p->cfg.crimson_base || p->cfg.pbz_base || p->cfg.gy12_active ||
+              __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_LSFG)) {
+        return OPTI_FLIP_LSFG_VO_SUBMIT_BYTES;
     }
     return (uint64_t)OPTI_FLIP_VO_SUBMIT_BYTES;
 }
@@ -1634,11 +1797,15 @@ static int pacer_ensure_vo_submit_bufs(OptiFlipPacer *p) {
     for (i = 0u; i < OPTI_FLIP_VO_SUBMIT_SLOTS; ++i) {
         int64_t phys = -1;
         void   *va   = NULL;
-        if (p->ops.dmem_alloc(p->ops.ctx, want, UINT64_C(0x10000), &phys, &va) != 0 || va == NULL) {
-            /* Free only the slots already allocated with the size in `want`. */
+        if (p->ops.dmem_alloc(p->ops.ctx, want, OPTI_FLIP_VO_SUBMIT_ALIGN, &phys, &va) != 0 || va == NULL) {
+            /* Free only the slots already allocated with the size in `want`.
+             * Release any partial result from the failed call as well. */
             uint32_t j;
+            if ((va != NULL || phys >= 0) && p->ops.dmem_free) {
+                p->ops.dmem_free(p->ops.ctx, phys, va, want);
+            }
             for (j = 0u; j < i; ++j) {
-                if (p->ops.dmem_free && p->vo_submit_va[j]) {
+                if (p->ops.dmem_free && (p->vo_submit_va[j] || p->vo_submit_phys[j] >= 0)) {
                     p->ops.dmem_free(p->ops.ctx, p->vo_submit_phys[j], p->vo_submit_va[j], want);
                 }
                 p->vo_submit_va[j]   = NULL;
@@ -1909,6 +2076,9 @@ static int pacer_alloc_scanout_bufs(OptiFlipPacer *p, uint32_t w, uint32_t h) {
     if (!p || !p->ops.dmem_alloc) {
         return -1;
     }
+    if (p->cfg.gy12_active) {
+        want_cnt = OPTI_FLIP_SCANOUT_MIN;
+    }
     enforced   = __atomic_load_n(&p->mem_budget_enforced, __ATOMIC_ACQUIRE);
     mem_budget = __atomic_load_n(&p->cfg.mem_budget_bytes, __ATOMIC_ACQUIRE);
     if (enforced || mem_budget > 0u) {
@@ -2026,6 +2196,48 @@ static int pacer_attr_is_64bpp_fp16(const void *attr80) {
     return ((attr_fmt >> 56) >= 0xC0u) ? 1 : 0;
 }
 
+/* GY09: build a separate uncompressed registration with the native attribute
+ * constructor. Never change the native registration or metadata. GY23 later
+ * keeps the native attribute but provides its own metadata planes instead. */
+static int pacer_gy09_output_attr(OptiFlipPacer *p, const void *native_attr,
+                                  uint8_t attr[OPTI_VIDEO_OUT_ATTR_BYTES], uint32_t opt) {
+    uint64_t src[10], out[10];
+    const uint64_t fmt = p->scanout_hdr ? UINT64_C(0x8100000022000000)
+                                        : UINT64_C(0x8000000022000000);
+    if (!p || !native_attr || !attr || !p->ops.vo_set_buf_attr2) {
+        return -1;
+    }
+    memcpy(src, native_attr, sizeof(src));
+    if (src[4] != fmt ||
+        p->scanout_width != 3840u || p->scanout_height != 2160u ||
+        src[0] != 0 || src[1] != (UINT64_C(3840) << 32) ||
+        src[2] != 2160u || src[3] != 8u ||
+        src[5] != 0 || src[7] != 0 || src[8] != 0 || src[9] != 0) {
+        return -1;
+    }
+    memset(attr, 0, OPTI_VIDEO_OUT_ATTR_BYTES);
+    p->ops.vo_set_buf_attr2(attr, fmt, OPTI_VIDEO_OUT_TILING_TILE,
+                            p->scanout_width, p->scanout_height, opt, 0u, 0u);
+    memcpy(out, attr, sizeof(out));
+    src[3] = opt;
+    if (memcmp(src, out, 6u * sizeof(uint64_t)) ||
+        out[6] != 0 || out[7] != 0 || out[8] != 0 || out[9] != 0) {
+        opti_core_logf(OPTI_LOG_WARN, "pacer",
+            "GY09 generated attr rejected native_dcc=%#llx output_dcc=%#llx fmt=%#llx opt=%#llx",
+            (unsigned long long)src[6], (unsigned long long)out[6],
+            (unsigned long long)out[4], (unsigned long long)out[3]);
+        return -2;
+    }
+    opti_core_logf(OPTI_LOG_INFO, "pacer",
+        "GY09 generated attr validated fmt=%#llx native_dcc=%#llx output_dcc=0 metadata=null opt=%u tiled=1",
+        (unsigned long long)fmt, (unsigned long long)src[6], opt);
+    opti_core_logf(OPTI_LOG_INFO, "pacer",
+        "GY12 source T# meta0=%#llx words6/7=%#x/%#x",
+        (unsigned long long)(uintptr_t)p->game_buf0_metadata,
+        p->game_swap_descs[0].words[6], p->game_swap_descs[0].words[7]);
+    return 0;
+}
+
 static int pacer_register_separate_fg_set(OptiFlipPacer       *p,
                                           int32_t              handle,
                                           const void          *attr80,
@@ -2039,6 +2251,8 @@ static int pacer_register_separate_fg_set(OptiFlipPacer       *p,
     uint8_t              attr_copy[OPTI_VIDEO_OUT_ATTR_BYTES];
     int32_t              last_rc = -1;
     int                  k;
+    uint32_t             gy12_opt = 0u;
+    int                  gy23;
 
     if (!p || !attr80 || !reg_fn || reg_fn == prism5_vo_reg_bufs2_hook || handle < 0) {
         return -1;
@@ -2049,6 +2263,25 @@ static int pacer_register_separate_fg_set(OptiFlipPacer       *p,
         __atomic_store_n(&p->format_matched, 0u, __ATOMIC_RELEASE);
         pacer_set_detail(p, "standby: FP16 swapchain unsupported");
         return -4;
+    }
+    gy23 = p->cfg.gy12_active && p->gy23_variant;
+    if (p->cfg.gy05_capture && !gy23) {
+        int ar = pacer_gy09_output_attr(p, attr80, attr_copy, p->cfg.gy12_active ? 0u : 8u);
+        if (ar && p->cfg.gy12_active) {
+            gy12_opt = 8u;
+            ar = pacer_gy09_output_attr(p, attr80, attr_copy, gy12_opt);
+        }
+        if (ar != 0) {
+            __atomic_store_n(&p->separate_set_failed, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&p->format_matched, 0u, __ATOMIC_RELEASE);
+            pacer_set_detail(p, "standby: GY09 uncompressed output attribute rejected");
+            opti_core_logf(OPTI_LOG_WARN, "pacer",
+                           "GY09 no FG registration: attr_rc=%d builder=%d", ar,
+                           p->ops.vo_set_buf_attr2 != NULL);
+            return -5;
+        }
+    } else {
+        memcpy(attr_copy, attr80, OPTI_VIDEO_OUT_ATTR_BYTES);
     }
     {
         const int alloc_rc = pacer_alloc_scanout_bufs(p, p->scanout_width, p->scanout_height);
@@ -2064,6 +2297,13 @@ static int pacer_register_separate_fg_set(OptiFlipPacer       *p,
             return -2;
         }
     }
+    if (gy23 && (p->scanout_alloc_count != 2u || gy23_alloc_meta(p))) {
+        pacer_set_detail(p, "GY23: output/metadata allocation failed");
+        opti_core_logf(OPTI_LOG_WARN, "GY23", "meta allocation failed outputs=%u",
+                       (unsigned)p->scanout_alloc_count);
+        pacer_free_scanout_bufs(p);
+        return -2;
+    }
 
     {
         uint32_t try_cnt = (p->scanout_alloc_count >= OPTI_FLIP_SCANOUT_COUNT)
@@ -2077,13 +2317,22 @@ static int pacer_register_separate_fg_set(OptiFlipPacer       *p,
             for (k = 0; k < (int)try_cnt; ++k) {
                 /* Mirror game buffer 0 metadata & reserved fields for FW 13.00+ parity */
                 vbufs[k].data      = p->scanout_va[k];
-                vbufs[k].metadata  = p->game_buf0_metadata;
-                vbufs[k].reserved0 = p->game_buf0_rsv0;
-                vbufs[k].reserved1 = p->game_buf0_rsv1;
+                if (!p->cfg.gy05_capture) {
+                    vbufs[k].metadata  = p->game_buf0_metadata;
+                    vbufs[k].reserved0 = p->game_buf0_rsv0;
+                    vbufs[k].reserved1 = p->game_buf0_rsv1;
+                }
+                /* GY09 generated allocations have no DCC plane. Leave
+                 * metadata and reserved fields NULL for every owned buffer. */
+                if (gy23 && k < 2) {
+                    vbufs[k].metadata = (uint8_t *)p->gy23_meta_va[k] + GY23_META_OFFSET;
+                }
             }
-            memcpy(attr_copy, attr80, OPTI_VIDEO_OUT_ATTR_BYTES);
+            if (!p->cfg.gy05_capture) {
+                memcpy(attr_copy, attr80, OPTI_VIDEO_OUT_ATTR_BYTES);
+            }
 
-            for (k = 0; k < 3; ++k) {
+            for (k = 0; k < (p->cfg.gy05_capture ? 1 : 3); ++k) {
                 if (k_sets[k] == p->swap_set_index) {
                     continue;
                 }
@@ -2097,6 +2346,22 @@ static int pacer_register_separate_fg_set(OptiFlipPacer       *p,
                                  category,
                                  option);
                 __atomic_store_n(&p->internal_reg_bufs, 0u, __ATOMIC_RELEASE);
+                if (p->cfg.gy12_active) {
+                    opti_core_logf(OPTI_LOG_INFO, "GY12",
+                                   "register owned set=%d start=%d count=%u opt=%u rc=%#x",
+                                   (int)k_sets[k], (int)starts[k], (unsigned)try_cnt,
+                                   (unsigned)gy12_opt, (unsigned)last_rc);
+                    if (!gy23 && !gy12_opt && (uint32_t)last_rc == 0x8029001fu &&
+                        pacer_gy09_output_attr(p, attr80, attr_copy, 8u) == 0) {
+                        gy12_opt = 8u;
+                        __atomic_store_n(&p->internal_reg_bufs, (uintptr_t)vbufs, __ATOMIC_RELEASE);
+                        last_rc = reg_fn(handle, k_sets[k], starts[k], vbufs,
+                                         (int32_t)try_cnt, attr_copy, category, option);
+                        __atomic_store_n(&p->internal_reg_bufs, 0u, __ATOMIC_RELEASE);
+                        opti_core_logf(OPTI_LOG_INFO, "GY12",
+                                       "register owned retry opt=8 rc=%#x", (unsigned)last_rc);
+                    }
+                }
                 if (last_rc == 0) {
                     uint32_t i;
                     if (try_cnt < p->scanout_alloc_count) {
@@ -2134,8 +2399,25 @@ static int pacer_register_separate_fg_set(OptiFlipPacer       *p,
                                        (unsigned)p->scanout_hdr,
                                        (unsigned long long)(uintptr_t)p->game_buf0_metadata);
                     }
+                    if (gy23) {
+                        opti_core_logf(OPTI_LOG_INFO, "GY23",
+                                       "registration ok with owned metadata %p/%p",
+                                       (void *)vbufs[0].metadata, (void *)vbufs[1].metadata);
+                    } else if (p->cfg.gy05_capture) {
+                        opti_core_logf(OPTI_LOG_INFO, "pacer",
+                                       "GY09 generated registration ok: set=%d start=%d count=%u metadata=null dcc=0",
+                                       (int)k_sets[k], (int)starts[k], (unsigned)try_cnt);
+                    }
                     return 0;
                 }
+                /* GY09 fail closed: no further attempts using a potentially
+                 * modified attribute or a different native set. */
+                if (p->cfg.gy05_capture) {
+                    break;
+                }
+            }
+            if (p->cfg.gy05_capture) {
+                break;
             }
             if (try_cnt > OPTI_FLIP_SCANOUT_4BUF) {
                 try_cnt = OPTI_FLIP_SCANOUT_4BUF;
@@ -2168,6 +2450,137 @@ static int pacer_register_separate_fg_set(OptiFlipPacer       *p,
         }
     }
     return -3;
+}
+
+/* Exact Ghost of Yotei pair lookup: only the validated gameplay pair
+ * set 1 / start 2 / count 2 at 3840x2160 is accepted. */
+int opti_flip_pacer_gy10_pair(const OptiFlipPacer *p, uint64_t base[2],
+                              uint32_t *generation, uint32_t *hdr) {
+    unsigned i;
+    if (!p || !base || !generation || !hdr || !p->cfg.gy05_capture) {
+        return 0;
+    }
+    for (i = 0u; i < 16u; ++i) {
+        const uint32_t seq = __atomic_load_n(&p->swap_desc_seq, __ATOMIC_ACQUIRE);
+        uint64_t       a, b;
+        uint32_t       gen, h;
+        if (seq & 1u) {
+            continue;
+        }
+        if (!__atomic_load_n(&p->gy05_target_valid, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&p->swap_captured, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) ||
+            p->swap_buf_count != 2u || p->swap_start_index != 2 ||
+            p->swap_set_index != 1 ||
+            p->scanout_width != 3840u || p->scanout_height != 2160u) {
+            return 0;
+        }
+        a = (uint64_t)(uintptr_t)p->game_swap_va[0];
+        b = (uint64_t)(uintptr_t)p->game_swap_va[1];
+        gen = __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE);
+        h = p->scanout_hdr;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (seq != __atomic_load_n(&p->swap_desc_seq, __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+        if (!a || !b || a == b || (a & 255u) || (b & 255u) ||
+            !__atomic_load_n(&p->gy05_target_valid, __ATOMIC_ACQUIRE)) {
+            return 0;
+        }
+        base[0] = a;
+        base[1] = b;
+        *generation = gen;
+        *hdr = h;
+        return 1;
+    }
+    return 0;
+}
+
+int opti_flip_pacer_gy12_source_ready(const OptiFlipPacer *p, uint32_t mode) {
+    uint64_t base[2], attr[10];
+    uint32_t gen, hdr, seq;
+    if (!p || !p->cfg.gy12_active ||
+        !opti_flip_pacer_gy10_pair(p, base, &gen, &hdr)) {
+        return 0;
+    }
+    seq = __atomic_load_n(&p->swap_desc_seq, __ATOMIC_ACQUIRE);
+    if ((seq & 1u) || !p->game_attr80_valid) {
+        return 0;
+    }
+    memcpy(attr, p->game_attr80, sizeof(attr));
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (seq != __atomic_load_n(&p->swap_desc_seq, __ATOMIC_ACQUIRE) ||
+        gen != __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    if (attr[0] || attr[1] != (UINT64_C(3840) << 32) || attr[2] != 2160u ||
+        attr[3] != 8u ||
+        attr[4] != (hdr ? UINT64_C(0x8100000022000000) : UINT64_C(0x8000000022000000)) ||
+        attr[5] || attr[7] || attr[8] || attr[9]) {
+        return 0;
+    }
+    if (!attr[6]) {
+        return mode == (uint32_t)OPTI_FG_FSR3 || mode == (uint32_t)OPTI_FG_LSFG;
+    }
+    /* GY24: LSFG may read DCC too, only with the verified variant 2 layout. */
+    return (mode == (uint32_t)OPTI_FG_FSR3 ||
+            (mode == (uint32_t)OPTI_FG_LSFG && p->gy23_variant == 2u)) &&
+           attr[6] == 0x208u && gen != 0u &&
+           __atomic_load_n(&p->gy12_source_gen, __ATOMIC_ACQUIRE) == gen;
+}
+
+/* GY24 automatic variant 2: rebuild both source descriptors with own DCC
+ * fields derived from observed metadata and the documented buffer-1 delta
+ * hypothesis (32-33 MiB). Any missing proof leaves FG fail-closed. */
+int opti_flip_pacer_gy23_next(OptiFlipPacer *p) {
+    uint64_t base[2], meta[2], attr[10], delta, meta0;
+    uint32_t gen, hdr;
+    const uint32_t v = 2u;
+    int ok;
+    unsigned i;
+    if (!p || !p->cfg.gy12_active) {
+        return 0;
+    }
+    pacer_reg_lock(p);
+    if (!p->game_attr80_valid || !opti_flip_pacer_gy10_pair(p, base, &gen, &hdr)) {
+        pacer_reg_unlock(p);
+        return 0;
+    }
+    memcpy(attr, p->game_attr80, sizeof(attr));
+    meta0 = (uint64_t)(uintptr_t)p->game_buf0_metadata;
+    delta = meta0 > base[0] ? meta0 - base[0] : 0u;
+    meta[0] = meta0;
+    meta[1] = (delta && base[1] <= UINT64_MAX - delta) ? base[1] + delta : 0u;
+    ok = attr[6] == 0x208u;
+    if (ok) {
+        ok = delta >= UINT64_C(0x2000000) && delta < UINT64_C(0x2100000) &&
+             meta[0] != 0u && meta[1] != 0u &&
+             pacer_gy_span_readable(meta[0], 0x10000u) &&
+             pacer_gy_span_readable(meta[1], 0x10000u);
+    }
+    if (ok) {
+        pacer_desc_write_begin(p);
+        for (i = 0u; i < 2u; ++i) {
+            uint32_t *w = p->game_swap_descs[i].words;
+            opti_tsharp_build_scanout(w, base[i], 3840u, 2160u, hdr ? 1 : 0, 1);
+            /* DCC_CONTROL 0x208: 256B uncompressed, 64B compressed blocks. */
+            w[6] = (2u << 15) | (1u << 21) | (1u << 22) |
+                   ((uint32_t)((meta[i] >> 8) & 0xffu) << 24);
+            w[7] = (uint32_t)(meta[i] >> 16);
+            p->game_swap_descs[i].desc_addr = base[i];
+            p->game_swap_descs[i].valid     = 1u;
+        }
+        p->gy23_variant = v;
+        __atomic_store_n(&p->gy12_source_gen, gen, __ATOMIC_RELEASE);
+        pacer_desc_write_end(p);
+        gy23_fill_meta(p);
+    }
+    pacer_reg_unlock(p);
+    opti_core_logf(ok ? OPTI_LOG_INFO : OPTI_LOG_WARN, "GY23",
+                   "variant=%u ok=%d src=DCC pipe_aligned=0 out_keys=0xFF delta=%#llx registered=%u",
+                   (unsigned)v, ok, (unsigned long long)delta,
+                   (unsigned)__atomic_load_n(&p->buffers_registered, __ATOMIC_ACQUIRE));
+    return ok ? (int)v : 0;
 }
 
 int opti_flip_pacer_ensure_buffers(OptiFlipPacer *p) {
@@ -2213,10 +2626,14 @@ int opti_flip_pacer_ensure_buffers(OptiFlipPacer *p) {
      * 30 Hz HDMI strobing. Stay in 100% transparent real-only passthrough until the
      * user toggles HDR / changes video output / relaunches the game.
      */
-    if (!__atomic_load_n(&p->swap_captured, __ATOMIC_ACQUIRE) || !p->game_attr80_valid) {
+    if ((p->cfg.gy05_capture &&
+         !__atomic_load_n(&p->gy05_target_valid, __ATOMIC_ACQUIRE)) ||
+        !__atomic_load_n(&p->swap_captured, __ATOMIC_ACQUIRE) || !p->game_attr80_valid) {
         __atomic_store_n(&p->capture_source, (uint8_t)OPTI_FG_CAPTURE_NONE, __ATOMIC_RELEASE);
         __atomic_store_n(&p->format_matched, 0u, __ATOMIC_RELEASE);
-        pacer_set_detail(p, "standby: toggle HDR or relaunch for swapchain");
+        pacer_set_detail(p, p->cfg.gy05_capture
+                            ? "standby: awaiting validated gameplay buffers 2-3"
+                            : "standby: toggle HDR or relaunch for swapchain");
         pacer_reg_unlock(p);
         return 0;
     }
@@ -2224,6 +2641,12 @@ int opti_flip_pacer_ensure_buffers(OptiFlipPacer *p) {
     if (__atomic_load_n(&p->swap_unsupported_fmt, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&p->format_matched, 0u, __ATOMIC_RELEASE);
         pacer_set_detail(p, "standby: FP16 swapchain unsupported");
+        pacer_reg_unlock(p);
+        return 0;
+    }
+
+    if (p->cfg.gy12_active && !opti_flip_pacer_gy12_source_ready(p, OPTI_FG_FSR3)) {
+        pacer_set_detail(p, "GY12: native source not validated; FG off");
         pacer_reg_unlock(p);
         return 0;
     }
@@ -2474,6 +2897,18 @@ static int32_t prism5_vo_configure_output_hook(int32_t     handle,
     return ret;
 }
 
+static int32_t prism5_vo_get_flip_status_hook(int32_t handle, uint64_t status[16]) {
+    OptiFlipPacer *p = __atomic_load_n(&g_active_pacer, __ATOMIC_ACQUIRE);
+    int32_t        ret;
+    if (!p) {
+        return -1;
+    }
+    __atomic_fetch_add(&p->hfw10_inflight, 1, __ATOMIC_SEQ_CST);
+    ret = opti_flip_pacer_on_get_flip_status(p, handle, status);
+    __atomic_fetch_sub(&p->hfw10_inflight, 1, __ATOMIC_SEQ_CST);
+    return ret;
+}
+
 static int patch_got_slot(uint64_t got_va, uint64_t expected_orig, uint64_t new_va) {
     volatile uint64_t *slot;
     uint64_t           cur;
@@ -2575,8 +3010,36 @@ static int install_got_hooks(OptiFlipPacer *p) {
         }
     }
 
+    if (p->cfg.hfw10_status_got_va != 0u && p->cfg.hfw_base &&
+        p->hook_installed && p->ops.vo_get_flip_status) {
+        const uint64_t cur =
+            *(const volatile uint64_t *)(uintptr_t)p->cfg.hfw10_status_got_va;
+        const int bound = cur >= UINT64_C(0x10000) &&
+                          (cur < p->cfg.hfw10_image_lo ||
+                           cur >= p->cfg.hfw10_image_hi);
+        p->hfw10.orig_va = bound ? cur : 0u;
+        if (bound &&
+            patch_got_slot(p->cfg.hfw10_status_got_va, cur,
+                           (uint64_t)(uintptr_t)prism5_vo_get_flip_status_hook) == 0) {
+            const uint64_t clk = p->cfg.hfw10_clock_got_va
+                                     ? *(const volatile uint64_t *)(uintptr_t)
+                                           p->cfg.hfw10_clock_got_va
+                                     : 0u;
+            p->hfw10.installed = 1u;
+            if (clk >= UINT64_C(0x10000) &&
+                (clk < p->cfg.hfw10_image_lo || clk >= p->cfg.hfw10_image_hi)) {
+                p->hfw10.clock_va = clk;
+            }
+        }
+        opti_core_logf((uint8_t)(p->hfw10.installed ? OPTI_LOG_INFO : OPTI_LOG_WARN),
+                       "hfw10", "flip queue view: installed=%u orig=%llx same=%u",
+                       (unsigned)p->hfw10.installed, (unsigned long long)cur,
+                       (unsigned)(cur == (uint64_t)(uintptr_t)p->ops.vo_get_flip_status));
+    }
+
     if (!p->hook_installed && !p->alt_vo_hook_installed && !p->alt_acb_hook_installed &&
-        !p->reg_hook_installed && !p->set_rate_hook_installed && !p->cfg_hook_installed) {
+        !p->reg_hook_installed && !p->set_rate_hook_installed && !p->cfg_hook_installed &&
+        !p->hfw10.installed) {
         if (__atomic_load_n(&g_active_pacer, __ATOMIC_ACQUIRE) == p) {
             __atomic_store_n(&g_active_pacer, NULL, __ATOMIC_RELEASE);
         }
@@ -2621,13 +3084,19 @@ static void restore_got_hooks(OptiFlipPacer *p) {
         __atomic_store_n(slot, p->cfg.orig_configure_output_va, __ATOMIC_SEQ_CST);
         any_restored = 1;
     }
+    if (p->hfw10.installed && p->cfg.hfw10_status_got_va != 0u && p->hfw10.orig_va != 0u) {
+        volatile uint64_t *slot = (volatile uint64_t *)(uintptr_t)p->cfg.hfw10_status_got_va;
+        __atomic_store_n(slot, p->hfw10.orig_va, __ATOMIC_SEQ_CST);
+        any_restored = 1;
+    }
     if (any_restored) {
         pacer_sleep_us(p, 100u);
     }
     while ((__atomic_load_n(&p->hook_inflight, __ATOMIC_SEQ_CST) > 0 ||
             __atomic_load_n(&p->reg_hook_inflight, __ATOMIC_SEQ_CST) > 0 ||
             __atomic_load_n(&p->set_rate_hook_inflight, __ATOMIC_SEQ_CST) > 0 ||
-            __atomic_load_n(&p->cfg_hook_inflight, __ATOMIC_SEQ_CST) > 0) &&
+            __atomic_load_n(&p->cfg_hook_inflight, __ATOMIC_SEQ_CST) > 0 ||
+            __atomic_load_n(&p->hfw10_inflight, __ATOMIC_SEQ_CST) > 0) &&
            spins < 5000u) {
         pacer_sleep_us(p, 100u);
         pacer_cpu_pause();
@@ -2642,6 +3111,7 @@ static void restore_got_hooks(OptiFlipPacer *p) {
     p->reg_hook_installed      = 0u;
     p->set_rate_hook_installed = 0u;
     p->cfg_hook_installed      = 0u;
+    p->hfw10.installed         = 0u;
 }
 
 /* Auto-recover transient worker lag_paused once queue drains and >= 250 ms cooldown elapses
@@ -2706,6 +3176,34 @@ static void pacer_maybe_recover_lag(OptiFlipPacer *p) {
 
 _Static_assert(OPTI_FLIP_FG_MAX_WORDS == 8192u, "existing FG block limit must stay 8192 words");
 _Static_assert(OPTI_FLIP_LSFG_MAX_WORDS >= 22072u, "LSFG 4 limit must cover FGNG 4K x3 word count");
+_Static_assert(OPTI_FLIP_LSFG_VO_SUBMIT_BYTES == UINT64_C(0x30000),
+               "LSFG staging slots must be rounded up to the 64 KiB allocator quantum");
+_Static_assert(OPTI_FLIP_LSFG_VO_SUBMIT_BYTES >=
+                   ((uint64_t)OPTI_FLIP_LSFG_MAX_WORDS + 17u) * sizeof(uint32_t),
+               "LSFG staging slots must cover the full logical word limit and closing words");
+
+/* Only exact-HFW submits maintain the queue model. paired_seq is stored before
+ * subm so a concurrent GetFlipStatus never sees a native-only frame paired; a
+ * new generated flip updates paired_seq first, then subm (the brief mismatch
+ * simply returns raw status). LSFG retire clears swap_fg_ready but leaves this
+ * pair disposition intact while the submitted pair is still pending. */
+static void pacer_hfw10_note(OptiFlipPacer *p, uint64_t seq, uint64_t flips, int generated) {
+    uint64_t prev;
+    if (!p || !p->cfg.hfw_base) {
+        return;
+    }
+    prev = __atomic_load_n(&p->hfw10.subm, __ATOMIC_ACQUIRE);
+    if (generated && seq != 0u && flips != 0u && seq != prev) {
+        __atomic_store_n(&p->hfw10.paired_seq, seq, __ATOMIC_RELEASE);
+    }
+    opti_hfw10_note(&p->hfw10, seq, flips);
+}
+
+static void pacer_hfw10_clear_pairs(OptiFlipPacer *p) {
+    if (p) {
+        __atomic_store_n(&p->hfw10.paired_seq, 0u, __ATOMIC_RELEASE);
+    }
+}
 
 static uint32_t *pacer_swap_fg_words_ptr(OptiFlipPacer *p, uint32_t cur, uint32_t rot) {
     if (p && p->lsfg_fg_words && p->swap_fg_large[cur][rot] && p->lsfg_fg_cap > 0u) {
@@ -2746,7 +3244,10 @@ static void pacer_lsfg_retire_claim(OptiFlipPacer *p, uint64_t gen) {
         return;
     }
     /* No newer generation can be published while this claim is held, but
-     * guard anyway so a late retire can never clear a fresh publication. */
+     * guard anyway so a late retire can never clear a fresh publication.
+     * hfw10.paired_seq is intentionally left intact: the generated+real pair
+     * may still be pending in VideoOut until the next frame's first actual
+     * flip is submitted (a native-only frame clears pair status then). */
     if (__atomic_load_n(&p->lsfg_ready_gen, __ATOMIC_ACQUIRE) == 0u) {
         __atomic_store_n(&p->swap_fg_ready, 0u, __ATOMIC_SEQ_CST);
         __atomic_store_n(&p->swap_fg_min_words, 0u, __ATOMIC_RELEASE);
@@ -2768,7 +3269,7 @@ static int pacer_lsfg_slot_matches(const OptiFlipPacer *p,
 
 /* Submits pre-recorded swapchain FG PM4 block via sceAgcDriverSubmitDcb for non-AGC
  * sceVideoOutSubmitFlip games OR AGC inline headroom/layout fallback (runs on Present Worker;
- * lazily allocates 2x64 KiB DM ring). */
+ * lazily allocates two aligned DM staging slots: 64 KiB legacy or 192 KiB LSFG/Crimson/PBZ Base). */
 static void pacer_vo_submit_swap_fg_worker(OptiFlipPacer *p,
                                            OptiFlipSlot  *slot,
                                            uint64_t       label_va,
@@ -3016,6 +3517,107 @@ static void pacer_maybe_measure_refresh(OptiFlipPacer *p, int32_t handle) {
     }
 }
 
+/* GY06 capture journal handoff. The GOT is already replaced with the module
+ * hook. A pre-existing call may still be in flight; only quiescent identical
+ * snapshots are considered. No GPU commands on this path. */
+static int gy06_snapshot(const OptiGy06Journal *src, OptiGy06Journal *out) {
+    OptiGy06Journal again;
+    if (!src || !out) {
+        return -1;
+    }
+    if (__atomic_load_n(&src->magic, __ATOMIC_ACQUIRE) != OPTI_GY06_JOURNAL_MAGIC) {
+        return -1;
+    }
+    if (__atomic_load_n(&src->inflight, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    memcpy(out, src, sizeof(*out));
+    if (__atomic_load_n(&src->inflight, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    memcpy(&again, src, sizeof(again));
+    if (memcmp(out, &again, sizeof(again)) ||
+        __atomic_load_n(&src->inflight, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&src->next, __ATOMIC_ACQUIRE) != out->next ||
+        __atomic_load_n(&src->flags, __ATOMIC_ACQUIRE) != out->flags) {
+        return 0;
+    }
+    return opti_gy06_complete(out);
+}
+
+static int gy06_seed_journal(OptiFlipPacer *p, const OptiGy06Journal *src) {
+    OptiGy06Journal j;
+    OptiEarlySwapData chosen;
+    int rc, selected = -1, candidates = 0;
+    uint32_t i;
+    memset(&j, 0, sizeof(j));
+    rc = gy06_snapshot(src, &j);
+    if (!rc) {
+        return -5;
+    }
+    if (!p->gy06_journal_logged) {
+        p->gy06_journal_logged = 1u;
+        opti_core_logf(rc < 0 ? OPTI_LOG_WARN : OPTI_LOG_INFO, "pacer",
+                       "GY06 journal next=%u flags=%#x inflight=%u ready=%d",
+                       (unsigned)j.next, (unsigned)j.flags, (unsigned)j.inflight, rc);
+        for (i = 0u; i < j.next && i < OPTI_GY06_JOURNAL_MAX; ++i) {
+            const OptiGy06Entry *e = &j.entries[i];
+            opti_core_logf(OPTI_LOG_INFO, "pacer",
+                           "GY06 early_reg[%u] done=%u rc=%d handle=%d set=%d start=%d count=%d captured=%u survives=%d",
+                           (unsigned)i, (unsigned)e->done, (int)e->rc, (int)e->handle,
+                           (int)e->set_index, (int)e->start_index, (int)e->count,
+                           (unsigned)e->captured, opti_gy06_survives(&j, i));
+        }
+    }
+    if (rc < 0) {
+        return -4;
+    }
+    for (i = 0u; i < j.next; ++i) {
+        int32_t current;
+        if (!opti_gy06_survives(&j, i)) {
+            continue;
+        }
+        candidates++;
+        current = pacer_vo_current_buffer(p, j.entries[i].handle);
+        if (current < 2 || current >= 4) {
+            continue;
+        }
+        if (selected >= 0) {
+            opti_core_logf(OPTI_LOG_WARN, "pacer",
+                           "GY06 multiple active gameplay candidates; no promotion");
+            return -4;
+        }
+        selected = (int)i;
+    }
+    if (!candidates) {
+        opti_core_logf(OPTI_LOG_WARN, "pacer", "GY06 no surviving registered gameplay pair");
+        return -4;
+    }
+    if (selected < 0) {
+        return -5; /* wait for actual gameplay presentation */
+    }
+    if (j.entries[selected].set_index != 1) {
+        opti_core_logf(OPTI_LOG_WARN, "pacer",
+                       "GY06 surviving pair is not gameplay set 1; no promotion");
+        return -4;
+    }
+    opti_gy06_to_early(&j.entries[selected], &chosen);
+    {
+        OptiGy06Journal verify;
+        if (gy06_snapshot(src, &verify) != 1 || memcmp(&j, &verify, sizeof(j))) {
+            return -5;
+        }
+    }
+    rc = opti_flip_pacer_seed_early_swapchain(p, &chosen);
+    if (!rc) {
+        opti_core_logf(OPTI_LOG_INFO, "pacer",
+                       "GY06 selected journal entry=%d handle=%d set=%d start=%d count=%d",
+                       selected, (int)chosen.handle, (int)chosen.set_index,
+                       (int)chosen.start_index, (int)chosen.buf_count);
+    }
+    return rc;
+}
+
 /* =========================================================================
  * Present Worker Thread
  * ========================================================================= */
@@ -3028,6 +3630,42 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
 
     if (!p) {
         return 0;
+    }
+
+    if (p->cfg.gy05_capture && p->cfg.early_swap_data_va &&
+        !__atomic_load_n(&p->gy05_live_seen, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&p->gy05_target_valid, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&p->stop_flag, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE) &&
+        p->gy05_seed_polls < 1200u) {
+        const uint64_t t = pacer_now_ns(p);
+        if (t >= p->gy05_seed_next_ns) {
+            int rc;
+            p->gy05_seed_next_ns = t + UINT64_C(100000000); /* one query per 100 ms */
+            ++p->gy05_seed_polls;
+            rc = p->cfg.gy06_journal
+                     ? gy06_seed_journal(p, (const OptiGy06Journal *)(uintptr_t)p->cfg.early_swap_data_va)
+                     : opti_flip_pacer_seed_early_swapchain(
+                           p, (const OptiEarlySwapData *)(uintptr_t)p->cfg.early_swap_data_va);
+            if (rc == 0 || rc == -3 || rc == -4) {
+                p->gy05_seed_polls = 1200u;
+            } else if (p->gy05_seed_polls == 1200u) {
+                opti_core_logf(OPTI_LOG_WARN, "pacer",
+                               "GY05 early candidate timeout rc=%d; waiting for live Reg2", rc);
+            }
+        }
+    }
+
+    if (p->cfg.gy12_active) {
+        const uint32_t segs = __atomic_load_n(&p->gy25_seg_count, __ATOMIC_ACQUIRE);
+        const uint32_t fail = __atomic_load_n(&p->gy25_seg_failed, __ATOMIC_ACQUIRE);
+        const uint32_t tag  = fail ? (0x10000u | fail) : segs;
+        if (tag != 0u && p->gy25_seg_logged != tag && (fail || p->gy25_seg_logged == 0u)) {
+            p->gy25_seg_logged = tag;
+            opti_core_logf((uint8_t)(fail ? OPTI_LOG_WARN : OPTI_LOG_INFO), "pacer",
+                           "GY25 lsfg_segmented: fail=%u segments=%u words=%u (1=bad_pm4 2=too_many 3=no_chunk 4=cursor 5=no_block)",
+                           (unsigned)fail, (unsigned)segs, (unsigned)p->gy25_seg_words);
+        }
     }
 
     if (__atomic_load_n(&p->diag_fg_reject_code, __ATOMIC_ACQUIRE) != 0u &&
@@ -3060,8 +3698,19 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
         !__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE) &&
         __atomic_exchange_n(&p->rt_append_need_bufs, 0u, __ATOMIC_ACQ_REL) != 0u) {
         if (!pacer_ensure_vo_submit_bufs(p)) {
+            opti_core_logf((uint8_t)OPTI_LOG_WARN, "pacer",
+                           "rt_append_stage: unavailable need=%u existing=%u mode=%u",
+                           (unsigned)pacer_vo_submit_need_bytes(p),
+                           (unsigned)p->vo_submit_bytes,
+                           (unsigned)__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE));
             __atomic_store_n(&p->rt_append_state, 3u, __ATOMIC_RELEASE);
             __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+        } else {
+            opti_core_logf((uint8_t)OPTI_LOG_INFO, "pacer",
+                           "rt_append_stage: ready bytes=%u slots=%u mode=%u",
+                           (unsigned)p->vo_submit_bytes,
+                           (unsigned)OPTI_FLIP_VO_SUBMIT_SLOTS,
+                           (unsigned)__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE));
         }
     }
 
@@ -3318,6 +3967,8 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                                 t_anchor = t_gen;
                             }
                             pacer_mark_buf_flipped(p, gbuf);
+                            pacer_hfw10_note(p, slot.seq,
+                                             __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE), 1);
                             pacer_release_buf_in_use_seq(p, gbuf, slot.seq);
                             __atomic_fetch_add(&p->stat_fg_presented, 1u, __ATOMIC_RELAXED);
                             gen_presented++;
@@ -3378,6 +4029,8 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                 if (pacer_submit_flip_retry(p, slot.handle, real_present_idx,
                                             safe_flip_mode, slot.flip_arg, 30u, 0, NULL) == 0) {
                     pacer_mark_buf_flipped(p, real_present_idx);
+                    pacer_hfw10_note(p, slot.seq,
+                                     __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE), 0);
                     pacer_release_buf_in_use_seq(p, slot.real_buf_idx, slot.seq);
                     real_ok = 1;
                 } else if (real_present_idx != slot.game_buf_idx) {
@@ -3385,6 +4038,8 @@ int opti_flip_pacer_step_worker(OptiFlipPacer *p) {
                     if (pacer_submit_flip_retry(p, slot.handle, slot.game_buf_idx,
                                                 safe_flip_mode, slot.flip_arg, 30u, 0, NULL) == 0) {
                         pacer_mark_buf_flipped(p, slot.game_buf_idx);
+                        pacer_hfw10_note(p, slot.seq,
+                                         __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE), 0);
                         real_ok = 1;
                     }
                     if (!__atomic_load_n(&p->paused, __ATOMIC_ACQUIRE)) {
@@ -3544,6 +4199,23 @@ int opti_flip_pacer_init(OptiFlipPacer             *p,
     for (i = 0u; i < OPTI_FLIP_VO_SUBMIT_SLOTS; ++i) {
         p->vo_submit_phys[i] = -1;
     }
+    for (i = 0u; i < 2u; ++i) {
+        p->gy23_meta_va[i]   = NULL;
+        p->gy23_meta_phys[i] = -1;
+    }
+    p->gy23_variant        = 0u;
+    p->gy12_source_gen     = 0u;
+    p->gy05_live_seen      = 0u;
+    p->gy05_target_valid   = 0u;
+    p->gy05_seed_polls     = 0u;
+    p->gy06_journal_logged = 0u;
+    p->gy05_seed_next_ns   = 0u;
+    p->gy05_reg_epoch      = 0u;
+    p->gy05_reg_logs       = 0u;
+    p->gy25_seg_failed     = 0u;
+    p->gy25_seg_count      = 0u;
+    p->gy25_seg_words      = 0u;
+    p->gy25_seg_logged     = 0u;
     pacer_reset_owned_buf_tracking(p);
 
     if (p->cfg.tsc_hz == 0u) {
@@ -3565,7 +4237,7 @@ int opti_flip_pacer_init(OptiFlipPacer             *p,
     }
 
     (void)install_got_hooks(p);
-    if (p->cfg.early_swap_data_va != 0u) {
+    if (p->cfg.early_swap_data_va != 0u && !p->cfg.gy05_capture) {
         (void)opti_flip_pacer_seed_early_swapchain(
             p, (const OptiEarlySwapData *)(uintptr_t)p->cfg.early_swap_data_va);
     }
@@ -3677,6 +4349,7 @@ void opti_flip_pacer_set_enabled(OptiFlipPacer *p,
         __atomic_store_n(&p->stat_gen_mfps, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&p->menu_bypass_active, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
+        pacer_hfw10_clear_pairs(p);
         __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
         p->consec_no_gen_flips      = 0u;
         p->consec_small_dcb_rejects = 0u;
@@ -3702,6 +4375,7 @@ void opti_flip_pacer_pause(OptiFlipPacer *p) {
     __atomic_store_n(&p->stat_gen_mfps, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->menu_bypass_active, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
+    pacer_hfw10_clear_pairs(p);
     __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
     p->consec_no_gen_flips      = 0u;
     p->consec_small_dcb_rejects = 0u;
@@ -3723,6 +4397,7 @@ void opti_flip_pacer_resume(OptiFlipPacer *p) {
     __atomic_store_n(&p->prev_game_buf, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&p->menu_bypass_active, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
+    pacer_hfw10_clear_pairs(p);
     __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
     p->consec_no_gen_flips      = 0u;
     p->consec_small_dcb_rejects = 0u;
@@ -3946,7 +4621,9 @@ int opti_flip_pacer_get_swapchain_info(const OptiFlipPacer *p,
                                        uint8_t             *hdr_out) {
     uint32_t tries;
     if (!p || !__atomic_load_n(&p->swap_captured, __ATOMIC_ACQUIRE) ||
-        !__atomic_load_n(&p->buffers_registered, __ATOMIC_ACQUIRE)) {
+        !__atomic_load_n(&p->buffers_registered, __ATOMIC_ACQUIRE) ||
+        (p->cfg.gy12_active &&
+         !opti_flip_pacer_gy12_source_ready(p, OPTI_FG_FSR3))) {
         return 0;
     }
     for (tries = 0u; tries < 16u; ++tries) {
@@ -4349,6 +5026,7 @@ void opti_flip_pacer_commit_swap_fg_update(OptiFlipPacer       *p,
          swap_gen != __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE))) {
         __atomic_store_n(&p->lsfg_ready_gen, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&p->swap_fg_ready, 0u, __ATOMIC_SEQ_CST);
+        pacer_hfw10_clear_pairs(p);
         pacer_reg_unlock(p);
         return;
     }
@@ -4395,12 +5073,34 @@ void opti_flip_pacer_commit_swap_fg_update(OptiFlipPacer       *p,
         } else {
             __atomic_store_n(&p->lsfg_ready_gen, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&p->swap_fg_ready, 0u, __ATOMIC_SEQ_CST);
+            pacer_hfw10_clear_pairs(p);
         }
     } else {
         __atomic_store_n(&p->lsfg_ready_gen, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&p->swap_fg_ready, ready ? 1u : 0u, __ATOMIC_SEQ_CST);
+        if (!ready) {
+            pacer_hfw10_clear_pairs(p);
+        }
     }
     pacer_reg_unlock(p);
+}
+
+int opti_flip_pacer_wait_swap_fg_idle(OptiFlipPacer *p, uint32_t timeout_ms) {
+    uint32_t waited_ms = 0u;
+    if (!p) {
+        return 1;
+    }
+    for (;;) {
+        if (__atomic_load_n(&p->swap_fg_readers, __ATOMIC_SEQ_CST) == 0 &&
+            opti_flip_pacer_is_gpu_idle(p)) {
+            return 1;
+        }
+        if (waited_ms >= timeout_ms) {
+            return 0;
+        }
+        pacer_sleep_us(p, 1000u);
+        waited_ms++;
+    }
 }
 
 void opti_flip_pacer_clear_swap_fg_blocks(OptiFlipPacer *p) {
@@ -4412,6 +5112,7 @@ void opti_flip_pacer_clear_swap_fg_blocks(OptiFlipPacer *p) {
     }
     if (__atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE) == 0u &&
         __atomic_load_n(&p->lsfg_ready_gen, __ATOMIC_ACQUIRE) == 0u &&
+        __atomic_load_n(&p->hfw10.paired_seq, __ATOMIC_ACQUIRE) == 0u &&
         p->swap_fg_built_gen == 0u &&
         __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == 0u &&
         p->swap_fg_cfg_hash == 0u) {
@@ -4419,6 +5120,7 @@ void opti_flip_pacer_clear_swap_fg_blocks(OptiFlipPacer *p) {
     }
     __atomic_store_n(&p->lsfg_ready_gen, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&p->swap_fg_ready, 0u, __ATOMIC_SEQ_CST);
+    pacer_hfw10_clear_pairs(p);
     __atomic_store_n(&p->swap_fg_min_words, 0u, __ATOMIC_RELEASE);
     while (__atomic_load_n(&p->swap_fg_readers, __ATOMIC_SEQ_CST) > 0 && spins < 250u) {
         pacer_sleep_us(p, 200u);
@@ -4709,6 +5411,23 @@ static void pacer_note_fg_reject_rt(OptiFlipPacer *p,
     }
 }
 
+static int pacer_gy25_inject_segmented(OptiFlipPacer *p, void *dcb, const uint32_t *src,
+                                       uint32_t n, const uint32_t *bar_offs, uint32_t bar_count) {
+    uint32_t  segs = 0u;
+    const int rc   = opti_gy25_segmented_copy(dcb, p->ops.agc_cb_nop, src, n, bar_offs, bar_count,
+                                              &p->swap_fg_fence_counter, p->ops.flush_cache, &segs);
+    if (rc == 0) {
+        p->gy25_seg_words = n;
+        __atomic_store_n(&p->gy25_seg_count, segs, __ATOMIC_RELEASE);
+    }
+    return rc;
+}
+
+static int pacer_gy25_segmented_ok(const OptiFlipPacer *p, uint32_t mode) {
+    return p && p->cfg.gy12_active && mode == (uint32_t)OPTI_FG_LSFG &&
+           !__atomic_load_n(&p->gy25_seg_failed, __ATOMIC_ACQUIRE);
+}
+
 static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
                                            void          *dcb,
                                            int32_t        handle,
@@ -4927,6 +5646,27 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
                     } else {
                         fail_code = 3u;
                     }
+                } else if (pacer_gy25_segmented_ok(p, is_lsfg ? (uint32_t)OPTI_FG_LSFG : 0u)) {
+                    const uint32_t *src_words = pacer_swap_fg_words_ptr(p, cur_slot, rot);
+                    const int       seg_rc    = src_words
+                        ? pacer_gy25_inject_segmented(p, dcb, src_words, n,
+                                                      p->swap_fg_barrier_offs[cur_slot][rot],
+                                                      p->swap_fg_barrier_count[cur_slot][rot])
+                        : 5;
+                    if (seg_rc == 0) {
+                        const uint32_t adds = pacer_swap_fg_adds(p, cur_slot, rot);
+                        *gen_buf0_out  = (adds > 0u) ? p->swap_fg_gen_buf0[cur_slot][rot] : -1;
+                        *gen_buf1_out  = (adds >= 2u) ? p->swap_fg_gen_buf1[cur_slot][rot] : -1;
+                        *real_buf_out  = p->swap_fg_real_buf[cur_slot][rot];
+                        *gen_count_out = adds;
+                        pacer_stamp_in_use_seq(p, next_seq, *gen_buf0_out, *gen_buf1_out, *real_buf_out);
+                        __atomic_store_n(&p->swap_fg_out_parity, (rot + 1u) % rot_n, __ATOMIC_RELEASE);
+                        __atomic_fetch_add(&p->stat_flip_fg_injected, 1u, __ATOMIC_RELAXED);
+                        injected = 1;
+                    } else {
+                        __atomic_store_n(&p->gy25_seg_failed, (uint32_t)seg_rc, __ATOMIC_RELEASE);
+                        fail_code = 1u;
+                    }
                 } else {
                     fail_code = 1u; /* Small present DCB headroom < n + 64 */
                 }
@@ -4954,6 +5694,7 @@ static int pacer_try_inject_swap_fg_inline(OptiFlipPacer *p,
  * Stages swapchain FG compute + closing 8-word RELEASE_MEM(gpu_label_va, lbl) into a
  * retired 64 KiB-aligned WB_ONION top-level IB1 slot for same-thread SubmitDcb / SubmitMultiDcbs
  * append on small-present-DCB AGC titles (e.g. Cyberpunk 2077 room=120 dwords).
+ * Slots are 64 KiB legacy or 192 KiB for LSFG/Crimson/PBZ Base/Pro and never resized live.
  * Returns 3 when staged for render-thread append, or 0 to emit a safe real-only frame.
  */
 static int pacer_try_stage_swap_fg_append(OptiFlipPacer *p,
@@ -5274,6 +6015,15 @@ static int pacer_agc_owns_output(const OptiFlipPacer *p, int32_t handle) {
     return __atomic_load_n(&p->agc_flips_seen, __ATOMIC_ACQUIRE) != 0u;
 }
 
+/* PBZ Base/Pro x2 LSFG uses the same proven native-cursor/SubmitDcb handshake
+ * as FSR, but not the legacy FSR-sized staging limit. Keep this route
+ * disabled on x3 and every other title. */
+static int pacer_pbz_lsfg_x2(const OptiFlipPacer *p, uint32_t mode) {
+    return p && (p->cfg.pbz_base != p->cfg.pbz_pro) &&
+        mode == (uint32_t)OPTI_FG_LSFG &&
+        __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2;
+}
+
 uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                                          void          *dcb,
                                          int32_t        handle,
@@ -5328,12 +6078,16 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
 
     /* A PBZ probe is valid only until the next present. Do not match
      * unrelated work if the game reuses an unsubmitted packet address. */
-    if (((p->cfg.pbz_base && __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == OPTI_FG_MULT_X2) ||
-         (p->cfg.pbz_pro && __atomic_exchange_n(&p->pbz_last_probe_late, 0u, __ATOMIC_ACQ_REL))) &&
-        __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == OPTI_FG_FSR3 &&
-        __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 1u) {
-        __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+    const uint32_t flip_fg_mode = __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE);
+    (void)flip_fg_mode;
+    if ((((p->cfg.pbz_base && __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == OPTI_FG_MULT_X2) ||
+          (p->cfg.pbz_pro && __atomic_exchange_n(&p->pbz_last_probe_late, 0u, __ATOMIC_ACQ_REL))) &&
+         flip_fg_mode == OPTI_FG_FSR3) ||
+        pacer_pbz_lsfg_x2(p, flip_fg_mode)) {
+        if (__atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 1u) {
+            __atomic_store_n(&p->rt_append_probe_va, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&p->rt_append_active, 0u, __ATOMIC_RELEASE);
+        }
     }
 
     /* Optional read-only DCB Auto-Probe fallback BEFORE passthrough & BEFORE swap_fg injection
@@ -5347,7 +6101,12 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
 
     /* Fast transparent passthrough whenever OFF, paused, stopping, no verified swapchain
      * (fail-closed anti-strobe!), or missing VideoOut/AGC callbacks */
-    if (!__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) ||
+    if ((p->cfg.gy05_capture &&
+         (!__atomic_load_n(&p->gy05_target_valid, __ATOMIC_ACQUIRE) ||
+          buf_idx < 2 || buf_idx >= 4 ||
+          __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE) < 2 ||
+          __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE) >= 4)) ||
+        !__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&p->paused, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&p->lag_paused, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&p->gpu_fault_paused, __ATOMIC_ACQUIRE) ||
@@ -5387,8 +6146,17 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             const int empty_x2 = p->cfg.empty_present && !cb_chk->bottom && !cb_chk->top &&
                 !cb_chk->down && !__atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) &&
                 __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == OPTI_FG_MULT_X2;
-            if ((p->cfg.pbz_base || p->cfg.pbz_pro || empty_x2) && p->ops.agc_release_mem && !cb_chk->up &&
-                __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == OPTI_FG_FSR3 &&
+            const uint32_t built_mode = __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE);
+            const int pbz_lsfg = pacer_pbz_lsfg_x2(p, built_mode);
+            /* LSFG opens an empty native cursor ONLY after a matching SubmitDcb
+             * probe and allocation. Initial invalid heads use native SetFlip
+             * read-only observation instead. */
+            const int pbz_lsfg_open = pbz_lsfg && lsfg_gen != 0u &&
+                __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE) == 2u &&
+                __atomic_load_n(&p->vo_submit_ready, __ATOMIC_ACQUIRE) &&
+                p->vo_submit_bytes >= pacer_vo_submit_need_bytes(p);
+            if ((((p->cfg.pbz_base || p->cfg.pbz_pro || empty_x2) && built_mode == OPTI_FG_FSR3) ||
+                 pbz_lsfg_open) && p->ops.agc_release_mem && !cb_chk->up &&
                 !__atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&p->dcb_layout_bad, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) &&
@@ -5427,7 +6195,8 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
             const size_t         room_chk = cb_ok ? (size_t)(cb_chk->down - (pbz_flush ? pbz_flush : cb_chk->up)) : 0u;
             const size_t         need_chk = (size_t)min_w + 72u; /* 8w flush + n + 64w headroom */
             if (__atomic_load_n(&p->dcb_layout_bad, __ATOMIC_ACQUIRE) ||
-                !cb_ok || room_chk < need_chk) {
+                !cb_ok ||
+                (room_chk < need_chk && !pacer_gy25_segmented_ok(p, built_mode))) {
                 const int32_t  prev_idx   = __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE);
                 const int32_t  cur_slot   = buf_idx - p->swap_start_index;
                 const uint32_t rcode      = __atomic_load_n(&p->dcb_layout_bad, __ATOMIC_ACQUIRE)
@@ -5447,15 +6216,16 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                                                 : 0;
                 uint8_t        st_app     = __atomic_load_n(&p->rt_append_state, __ATOMIC_ACQUIRE);
 
-                const int pbz_x2 = p->cfg.pbz_base &&
-                    __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_FSR3 &&
-                    __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2;
+                const int pbz_x2 = (p->cfg.pbz_base &&
+                    built_mode == (uint32_t)OPTI_FG_FSR3 &&
+                    __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) == (uint32_t)OPTI_FG_MULT_X2) ||
+                    pbz_lsfg;
                 /* A later PBZ present can reuse the same allocation with its
                  * cursor reset. A submit covering the old address no longer
                  * verifies that packet. Ignore unrelated allocations. */
                 if (!pbz_x2 && (p->cfg.pbz_pro || p->cfg.pbz_base) &&
                     st_app == 1u && rcode == 4u && !cb_chk->up && cb_chk->bottom &&
-                    __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == OPTI_FG_FSR3) {
+                    built_mode == OPTI_FG_FSR3) {
                     const uintptr_t base = (uintptr_t)cb_chk->bottom;
                     const uintptr_t top = (uintptr_t)cb_chk->top;
                     const uint64_t probe = __atomic_load_n(&p->rt_append_probe_va, __ATOMIC_ACQUIRE);
@@ -5480,7 +6250,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                  * covering the reused address must not run the old FG block. */
                 if ((p->cfg.pbz_base || p->cfg.pbz_pro) && st_app == 2u &&
                     rcode == 4u && !cb_chk->up && cb_chk->bottom &&
-                    __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) == OPTI_FG_FSR3) {
+                    (built_mode == OPTI_FG_FSR3 || pbz_lsfg)) {
                     const uintptr_t base = (uintptr_t)cb_chk->bottom;
                     const uintptr_t top = (uintptr_t)cb_chk->top;
                     const uint64_t match = __atomic_load_n(&p->rt_append_match_va, __ATOMIC_ACQUIRE);
@@ -5600,7 +6370,10 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                     if ((pbz_x2 || pro_first) && rcode == 4u && st_app <= 1u && orig_fn &&
                         __atomic_load_n(&p->rt_append_probes, __ATOMIC_RELAXED) < 4u && p->ops.dmem_alloc &&
                         (!cb_chk->bottom || !cb_chk->up || !cb_chk->down) &&
-                        min_w <= OPTI_FLIP_VO_SUBMIT_BYTES / sizeof(uint32_t) - 17u) {
+                        ((uint64_t)min_w + 17u) * sizeof(uint32_t) <=
+                            (pbz_lsfg ? stage_need : (uint64_t)OPTI_FLIP_VO_SUBMIT_BYTES) &&
+                        (!pbz_lsfg || (lsfg_gen != 0u && (!p->vo_submit_ready ||
+                         ((uint64_t)min_w + 17u) * sizeof(uint32_t) <= p->vo_submit_bytes)))) {
                         const uint32_t owner = __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE);
                         const uint32_t mult_before = __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE);
                         const uint64_t packet = orig_fn(dcb, handle, buf_idx, flip_mode, flip_arg, r9);
@@ -5609,7 +6382,7 @@ uint64_t opti_flip_pacer_on_agc_set_flip(OptiFlipPacer *p,
                         if (owner != __atomic_load_n(&p->swap_gen, __ATOMIC_ACQUIRE) ||
                             __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) ||
                             !__atomic_load_n(&p->swap_fg_ready, __ATOMIC_ACQUIRE) ||
-                            __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) != OPTI_FG_FSR3 ||
+                            __atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) != built_mode ||
                             mult_before != __atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE)) {
                             pacer_lsfg_retire_claim(p, lsfg_gen);
                             return packet;
@@ -5914,7 +6687,12 @@ int32_t opti_flip_pacer_on_vo_submit_flip(OptiFlipPacer *p,
     swap_mode = __atomic_load_n(&p->swap_captured, __ATOMIC_ACQUIRE) ? 1 : 0;
     pacer_maybe_recover_lag(p);
 
-    if (!__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) ||
+    if ((p->cfg.gy05_capture &&
+         (!__atomic_load_n(&p->gy05_target_valid, __ATOMIC_ACQUIRE) ||
+          buf_idx < 2 || buf_idx >= 4 ||
+          __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE) < 2 ||
+          __atomic_load_n(&p->prev_game_buf, __ATOMIC_ACQUIRE) >= 4)) ||
+        !__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&p->paused, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&p->lag_paused, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&p->gpu_fault_paused, __ATOMIC_ACQUIRE) ||
@@ -6241,6 +7019,41 @@ static void pacer_capture_swapchain_locked(OptiFlipPacer            *p,
     pacer_log_swap_cap_once(p, "reg2");
 }
 
+/* A live registration can invalidate an outstanding early journal candidate. */
+static int gy06_live_affects_journal(OptiFlipPacer *p, int32_t handle, int32_t set,
+                                      int32_t start, int32_t count) {
+    OptiGy06Journal j;
+    OptiGy06Entry    event;
+    uint32_t         i;
+    if (!p->cfg.gy06_journal || !p->cfg.early_swap_data_va) {
+        return 1;
+    }
+    if (gy06_snapshot((const OptiGy06Journal *)(uintptr_t)p->cfg.early_swap_data_va, &j) != 1) {
+        return 1;
+    }
+    memset(&event, 0, sizeof(event));
+    event.handle      = handle;
+    event.set_index   = set;
+    event.start_index = start;
+    event.count       = count;
+    for (i = 0u; i < j.next; ++i) {
+        if (opti_gy06_survives(&j, i) && opti_gy06_affects(&j.entries[i], &event)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void gy05_log_reg(OptiFlipPacer *p, int32_t handle, int32_t set_index,
+                         int32_t start_index, int32_t count, int32_t rc, const char *action) {
+    if (__atomic_fetch_add(&p->gy05_reg_logs, 1u, __ATOMIC_RELAXED) < 24u) {
+        opti_core_logf(OPTI_LOG_INFO, "pacer",
+                       "GY05 live_reg handle=%d set=%d start=%d count=%d rc=%d action=%s",
+                       (int)handle, (int)set_index, (int)start_index, (int)count,
+                       (int)rc, action);
+    }
+}
+
 int32_t opti_flip_pacer_on_register_buffers2(OptiFlipPacer *p,
                                              int32_t        handle,
                                              int32_t        set_index,
@@ -6268,6 +7081,93 @@ int32_t opti_flip_pacer_on_register_buffers2(OptiFlipPacer *p,
     }
     if (handle >= 0) {
         __atomic_store_n(&p->last_handle, handle, __ATOMIC_RELEASE);
+    }
+
+    /* GY exact gameplay pair: only live set 1 / start 2 / count 2 registrations
+     * are validated; all other calls are forwarded and overlap invalidates. */
+    if (p->cfg.gy05_capture && orig_fn && orig_fn != prism5_vo_reg_bufs2_hook) {
+        const int candidate = handle >= 0 && set_index == 1 &&
+                              start_index == 2 && count == 2 && buffers && attr80 &&
+                              !__atomic_load_n(&p->stop_flag, __ATOMIC_ACQUIRE);
+        int affects = candidate;
+        uint32_t epoch = 0u;
+        pacer_reg_lock(p);
+        if (!__atomic_load_n(&p->swap_captured, __ATOMIC_ACQUIRE) &&
+            gy06_live_affects_journal(p, handle, set_index, start_index, count)) {
+            __atomic_store_n(&p->gy05_live_seen, 1u, __ATOMIC_RELEASE);
+        }
+        if (handle >= 0 &&
+            (__atomic_load_n(&p->reg_handle, __ATOMIC_ACQUIRE) == handle ||
+             !__atomic_load_n(&p->swap_captured, __ATOMIC_ACQUIRE))) {
+            if ((start_index >= 0 && count > 0 && start_index < 4 &&
+                 (int64_t)start_index + count > 2) ||
+                (__atomic_load_n(&p->swap_captured, __ATOMIC_ACQUIRE) &&
+                 set_index == p->swap_set_index) ||
+                (p->reg_tier == 1u && set_index == p->reg_set_index)) {
+                affects = 1;
+            }
+        }
+        if (affects) {
+            uint32_t i;
+            epoch = ++p->gy05_reg_epoch;
+            __atomic_store_n(&p->gy05_live_seen, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&p->gy05_target_valid, 0u, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&p->reconfig_in_progress, 1u, __ATOMIC_SEQ_CST);
+            if (p->reg_tier != 0u) {
+                pacer_unregister_buffers_locked(p, 0, 1);
+            } else {
+                opti_flip_pacer_clear_swap_fg_blocks(p);
+                (void)opti_flip_pacer_drain_gpu(p, 0u);
+            }
+            __atomic_store_n(&p->swap_captured, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&p->prev_game_buf, -1, __ATOMIC_RELEASE);
+            __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
+            pacer_hfw10_clear_pairs(p);
+            __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&p->small_dcb_logged, 0u, __ATOMIC_RELEASE);
+            p->consec_small_dcb_rejects = 0u;
+            p->consec_no_gen_flips     = 0u;
+            pacer_reset_rt_append(p);
+            for (i = 0u; i < OPTI_FLIP_MAX_SWAP_BUFS; ++i) {
+                __atomic_store_n(&p->observed_prev_slot[i], -1, __ATOMIC_RELEASE);
+            }
+        }
+        pacer_reg_unlock(p);
+        {
+            const int32_t rc = orig_fn(handle, set_index, start_index, buffers, count,
+                                       attr80, category, option);
+            if (affects) {
+                pacer_reg_lock(p);
+                if (candidate && rc == 0 && epoch == p->gy05_reg_epoch &&
+                    __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE) == 1u) {
+                    OptiVideoOutBuffer gb[2];
+                    uint8_t            attrs[OPTI_VIDEO_OUT_ATTR_BYTES];
+                    uint32_t           w = 0u, h = 0u;
+                    uint8_t            hdr = 0u;
+                    memcpy(gb, buffers, sizeof(gb));
+                    memcpy(attrs, attr80, sizeof(attrs));
+                    pacer_resolve_swapchain_dims(p, handle, gb, count, &w, &h);
+                    if (pacer_gy_validate_buffers(p, handle, gb, attrs, w, h, &hdr)) {
+                        __atomic_store_n(&p->swap_unsupported_fmt, 0u, __ATOMIC_RELEASE);
+                        pacer_capture_swapchain_locked(p, handle, set_index, start_index, gb, count,
+                                                      attrs, category, w, h, hdr, 1u, 0u);
+                        __atomic_store_n(&p->gy05_target_valid, 1u, __ATOMIC_RELEASE);
+                        opti_core_logf(OPTI_LOG_INFO, "pacer",
+                                       "GY08 live gameplay pair accepted hdr=%u", (unsigned)hdr);
+                        gy05_log_reg(p, handle, set_index, start_index, count, rc, "candidate_valid");
+                    } else {
+                        gy05_log_reg(p, handle, set_index, start_index, count, rc, "candidate_rejected");
+                    }
+                } else {
+                    gy05_log_reg(p, handle, set_index, start_index, count, rc, "invalidated_or_failed");
+                }
+                __atomic_fetch_sub(&p->reconfig_in_progress, 1u, __ATOMIC_SEQ_CST);
+                pacer_reg_unlock(p);
+            } else {
+                gy05_log_reg(p, handle, set_index, start_index, count, rc, "forwarded");
+            }
+            return rc;
+        }
     }
 
     /* Capture or re-capture the game's real post-tonemap + HUD VideoOut swapchain
@@ -6333,6 +7233,7 @@ int32_t opti_flip_pacer_on_register_buffers2(OptiFlipPacer *p,
         }
         __atomic_store_n(&p->prev_game_buf, -1, __ATOMIC_RELEASE);
         __atomic_store_n(&p->fg_presenting_active, 0u, __ATOMIC_RELEASE);
+        pacer_hfw10_clear_pairs(p);
         __atomic_store_n(&p->small_dcb_standby, 0u, __ATOMIC_RELEASE);
         p->consec_no_gen_flips      = 0u;
         p->consec_small_dcb_rejects = 0u;
@@ -6532,6 +7433,7 @@ int32_t opti_flip_pacer_on_register_buffers2(OptiFlipPacer *p,
 int opti_flip_pacer_seed_early_swapchain(OptiFlipPacer           *p,
                                          const OptiEarlySwapData *early) {
     OptiVideoOutBuffer tmp[OPTI_EARLY_SWAP_MAX_BUF];
+    OptiEarlySwapData  delayed_a, delayed_b;
     uint32_t           magic;
     int32_t            count;
     uint32_t           n_cap;
@@ -6544,6 +7446,50 @@ int opti_flip_pacer_seed_early_swapchain(OptiFlipPacer           *p,
 
     if (!p || !early) {
         return -1;
+    }
+    if (p->cfg.gy05_capture) {
+        if (!p->reg_hook_installed ||
+            __atomic_load_n(&p->gy05_live_seen, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&p->swap_captured, __ATOMIC_ACQUIRE)) {
+            return -3;
+        }
+        {
+            const uint32_t seen = __atomic_load_n(&early->calls_seen, __ATOMIC_ACQUIRE);
+            int32_t current;
+            if (seen > 1u) {
+                opti_core_logf(OPTI_LOG_WARN, "pacer",
+                               "GY05 early candidate invalidated calls=%u", (unsigned)seen);
+                return -4;
+            }
+            if (seen != 1u ||
+                __atomic_load_n(&early->magic, __ATOMIC_ACQUIRE) != OPTI_EARLY_SWAP_MAGIC) {
+                return -5;
+            }
+            memcpy(&delayed_a, early, sizeof(delayed_a));
+            if (delayed_a.handle < 0 || delayed_a.set_index != 1 ||
+                delayed_a.start_index != 2 || delayed_a.buf_count != 2) {
+                return -4;
+            }
+            current = pacer_vo_current_buffer(p, delayed_a.handle);
+            if (current < 2 || current >= 4) {
+                return -5;
+            }
+            memset(tmp, 0, sizeof(tmp));
+            tmp[0].data = (void *)(uintptr_t)delayed_a.buf_va[0];
+            tmp[1].data = (void *)(uintptr_t)delayed_a.buf_va[1];
+            if (!pacer_gy_validate_buffers(p, delayed_a.handle, tmp, delayed_a.attr80,
+                                           3840u, 2160u, NULL)) {
+                opti_core_logf(OPTI_LOG_WARN, "pacer",
+                               "GY05 early candidate rejected format/resolution/VMA");
+                return -4;
+            }
+            memcpy(&delayed_b, early, sizeof(delayed_b));
+            if (memcmp(&delayed_a, &delayed_b, sizeof(delayed_a)) ||
+                __atomic_load_n(&early->calls_seen, __ATOMIC_ACQUIRE) != 1u) {
+                return -4;
+            }
+            early = &delayed_a;
+        }
     }
     magic = __atomic_load_n(&early->magic, __ATOMIC_ACQUIRE);
     if (magic != OPTI_EARLY_SWAP_MAGIC) {
@@ -6581,6 +7527,14 @@ int opti_flip_pacer_seed_early_swapchain(OptiFlipPacer           *p,
         pacer_resolve_swapchain_dims(p, early->handle, tmp, count, &w, &h);
 
         pacer_reg_lock(p);
+        if (p->cfg.gy05_capture &&
+            (w != 3840u || h != 2160u ||
+             __atomic_load_n(&p->gy05_live_seen, __ATOMIC_ACQUIRE) ||
+             __atomic_load_n(&p->swap_captured, __ATOMIC_ACQUIRE) ||
+             __atomic_load_n(&p->reconfig_in_progress, __ATOMIC_ACQUIRE))) {
+            pacer_reg_unlock(p);
+            return -3;
+        }
         n_cap = ((uint32_t)count > OPTI_FLIP_MAX_SWAP_BUFS) ? OPTI_FLIP_MAX_SWAP_BUFS : (uint32_t)count;
         pacer_desc_write_begin(p);
         for (i = 0u; i < OPTI_FLIP_MAX_SWAP_BUFS; ++i) {
@@ -6615,6 +7569,13 @@ int opti_flip_pacer_seed_early_swapchain(OptiFlipPacer           *p,
             pacer_set_detail(p, "standby: FP16 swapchain unsupported");
         }
         __atomic_store_n(&p->swap_captured, 1u, __ATOMIC_RELEASE);
+        if (p->cfg.gy05_capture) {
+            __atomic_store_n(&p->gy05_target_valid, 1u, __ATOMIC_RELEASE);
+            opti_core_logf(OPTI_LOG_INFO, "pacer",
+                           "GY08 selected early live gameplay set=%d start=%d count=%d hdr=%u",
+                           (int)early->set_index, (int)early->start_index, (int)early->buf_count,
+                           (unsigned)hdr);
+        }
         pacer_log_swap_cap_once(p, "early");
         pacer_reg_unlock(p);
     }
@@ -6811,6 +7772,115 @@ int32_t opti_flip_pacer_on_set_flip_rate(OptiFlipPacer *p,
     return orig_fn ? orig_fn(handle, safe_rate) : 0;
 }
 
+/* Exact-HFW x2 VideoOut pair-queue view (R8 section 3, using the HFW10
+ * per-game-frame queue model). The game paces on pending flip depth and the
+ * time of the last shown flip. With two flips (generated + real) per game
+ * frame it sees twice the queue depth. Report pending game frames, complete
+ * once the generated frame is on screen, and move the reported TSC flip time
+ * back by the generated-frame display offset + 2.5 ms FG cost. The pacer's own
+ * ops.vo_get_flip_status calls stay raw because they bypass this GOT hook. */
+static int pacer_hfw_pair_view_active(const OptiFlipPacer *p, int32_t handle) {
+    if (!p || !p->cfg.hfw_base || handle < 0) {
+        return 0;
+    }
+    if (pacer_other_display(p, handle)) {
+        return 0;
+    }
+    if (__atomic_load_n(&p->reg_handle, __ATOMIC_ACQUIRE) < 0 &&
+        __atomic_load_n(&p->last_handle, __ATOMIC_ACQUIRE) != handle) {
+        return 0;
+    }
+    if (!__atomic_load_n(&p->enabled, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&p->paused, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&p->lag_paused, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&p->gpu_fault_paused, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&p->stop_flag, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    if (__atomic_load_n(&p->fg_multiplier, __ATOMIC_ACQUIRE) !=
+        (uint32_t)OPTI_FG_MULT_X2) {
+        return 0;
+    }
+    /* Only a real generated+real pair enables the pair view. hfw10.subm tracks
+     * the latest frame whose first flip was actually submitted; paired_seq
+     * equals it only when that flip was generated (paired_seq is set before
+     * subm, so a native-only frame or worker-side skip never matches). Unlike
+     * swap_fg_ready this survives LSFG retire while the submitted pair is
+     * still pending in VideoOut. Warmup, menu bypass, skip/fallback, OOM or a
+     * pending generator switch must return raw status. */
+    {
+        const uint64_t subm = __atomic_load_n(&p->hfw10.subm, __ATOMIC_ACQUIRE);
+        const uint64_t paired = __atomic_load_n(&p->hfw10.paired_seq, __ATOMIC_ACQUIRE);
+        if (subm == 0u || paired != subm) {
+            return 0;
+        }
+    }
+    if (__atomic_load_n(&p->swap_fg_built_mode, __ATOMIC_ACQUIRE) ==
+            (uint32_t)OPTI_FG_OFF ||
+        !__atomic_load_n(&p->fg_presenting_active, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&p->menu_bypass_active, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&p->small_dcb_standby, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    return 1;
+}
+
+int32_t opti_flip_pacer_on_get_flip_status(OptiFlipPacer *p,
+                                          int32_t        handle,
+                                          uint64_t       status[16]) {
+    const OptiVoGetFlipStatusFn orig_fn =
+        (p && p->hfw10.orig_va != 0u)
+            ? (OptiVoGetFlipStatusFn)(uintptr_t)p->hfw10.orig_va
+            : (p ? p->ops.vo_get_flip_status : NULL);
+    const uint64_t flips = p ? __atomic_load_n(&p->vo_flips_submitted, __ATOMIC_ACQUIRE) : 0u;
+    int32_t        rc;
+
+    if (!orig_fn) {
+        return -1;
+    }
+    rc = orig_fn(handle, status);
+    if (rc != 0 || !status || !p) {
+        return rc;
+    }
+    if (!p->cfg.hfw_base) {
+        return rc;
+    }
+    __atomic_fetch_add(&p->hfw10.calls, 1u, __ATOMIC_RELAXED);
+    if (!pacer_hfw_pair_view_active(p, handle)) {
+        return rc;
+    }
+    {
+        const uint32_t raw = (uint32_t)(status[6] >> 32);
+        uint32_t       after = 0u;
+        const int32_t  frames = opti_hfw10_pending(
+            &p->hfw10, __atomic_load_n(&p->pub_seq, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&p->worker_done, __ATOMIC_ACQUIRE), flips, raw, &after);
+        /* Not paired yet (subm == 0): leave raw pending untouched, including
+         * raw pending=1, so it can never become a false 0. */
+        if (frames < 0) {
+            return rc;
+        }
+        if ((uint32_t)frames != raw || after != 0u) {
+            __atomic_fetch_add(&p->hfw10.adjusted, 1u, __ATOMIC_RELAXED);
+        }
+        status[6] = (status[6] & UINT64_C(0xFFFFFFFF)) |
+                    ((uint64_t)(uint32_t)frames << 32);
+        {
+            const uint64_t vb = __atomic_load_n(&p->vblank_ns, __ATOMIC_RELAXED);
+            const uint64_t hz = p->cfg.tsc_hz ? p->cfg.tsc_hz : OPTI_PACER_DEFAULT_TSC_HZ;
+            const uint64_t us = (uint64_t)after *
+                                    (vb ? vb : OPTI_PACER_VBLANK_60_NS) / 1000u +
+                                UINT64_C(2500);
+            const uint64_t back = us * (hz / 1000u) / 1000u;
+            if (status[5] > back) {
+                status[5] -= back;
+            }
+            __atomic_store_n(&p->hfw10.flip_time, status[5], __ATOMIC_RELAXED);
+        }
+    }
+    return rc;
+}
+
 void opti_flip_pacer_get_stats(const OptiFlipPacer *p, OptiFlipPacerStats *out) {
     int wukong_idle = 0;
     if (!out) {
@@ -6824,6 +7894,7 @@ void opti_flip_pacer_get_stats(const OptiFlipPacer *p, OptiFlipPacerStats *out) 
     out->hook_installed          = (uint8_t)((p->hook_installed || p->alt_vo_hook_installed) ? 1u : 0u);
     out->reg_hook_installed      = p->reg_hook_installed;
     out->set_rate_hook_installed = p->set_rate_hook_installed;
+    out->get_status_hook_installed = p->hfw10.installed;
     out->hdmi_120hz_state        = __atomic_load_n(&p->hdmi_120hz_state, __ATOMIC_ACQUIRE);
     out->active                  = (uint8_t)(opti_flip_pacer_is_active(p) ? 1u : 0u);
     out->flip_is_agc_dcb         = p->cfg.flip_is_agc_dcb;

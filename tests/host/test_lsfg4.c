@@ -16,6 +16,7 @@
 
 #include "core/sha256.h"
 #include "gpu/fg_lsfg4.h"
+#include "gpu/gy25_segment.h"
 #include "../../third_party/ps5-fgng/common/ng_pack.h"
 
 static int fails;
@@ -549,12 +550,101 @@ static void test_fixed_bounds_request_for_address32_hi_2(void) {
     free(pack);
 }
 
+/* GY25: a block larger than one command chunk must arrive whole and in order,
+ * with the opening fence restamped, and nothing may execute on refusal. */
+static uint32_t g_chunk[16][4096];
+static unsigned g_chunk_i, g_chunk_limit;
+static OptiAgcCbHead g_cb;
+static uint32_t *seg_nop(void *dcb, uint32_t words) {
+    OptiAgcCbHead *cb = (OptiAgcCbHead *)dcb;
+    if (!cb->up || (size_t)(cb->down - cb->up) < words) {
+        uint32_t *at;
+        if (g_chunk_i >= g_chunk_limit) {
+            return NULL;
+        }
+        at = g_chunk[g_chunk_i++];
+        cb->bottom = cb->up = at;
+        cb->down = cb->top = at + 4096;
+    }
+    {
+        uint32_t *at = cb->up;
+        memset(at, 0, words * 4u);
+        cb->up += words;
+        return at;
+    }
+}
+static void test_gy26_keep(void) {
+    const uint32_t L = OPTI_FG_LSFG, O = OPTI_FG_OFF;
+    assert(opti_gy26_keep_running_lsfg(L, L, O, 1, UINT64_C(90) << 20));
+    assert(!opti_gy26_keep_running_lsfg(L, O, O, 1, UINT64_C(90) << 20));
+    assert(!opti_gy26_keep_running_lsfg(O, L, O, 1, UINT64_C(90) << 20));
+    assert(!opti_gy26_keep_running_lsfg(L, L, O, 1, UINT64_C(16) << 20));
+    assert(!opti_gy26_keep_running_lsfg(L, L, O, 0, UINT64_C(90) << 20));
+}
+static void test_gy25_segmented(void) {
+    static uint32_t src[21971];
+    static const uint32_t offs[1] = {0u};
+    uint32_t n = 0, segs = 0, fence = 6u, seen = 0;
+    unsigned c;
+    while (n < 21971u) {
+        if (21971u - n >= 9u) {
+            unsigned k;
+            src[n] = 0xC0000000u | (7u << 16) | 0x7600u;
+            for (k = 1u; k < 9u; k++) {
+                src[n + k] = n + k;
+            }
+            n += 9;
+        } else {
+            src[n++] = 0xFFFF1000u;
+        }
+    }
+    g_chunk_i = 0; g_chunk_limit = 16; memset(&g_cb, 0, sizeof(g_cb));
+    assert(opti_gy25_segmented_copy(&g_cb, seg_nop, src, n, offs, 1u, &fence, NULL, &segs) == 0);
+    assert(segs > 20u && fence == 7u && g_chunk_i > 1u);
+    for (c = 0u; c < g_chunk_i; c++) {
+        uint32_t used = 0;
+        while (used < 4096u && seen < n && g_chunk[c][used] != 0u) {
+            uint32_t pk = opti_gy25_packet_words(src + seen, n - seen);
+            uint32_t k;
+            for (k = 0; k < pk; k++) {
+                assert(g_chunk[c][used + k] == (seen + k == 5u || seen + k == 12u ? 7u : src[seen + k]));
+            }
+            used += pk; seen += pk;
+        }
+    }
+    assert(seen == n);
+    g_chunk_i = 0; g_chunk_limit = 2; memset(&g_cb, 0, sizeof(g_cb)); memset(g_chunk, 0, sizeof(g_chunk));
+    assert(opti_gy25_segmented_copy(&g_cb, seg_nop, src, n, offs, 1u, &fence, NULL, &segs) == 3);
+    for (c = 0; c < 2; c++) {
+        unsigned k;
+        for (k = 0; k < 4096; k++) assert(g_chunk[c][k] == 0u);
+    }
+    src[0] = 0u; /* type-0 header: refused before any reservation */
+    g_chunk_i = 0; g_chunk_limit = 16; memset(&g_cb, 0, sizeof(g_cb));
+    assert(opti_gy25_segmented_copy(&g_cb, seg_nop, src, n, offs, 1u, &fence, NULL, &segs) == 1);
+    assert(g_chunk_i == 0u);
+    puts("GY25 segmented command copy PASS");
+}
+
 int main(void) {
+    test_gy25_segmented();
+    test_gy26_keep();
     setvbuf(stdout, NULL, _IONBF, 0);
     test_sha256();
     test_load_and_run();
     test_fixed_map_hi32_window();
     test_fixed_bounds_request_for_address32_hi_2();
+    {
+        struct ng_image img;
+        uint32_t w[8];
+        memset(&img, 0xAB, sizeof(img));
+        if (ng_image_tiled(&img, NG_FMT_RGB10A2, 3840u, 2160u) != 0 || img.dcc6 || img.dcc7) ++fails;
+        img.dcc6 = 0x80610000u; img.dcc7 = 0x50071u;
+        ng_desc_storage_image(w, &img);
+        if (w[6] != 0x80610000u || w[7] != 0x50071u) ++fails;
+        memset(&img, 0xAB, sizeof(img));
+        if (ng_image_linear(&img, NG_FMT_RGBA8, 64u, 64u) != 0 || img.dcc6 || img.dcc7) ++fails;
+    }
     if (fails) {
         printf("FAILED test_lsfg4: %d\n", fails);
         return 1;

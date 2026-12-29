@@ -1549,13 +1549,16 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
          * an OOM destroy -> free -> recompile oscillation loop while still enforcing the 80 MiB floor. */
         {
             OptiDmemSnapshot        eval_dmem;
+            OptiDmemSnapshot        keep_dmem;
             const OptiDmemSnapshot *budget_snap = dmem;
+            const OptiDmemSnapshot *up_budget_snap = dmem;
             uint64_t                self_credit = 0u;
+            uint64_t                up_credit = 0u;
+            uint64_t                fg_credit = 0u;
+            int                     keep_dmem_valid = 0;
 
             if (dmem && dmem->free_probe_ok) {
                 const uint64_t vk_held = dmem->ownership_sampled ? dmem->vk_at_probe : opti_vk_ctx_allocated_bytes(pipe->vk_ctx);
-                uint64_t       up_credit = 0u;
-                uint64_t       fg_credit = 0u;
 
                 eval_dmem = *dmem;
                 if (vk_held > 0u && pipe->upscaler &&
@@ -1606,7 +1609,32 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                         }
                     }
                 }
+                /* If running LSFG is kept below, its scanout/Vulkan credit is NOT
+                 * released for a new upscaler. Keep a snapshot that credits only
+                 * an existing upscaler (which is freed on switch), never fg_credit. */
+                keep_dmem = *dmem;
+                if (up_credit > 0u) {
+                    if (keep_dmem.total_free_bytes <= UINT64_MAX - up_credit) {
+                        keep_dmem.total_free_bytes += up_credit;
+                    }
+                    if ((!dmem->ownership_sampled ||
+                         (pipe->upscaler_type == cfg.upscaler && pipe->upscaler_out_w == ip.output_width &&
+                          pipe->upscaler_out_h == ip.output_height && pipe->fg_mode == cfg.fg_mode)) &&
+                        keep_dmem.largest_free_bytes <= UINT64_MAX - up_credit) {
+                        keep_dmem.largest_free_bytes += up_credit;
+                    }
+                }
+                if (keep_dmem.total_bytes > 0u) {
+                    if (keep_dmem.total_free_bytes > keep_dmem.total_bytes) {
+                        keep_dmem.total_free_bytes = keep_dmem.total_bytes;
+                    }
+                    if (keep_dmem.largest_free_bytes > keep_dmem.total_bytes) {
+                        keep_dmem.largest_free_bytes = keep_dmem.total_bytes;
+                    }
+                }
+                keep_dmem_valid = 1;
                 budget_snap = &eval_dmem;
+                up_budget_snap = budget_snap;
                 {
                     static const uint64_t k_up_est_floor = UINT64_C(48) << 20;
                     ip.vram_budget_bytes = (budget_snap->total_free_bytes > k_up_est_floor)
@@ -1626,6 +1654,69 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
             opti_dmem_evaluate_budget(budget_snap, &cfg, up_est, fg_x2, fg_x3, &bd);
             if (pipe->flip_pacer && (pipe->flip_pacer->cfg.pbz_base || pipe->flip_pacer->cfg.pbz_pro)) {
                 opti_dmem_preserve_pbz_fg(budget_snap, &cfg, fg_x2, fg_x3, &bd);
+            }
+            if (pipe->keep_running_lsfg && pipe->fg && pipe->fg_state &&
+                pipe->fg_mode == (uint32_t)OPTI_FG_LSFG && dmem && dmem->free_probe_ok) {
+                if (opti_dmem_keep_running_lsfg(dmem, &cfg, pipe->fg_mode,
+                                                pipe->fg_multiplier,
+                                                fg_x2, fg_x3, &bd)) {
+                    /* Keep overrides the budget's FG OFF decision. Any new
+                     * upscaler must therefore be re-checked without the FG
+                     * self-credit (the kept LSFG scanout allocation is still
+                     * live) and must receive a matching true-free init budget. */
+                    if (keep_dmem_valid) {
+                        up_budget_snap = &keep_dmem;
+                        {
+                            static const uint64_t k_up_est_floor = UINT64_C(48) << 20;
+                            ip.vram_budget_bytes = (keep_dmem.total_free_bytes > k_up_est_floor)
+                                                       ? (keep_dmem.total_free_bytes - k_up_est_floor)
+                                                       : 1u;
+                        }
+                        if (!failed_request && want_up && want_up->estimate_vram_bytes) {
+                            up_est = want_up->estimate_vram_bytes(&ip);
+                        }
+                        if (cfg.upscaler != (uint32_t)OPTI_UPSCALER_OFF &&
+                            bd.effective_upscaler != (uint32_t)OPTI_UPSCALER_OFF &&
+                            bd.upscaler_vram_bytes != 0u) {
+                            OptiConfig         up_cfg = cfg;
+                            OptiBudgetDecision up_bd;
+                            up_cfg.fg_mode = (uint32_t)OPTI_FG_OFF;
+                            opti_dmem_evaluate_budget(&keep_dmem, &up_cfg, up_est, fg_x2, fg_x3, &up_bd);
+                            if (up_bd.effective_upscaler != bd.effective_upscaler) {
+                                bd.effective_upscaler     = (uint32_t)OPTI_UPSCALER_OFF;
+                                bd.upscaler_vram_bytes     = 0u;
+                                bd.oom_fallback_triggered  = 1u;
+                                snprintf(bd.degradation_reason, sizeof(bd.degradation_reason),
+                                         "keep LSFG; upscaler OOM: need %u MiB + %u MiB floor, free %u MiB (largest %u MiB)",
+                                         (unsigned)(up_est >> 20),
+                                         (unsigned)((UINT64_C(48) << 20) >> 20),
+                                         (unsigned)(keep_dmem.total_free_bytes >> 20),
+                                         (unsigned)(keep_dmem.largest_free_bytes >> 20));
+                            } else if (bd.effective_upscaler != (uint32_t)OPTI_UPSCALER_OFF) {
+                                bd.upscaler_vram_bytes = up_est;
+                            }
+                        }
+                    }
+                    if (!pipe->lsfg_keep_logged) {
+                        pipe->lsfg_keep_logged = 1u;
+                        opti_core_logf((uint8_t)OPTI_LOG_INFO, "gpu", "%s%s",
+                                       (pipe->flip_pacer && pipe->flip_pacer->cfg.gy12_active)
+                                           ? "GY26 " : "",
+                                       bd.degradation_reason);
+                    }
+                }
+            }
+            if (pipe->flip_pacer && pipe->flip_pacer->cfg.gy12_active && pipe->fg &&
+                pipe->fg_mode != (uint32_t)OPTI_FG_OFF &&
+                bd.effective_fg_mode != pipe->fg_mode &&
+                pipe->gy26_teardown_logs < 8u) {
+                pipe->gy26_teardown_logs++;
+                opti_core_logf((uint8_t)OPTI_LOG_WARN, "gpu",
+                               "GY26 fg change %u->%u requested=%u gen=%u free=%u MiB reason=%s",
+                               (unsigned)pipe->fg_mode, (unsigned)bd.effective_fg_mode,
+                               (unsigned)cfg.fg_mode, (unsigned)cfg.generation,
+                               (unsigned)(dmem ? (dmem->total_free_bytes >> 20) : 0u),
+                               bd.degradation_reason[0] ? bd.degradation_reason : "none");
             }
             cfg.upscaler              = req_upscaler;
             pipe->oom_fallback        = bd.oom_fallback_triggered;
@@ -1708,6 +1799,8 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                 if (bd.effective_fg_mode == OPTI_FG_OFF && pipe->fg && pipe->fg_mode != OPTI_FG_OFF) {
                     if (pipe->flip_pacer) opti_flip_pacer_clear_swap_fg_blocks(pipe->flip_pacer);
                     if (!opti_gpu_pipeline_drain_gpu(pipe, pipe->gpu_drain_timeout_ms)) return 0;
+                    if (pipe->keep_running_lsfg && pipe->flip_pacer &&
+                        !opti_flip_pacer_wait_swap_fg_idle(pipe->flip_pacer, 250u)) return 0;
                     __atomic_fetch_add(&pipe->stat_real_dispatches,
                                        opti_gpu_fg_real_dispatches(pipe->fg_state), __ATOMIC_RELAXED);
                     if (pipe->fg->shutdown) pipe->fg->shutdown(pipe->fg_state);
@@ -1719,9 +1812,9 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                 }
                 if (nb && nb->init) {
                     static const uint64_t k_up_init_floor = UINT64_C(48) << 20;
-                    ip.vram_budget_bytes = (budget_snap && budget_snap->free_probe_ok &&
-                                            budget_snap->total_free_bytes > k_up_init_floor)
-                                               ? (budget_snap->total_free_bytes - k_up_init_floor)
+                    ip.vram_budget_bytes = (up_budget_snap && up_budget_snap->free_probe_ok &&
+                                            up_budget_snap->total_free_bytes > k_up_init_floor)
+                                               ? (up_budget_snap->total_free_bytes - k_up_init_floor)
                                                : 0u;
                     if (nb->init(&ns, &ip) == 0) {
                         memcpy(pipe->loaded_ml_id, cfg.custom_backend_id, sizeof(pipe->loaded_ml_id));
@@ -1801,6 +1894,7 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                 OptiBackendInitParams fg_ip = ip;
 
                 fg_ip.gta_vi_fg = pipe->gta_vi_fg;
+                fg_ip.keep_src_dcc = (uint8_t)(pipe->flip_pacer && pipe->flip_pacer->cfg.gy12_active);
                 fg_ip.output_width      = fg_target_w;
                 fg_ip.output_height     = fg_target_h;
                 fg_ip.hdr_enabled       = have_swap ? swap_hdr : ip.hdr_enabled;
@@ -1812,9 +1906,18 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                     opti_flip_pacer_clear_swap_fg_blocks(pipe->flip_pacer);
                 }
                 if (!drain_render_inflight(pipe)) return 0;
-                if (pipe->fg && pipe->fg_mode != (uint32_t)OPTI_FG_OFF &&
-                    !opti_gpu_pipeline_drain_gpu(pipe, pipe->gpu_drain_timeout_ms)) {
-                    return 0;
+                if (pipe->fg && pipe->fg_mode != (uint32_t)OPTI_FG_OFF) {
+                    if (!opti_gpu_pipeline_drain_gpu(pipe, pipe->gpu_drain_timeout_ms)) {
+                        return 0;
+                    }
+                    /* Exact-HFW generator switch: never release old FSR/LSFG
+                     * resources while a render-thread swap_fg reader or pacer
+                     * GPU label is still live. Other titles keep their existing
+                     * bounded timing behavior. */
+                    if (pipe->keep_running_lsfg && pipe->flip_pacer &&
+                        !opti_flip_pacer_wait_swap_fg_idle(pipe->flip_pacer, 250u)) {
+                        return 0;
+                    }
                 }
                 clear_ring_slots(pipe);
                 __atomic_fetch_add(&pipe->stat_real_dispatches,

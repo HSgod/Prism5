@@ -109,6 +109,8 @@ int opti_proc_mem_write(int32_t pid, uint64_t addr, const void *src, size_t len)
 /* Adapter-compatible OptiMemReadFn / OptiMemWriteFn wrappers (ctx = OptiProcMemCtx*) */
 int opti_loader_mem_read_cb(void *ctx, uint64_t addr, void *dst, size_t len);
 int opti_loader_mem_write_cb(void *ctx, uint64_t addr, const void *src, size_t len);
+int opti_loader_mem_read_once_cb(void *ctx, uint64_t addr, void *dst, size_t len);
+int opti_loader_mem_write_once_cb(void *ctx, uint64_t addr, const void *src, size_t len);
 
 /* Strict byte-verified single-site patch: 0=applied, 1=already applied, -1=err, -2=mismatch */
 int opti_proc_patch_verified(int32_t        pid,
@@ -317,21 +319,89 @@ static inline int opti_skip_early_120(int defer, int known, uint64_t free_bytes)
     return defer && known && free_bytes <= (UINT64_C(96) << 20);
 }
 
-/* Keep native timing on the reported revision if its profile is incomplete. */
+static inline int opti_gta_title_id(const char *title) {
+    return title && (!strcmp(title, "PPSA38500") || !strcmp(title, "PPSA01547"));
+}
+
+/* One verified game-version identity per attach; later failed reads never
+ * erase an already verified version. */
+typedef struct OptiGtaVersionCache {
+    char    version[32];
+    uint8_t known;
+} OptiGtaVersionCache;
+
+static inline void opti_gta_version_reset(OptiGtaVersionCache *cache) {
+    if (cache) {
+        memset(cache, 0, sizeof(*cache));
+    }
+}
+
+static inline int opti_gta_version_merge(OptiGtaVersionCache *cache, int read_ok,
+                                         const char *version) {
+    if (!cache) {
+        return 0;
+    }
+    if (!read_ok || !version || version[0] == '\0') {
+        return cache->known ? 1 : 0;
+    }
+    if (!cache->known || cache->version[0] == '\0') {
+        size_t n = strlen(version);
+        if (n >= sizeof(cache->version)) {
+            n = sizeof(cache->version) - 1u;
+        }
+        memcpy(cache->version, version, n);
+        cache->version[n] = '\0';
+        cache->known      = 1u;
+    }
+    return 1;
+}
+
+/* gta-vi offsets/hooks were verified on 01.002.x, not 01.003.001 (embedded or
+ * disk copy). Unknown identity also fails closed; known 01.002.x keeps profile. */
+static inline int opti_profile_unverified_gta_1003(const char *title, const char *version,
+                                                   const char *profile_id) {
+    return title && profile_id &&
+           !strcmp(title, "PPSA38500") && !strcmp(profile_id, "gta-vi") &&
+           (!version || version[0] == '\0' || !strcmp(version, "01.003.001"));
+}
+
+/* GTA VI 01.003.001 has no verified profile memory sites. Never auto-apply
+ * the generic early-diet GOT hook there; missing identification also fails
+ * closed before any risky automation. Known 01.002.x keeps existing behavior. */
+static inline int opti_gta_1003_generic_diet_blocked(const char *title, const char *version) {
+    if (!opti_gta_title_id(title)) {
+        return 0;
+    }
+    return !version || version[0] == '\0' || !strcmp(version, "01.003.001");
+}
+
+/* Keep native timing on the reported revision if its profile is incomplete.
+ * Unknown GTA identity also keeps native timing instead of forcing 120 Hz. */
 static inline int opti_keep_native_refresh(int guarded, const char *title,
         const char *version, unsigned applied, unsigned skipped) {
-    return guarded && (!applied || skipped) && title && version &&
-           !strcmp(version, "01.003.001") &&
-           (!strcmp(title, "PPSA38500") || !strcmp(title, "PPSA01547"));
+    if (!guarded || !opti_gta_title_id(title) || (applied != 0u && skipped == 0u)) {
+        return 0;
+    }
+    return !version || version[0] == '\0' || !strcmp(version, "01.003.001");
 }
 
 /* Only expire the pre-module watch after observing the game still running.
- * Time spent in teardown or a game already gone is not evidence of a good boot. */
-static inline int opti_gta_boot_watch_elapsed(const char *title, OptiProcRunState state,
-                                              uint64_t start_ms, uint64_t now_ms) {
+ * Time spent in teardown, a delayed exit, or a game already gone is not
+ * evidence of a good boot. Applies to every title. */
+#define OPTI_EARLY_DIET_BOOT_WATCH_MS 20000u
+static inline int opti_early_diet_boot_watch_elapsed(OptiProcRunState state,
+                                                     uint64_t start_ms, uint64_t now_ms) {
     return state == OPTI_PROC_RUNNING && start_ms && now_ms > start_ms &&
-           now_ms - start_ms > 20000u &&
-           (!strcmp(title, "PPSA38500") || !strcmp(title, "PPSA01547"));
+           now_ms - start_ms > OPTI_EARLY_DIET_BOOT_WATCH_MS;
+}
+
+static inline int opti_early_diet_boot_watch_should_clear(int boot_watch, int injected,
+                                                          uint32_t loader_spawned,
+                                                          OptiProcRunState state,
+                                                          uint64_t start_ms,
+                                                          uint64_t now_ms) {
+    return boot_watch && !injected && loader_spawned == 0u &&
+           opti_early_diet_boot_watch_elapsed(state, start_ms, now_ms);
 }
 
 /* Diagnostic opt-in only after an explicit idle save. A stored OFF profile
@@ -738,6 +808,7 @@ size_t   opti_inject_emit_loader_thread(uint8_t *buf, size_t cap);
 size_t   opti_inject_emit_force120_hook(uint8_t *buf, size_t cap, uint64_t data_va);
 size_t   opti_inject_emit_force120_cfg_hook(uint8_t *buf, size_t cap, uint64_t data_va);
 size_t   opti_inject_emit_early_reg_hook(uint8_t *buf, size_t cap, uint64_t data_va);
+size_t   opti_inject_emit_gy06_reg_hook(uint8_t *buf, size_t cap, uint64_t data_va);
 size_t   opti_inject_emit_dmem_get_hook(uint8_t *buf, size_t cap, uint64_t data_va);
 size_t   opti_inject_emit_dmem_clamp_hook(uint8_t *buf, size_t cap, uint64_t data_va, int is_alloc);
 size_t   opti_inject_emit_dmem_alloc_main_hook(uint8_t *buf, size_t cap, uint64_t data_va);
@@ -748,6 +819,8 @@ size_t   opti_inject_emit_va_guard_wrap(uint8_t  *buf,
                                         uint64_t  core_va,
                                         uint32_t  slot_idx);
 
+/* Preserve existing v2 .nodiet markers: real boot failures share the same
+ * record as any potential false positive and must stay protected. */
 #define OPTI_EARLY_DIET_POLICY_VER 2u
 
 int      opti_title_has_early_diet_nodiet(const char *data_dir, const char *title_id);
@@ -839,6 +912,10 @@ int      opti_injector_install_early_reg(OptiInjectSession      *sess,
                                          int32_t                 pid,
                                          const OptiPs5EbootInfo *eboot,
                                          const OptiProfile      *profile);
+int      opti_injector_install_gy06_reg(OptiInjectSession      *sess,
+                                        int32_t                 pid,
+                                        const OptiPs5EbootInfo *eboot,
+                                        const OptiProfile      *profile);
 uint8_t  opti_injector_poll_force120(OptiInjectSession *sess);
 
 int      opti_injector_attach(OptiInjectSession         *sess,

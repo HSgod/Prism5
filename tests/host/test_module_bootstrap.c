@@ -436,6 +436,10 @@ static OPTI_TEST_NOINLINE void test_flip_pacer_state_machine_and_safety(void) {
     assert(g_mock_vo.last_flip_rate == 0); /* unlocked to 60 Hz for FG */
     assert(g_mock_vo.submitted_bufs[1] == 8); /* gen buf 8 first */
     assert(g_mock_vo.submitted_bufs[2] == 1); /* real game buf 1 second */
+    /* Non-HFW titles must not maintain HFW10 queue/pair tracking. */
+    assert(pacer.cfg.hfw_base == 0u);
+    assert(pacer.hfw10.subm == 0u && pacer.hfw10.paired_seq == 0u);
+    assert(pacer.hfw10.first[1] == 0u && pacer.hfw10.first[2] == 0u);
 
     /* 3. Rest Mode pause MUST restore flip rate to 1 and pass through immediately */
     opti_flip_pacer_pause(&pacer);
@@ -1786,6 +1790,21 @@ static OPTI_TEST_NOINLINE void test_loading_screen_warmup_gate(void) {
     assert(opti_ipc_read_telemetry(shm, &tel) == 0);
     assert(tel.flip_pacer_active == 1u);
 
+    opti_module_host_stop();
+    assert(mock_got == boot.orig_flip_va);
+
+    /* Case 2b: elapsed time alone must NEVER be treated as 3D detection.
+     * With zero game flips/frames processed, even 20 s since capture stays
+     * in standby (ACS menu/loading late-activation safety). */
+    memset(&g_mock_vo, 0, sizeof(g_mock_vo));
+    boot.active_profile.vtable_hook.enabled = 0u;
+    assert(opti_module_host_start(&boot) == 0);
+    opti_module_host_advance_swap_warmup_ms(20000u);
+    assert(opti_module_host_tick() == 0);
+    assert(opti_ipc_read_telemetry(shm, &tel) == 0);
+    assert(tel.flip_pacer_active == 0u);
+    assert(tel.fg_buffers_registered == 0u);
+    assert(strcmp(tel.fg_pacer_detail, "standby (waiting for 3D frames)") == 0);
     opti_module_host_stop();
     assert(mock_got == boot.orig_flip_va);
 
@@ -5398,6 +5417,618 @@ cleanup_rt_append:
     assert(g_mock_sc.alloc_count == g_mock_sc.free_count);
 }
 
+/* =========================================================================
+ * LSFG 4 aligned staging slots + Crimson first-registration capture tests
+ * ========================================================================= */
+typedef struct StagingTestEnv {
+    uint8_t  mem[8][OPTI_FLIP_LSFG_VO_SUBMIT_BYTES];
+    uint32_t alloc_calls;
+    uint32_t successful_allocs;
+    uint32_t free_calls;
+    uint32_t live_count;
+    uint32_t fail_call;
+    uint64_t last_alloc_bytes;
+    uint64_t last_alloc_align;
+    struct {
+        void    *va;
+        int64_t  phys;
+        uint64_t bytes;
+        uint64_t align;
+        int      live;
+    } rec[16];
+} StagingTestEnv;
+
+static StagingTestEnv g_stg_env;
+
+static void staging_env_reset(void) {
+    memset(&g_stg_env, 0, sizeof(g_stg_env));
+}
+
+static int32_t staging_mock_alloc(void *ctx, uint64_t bytes, uint64_t align,
+                                  int64_t *phys_out, void **va_out) {
+    uint32_t call = g_stg_env.alloc_calls++;
+    uint32_t rec  = g_stg_env.successful_allocs;
+    (void)ctx;
+    if (g_stg_env.fail_call != 0u && call + 1u == g_stg_env.fail_call) {
+        *phys_out = -1;
+        *va_out   = NULL;
+        return -9;
+    }
+    assert(bytes > 0u && rec < 8u);
+    g_stg_env.last_alloc_bytes = bytes;
+    g_stg_env.last_alloc_align = align;
+    g_stg_env.rec[rec].va    = g_stg_env.mem[rec];
+    g_stg_env.rec[rec].phys  = (int64_t)(0x50000000ULL + (uint64_t)rec * 0x40000ULL);
+    g_stg_env.rec[rec].bytes = bytes;
+    g_stg_env.rec[rec].align = align;
+    g_stg_env.rec[rec].live  = 1;
+    g_stg_env.successful_allocs++;
+    g_stg_env.live_count++;
+    *phys_out = g_stg_env.rec[rec].phys;
+    *va_out   = g_stg_env.rec[rec].va;
+    return 0;
+}
+
+static void staging_mock_free(void *ctx, int64_t phys, void *va, uint64_t bytes) {
+    uint32_t i;
+    (void)ctx;
+    for (i = 0u; i < g_stg_env.successful_allocs; ++i) {
+        if (g_stg_env.rec[i].live && g_stg_env.rec[i].va == va &&
+            g_stg_env.rec[i].phys == phys) {
+            assert(bytes == g_stg_env.rec[i].bytes);
+            assert(g_stg_env.rec[i].align == 0x10000u || g_stg_env.rec[i].align == 0x200000u);
+            g_stg_env.rec[i].live = 0;
+            g_stg_env.free_calls++;
+            assert(g_stg_env.live_count > 0u);
+            g_stg_env.live_count--;
+            return;
+        }
+    }
+    assert(0 && "free of unknown/duplicate staging buffer");
+}
+
+static uint32_t staging_init_pacer(OptiFlipPacer *pacer, OptiFlipPacerConfig *fpc,
+                                   uint8_t crimson_base, uint8_t pbz_base) {
+    OptiFlipPacerOps ops;
+    memset(fpc, 0, sizeof(*fpc));
+    fpc->orig_flip_va     = (uint64_t)(uintptr_t)mock_orig_agc_set_flip;
+    fpc->gpu_label_va     = (uint64_t)(uintptr_t)&g_vrr_env.gpu_label;
+    fpc->flip_is_agc_dcb  = 1u;
+    fpc->spawn_thread     = 0u;
+    fpc->mem_budget_bytes = UINT64_C(256) << 20;
+    fpc->crimson_base     = crimson_base;
+    fpc->pbz_base         = pbz_base;
+    memset(&ops, 0, sizeof(ops));
+    ops.agc_release_mem       = mock_rtapp_release_mem;
+    ops.agc_cb_nop            = mock_vo_agc_cb_nop;
+    ops.vo_submit_flip        = mock_vrr_submit_flip;
+    ops.vo_get_flip_status    = mock_vrr_get_flip_status;
+    ops.vo_wait_vblank        = mock_vrr_wait_vblank;
+    ops.vo_set_flip_rate      = mock_vrr_set_flip_rate;
+    ops.vo_register_buffers2  = mock_sc_reg_bufs2;
+    ops.vo_unregister_buffers = mock_sc_unreg_bufs;
+    ops.dmem_alloc            = staging_mock_alloc;
+    ops.dmem_free             = staging_mock_free;
+    ops.now_ns                = mock_vrr_now_ns;
+    ops.sleep_us              = mock_vrr_sleep_us;
+    return opti_flip_pacer_init(pacer, fpc, &ops);
+}
+
+static OPTI_TEST_NOINLINE void test_lsfg4_staging_alignment_type_and_lifecycle(void) {
+    static OptiFlipPacer pacer;
+    OptiFlipPacerConfig  fpc;
+    int                  types[3];
+
+    /* 1. Arithmetic + memory type selection (64 KiB allocator quantum). */
+    assert(OPTI_FLIP_VO_SUBMIT_BYTES == UINT64_C(0x10000));
+    assert(OPTI_FLIP_VO_SUBMIT_ALIGN == UINT64_C(0x10000));
+    assert(((uint64_t)(OPTI_FLIP_LSFG_MAX_WORDS + 17u) * sizeof(uint32_t)) == UINT64_C(131140));
+    assert(OPTI_FLIP_LSFG_VO_SUBMIT_BYTES == UINT64_C(0x30000));
+    assert(OPTI_FLIP_LSFG_VO_SUBMIT_BYTES == UINT64_C(196608));
+    assert(opti_flip_pacer_dmem_type_order(OPTI_FLIP_VO_SUBMIT_BYTES, 0x10000u, types) == 1);
+    assert(types[0] == 0 && types[1] == 0 && types[2] == 12);
+    assert(opti_flip_pacer_dmem_type_order(OPTI_FLIP_LSFG_VO_SUBMIT_BYTES, 0x10000u, types) == 1);
+    assert(types[0] == 0 && types[1] == 0 && types[2] == 12);
+    assert(opti_flip_pacer_dmem_type_order(OPTI_FLIP_LSFG_VO_SUBMIT_BYTES, 0x20000u, types) == 0);
+    assert(types[0] == 12 && types[1] == 12 && types[2] == 0);
+    assert(opti_flip_pacer_dmem_type_order((uint64_t)OPTI_FLIP_LSFG_MAX_WORDS * 4u, 0x10000u, types) == 0);
+    assert(types[0] == 12 && types[1] == 12 && types[2] == 0);
+    assert(opti_flip_pacer_dmem_type_order(4096u, 0x10000u, types) == 0);
+    assert(types[0] == 12 && types[1] == 12 && types[2] == 0);
+
+    /* 2. Two aligned slots, no live resize across mode/generator resets. */
+    staging_env_reset();
+    memset(&g_vrr_env, 0, sizeof(g_vrr_env));
+    memset(&g_mock_sc, 0, sizeof(g_mock_sc));
+    assert(staging_init_pacer(&pacer, &fpc, 1u, 0u) == 0);
+    __atomic_store_n(&pacer.rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
+    assert(opti_flip_pacer_step_worker(&pacer) == 0);
+    assert(g_stg_env.alloc_calls == 2u && g_stg_env.successful_allocs == 2u);
+    assert(g_stg_env.last_alloc_bytes == OPTI_FLIP_LSFG_VO_SUBMIT_BYTES);
+    assert(g_stg_env.last_alloc_align == OPTI_FLIP_VO_SUBMIT_ALIGN);
+    assert(pacer.vo_submit_ready == 1u && pacer.vo_submit_bytes == 0x30000u);
+    assert(pacer.vo_submit_va[0] != NULL && pacer.vo_submit_va[1] != NULL);
+    assert(pacer.vo_submit_va[0] != pacer.vo_submit_va[1]);
+    {
+        void *const va0 = pacer.vo_submit_va[0];
+        void *const va1 = pacer.vo_submit_va[1];
+        /* No resize when the build mode or generator switches/reset while live. */
+        __atomic_store_n(&pacer.swap_fg_built_mode, (uint32_t)OPTI_FG_FSR3, __ATOMIC_RELEASE);
+        __atomic_store_n(&pacer.rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
+        assert(opti_flip_pacer_step_worker(&pacer) == 0);
+        __atomic_store_n(&pacer.swap_fg_built_mode, (uint32_t)OPTI_FG_LSFG, __ATOMIC_RELEASE);
+        __atomic_store_n(&pacer.rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
+        assert(opti_flip_pacer_step_worker(&pacer) == 0);
+        opti_flip_pacer_clear_swap_fg_blocks(&pacer);
+        __atomic_store_n(&pacer.rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
+        assert(opti_flip_pacer_step_worker(&pacer) == 0);
+        assert(g_stg_env.alloc_calls == 2u && g_stg_env.free_calls == 0u);
+        assert(pacer.vo_submit_va[0] == va0 && pacer.vo_submit_va[1] == va1);
+        assert(pacer.vo_submit_bytes == 0x30000u);
+
+        /* Unfinished GPU work: keep both slots alive, then free exact size. */
+        __atomic_store_n(&pacer.vo_submit_pending, 1u, __ATOMIC_SEQ_CST);
+        opti_flip_pacer_unregister_buffers(&pacer, 1);
+        assert(g_stg_env.free_calls == 0u && g_stg_env.live_count == 2u);
+        assert(pacer.vo_submit_ready == 1u && pacer.vo_submit_va[0] == va0 &&
+               pacer.vo_submit_va[1] == va1);
+        __atomic_store_n(&pacer.vo_submit_pending, 0u, __ATOMIC_SEQ_CST);
+        opti_flip_pacer_unregister_buffers(&pacer, 1);
+        assert(g_stg_env.free_calls == 2u && g_stg_env.live_count == 0u);
+        assert(pacer.vo_submit_ready == 0u && pacer.vo_submit_bytes == 0u);
+    }
+    opti_flip_pacer_shutdown(&pacer);
+    assert(g_stg_env.live_count == 0u);
+
+    /* 3. Partial OOM cleanup frees the first slot at the exact aligned size. */
+    staging_env_reset();
+    assert(staging_init_pacer(&pacer, &fpc, 0u, 1u) == 0);
+    g_stg_env.fail_call = 2u;
+    __atomic_store_n(&pacer.rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
+    assert(opti_flip_pacer_step_worker(&pacer) == 0);
+    assert(g_stg_env.alloc_calls == 2u && g_stg_env.free_calls == 1u);
+    assert(g_stg_env.live_count == 0u);
+    assert(pacer.vo_submit_ready == 0u && pacer.vo_submit_bytes == 0u);
+    assert(__atomic_load_n(&pacer.rt_append_state, __ATOMIC_ACQUIRE) == 3u);
+    assert(__atomic_load_n(&pacer.rt_append_active, __ATOMIC_ACQUIRE) == 0u);
+    g_stg_env.fail_call = 0u;
+    __atomic_store_n(&pacer.rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
+    assert(opti_flip_pacer_step_worker(&pacer) == 0);
+    assert(g_stg_env.alloc_calls == 4u && g_stg_env.live_count == 2u);
+    assert(pacer.vo_submit_ready == 1u && pacer.vo_submit_bytes == 0x30000u);
+    opti_flip_pacer_shutdown(&pacer);
+    assert(g_stg_env.live_count == 0u);
+    assert(g_stg_env.free_calls == 3u);
+
+    /* 4. Legacy/other titles keep 64 KiB slots; live switch to LSFG fails closed
+     *    without freeing or resizing the existing slots. PBZ/Crimson reserve
+     *    192 KiB from their first FSR allocation. */
+    staging_env_reset();
+    assert(staging_init_pacer(&pacer, &fpc, 0u, 0u) == 0);
+    __atomic_store_n(&pacer.swap_fg_built_mode, (uint32_t)OPTI_FG_FSR3, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
+    assert(opti_flip_pacer_step_worker(&pacer) == 0);
+    assert(g_stg_env.alloc_calls == 2u && g_stg_env.last_alloc_bytes == OPTI_FLIP_VO_SUBMIT_BYTES);
+    assert(pacer.vo_submit_ready == 1u && pacer.vo_submit_bytes == 0x10000u);
+    {
+        void *const va0 = pacer.vo_submit_va[0];
+        void *const va1 = pacer.vo_submit_va[1];
+        __atomic_store_n(&pacer.swap_fg_built_mode, (uint32_t)OPTI_FG_LSFG, __ATOMIC_RELEASE);
+        __atomic_store_n(&pacer.rt_append_state, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&pacer.rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
+        assert(opti_flip_pacer_step_worker(&pacer) == 0);
+        assert(g_stg_env.alloc_calls == 2u && g_stg_env.free_calls == 0u);
+        assert(pacer.vo_submit_va[0] == va0 && pacer.vo_submit_va[1] == va1);
+        assert(pacer.vo_submit_bytes == 0x10000u);
+        assert(__atomic_load_n(&pacer.rt_append_state, __ATOMIC_ACQUIRE) == 3u);
+    }
+    opti_flip_pacer_shutdown(&pacer);
+    assert(g_stg_env.live_count == 0u && g_stg_env.free_calls == 2u);
+
+    staging_env_reset();
+    assert(staging_init_pacer(&pacer, &fpc, 0u, 1u) == 0);
+    __atomic_store_n(&pacer.swap_fg_built_mode, (uint32_t)OPTI_FG_FSR3, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.rt_append_need_bufs, 1u, __ATOMIC_RELEASE);
+    assert(opti_flip_pacer_step_worker(&pacer) == 0);
+    assert(pacer.vo_submit_bytes == OPTI_FLIP_LSFG_VO_SUBMIT_BYTES);
+    assert(g_stg_env.last_alloc_bytes == OPTI_FLIP_LSFG_VO_SUBMIT_BYTES);
+    opti_flip_pacer_shutdown(&pacer);
+    assert(g_stg_env.live_count == 0u);
+}
+
+static OPTI_TEST_NOINLINE void test_crimson_first_registration_and_hdr_reregistration(void) {
+    static OptiFlipPacer pacer;
+    OptiFlipPacerConfig  fpc;
+    OptiFlipPacerOps     fpo;
+    OptiFlipPacerStats   fst;
+    OptiVideoOutBuffer   gb_sdr[3];
+    OptiVideoOutBuffer   gb_hdr[3];
+    uint8_t              attr_sdr[OPTI_VIDEO_OUT_ATTR_BYTES];
+    uint8_t              attr_hdr[OPTI_VIDEO_OUT_ATTR_BYTES];
+    uint64_t             sdr_fmt = UINT64_C(0x8000000022000000);
+    uint64_t             hdr_fmt = UINT64_C(0x8100000022000000);
+    uint32_t             i;
+
+    memset(&g_mock_sc, 0, sizeof(g_mock_sc));
+    memset(&g_vrr_env, 0, sizeof(g_vrr_env));
+    g_vrr_env.now_ns = UINT64_C(30000000000);
+    memset(&fpc, 0, sizeof(fpc));
+    fpc.orig_flip_va     = (uint64_t)(uintptr_t)mock_orig_agc_set_flip;
+    fpc.crimson_base     = 1u;
+    fpc.gpu_label_va     = (uint64_t)(uintptr_t)&g_vrr_env.gpu_label;
+    fpc.flip_is_agc_dcb  = 1u;
+    fpc.mem_budget_bytes = UINT64_C(256) << 20;
+    memset(&fpo, 0, sizeof(fpo));
+    fpo.agc_release_mem       = mock_rtapp_release_mem;
+    fpo.agc_cb_nop            = mock_vo_agc_cb_nop;
+    fpo.vo_submit_flip        = mock_vrr_submit_flip;
+    fpo.vo_get_flip_status    = mock_vrr_get_flip_status;
+    fpo.vo_wait_vblank        = mock_vrr_wait_vblank;
+    fpo.vo_set_flip_rate      = mock_vrr_set_flip_rate;
+    fpo.vo_set_buf_attr2      = mock_sc_set_attr2;
+    fpo.vo_register_buffers2  = mock_sc_reg_bufs2;
+    fpo.vo_unregister_buffers = mock_sc_unreg_bufs;
+    fpo.dmem_alloc            = mock_sc_dmem_alloc;
+    fpo.dmem_free             = mock_sc_dmem_free;
+    fpo.now_ns                = mock_vrr_now_ns;
+    fpo.sleep_us              = mock_vrr_sleep_us;
+    assert(opti_flip_pacer_init(&pacer, &fpc, &fpo) == 0);
+
+    memset(gb_sdr, 0, sizeof(gb_sdr));
+    memset(gb_hdr, 0, sizeof(gb_hdr));
+    for (i = 0u; i < 3u; ++i) {
+        gb_sdr[i].data = (void *)(uintptr_t)(UINT64_C(0x740000000) + (uint64_t)i * UINT64_C(0x2000000));
+        gb_hdr[i].data = (void *)(uintptr_t)(UINT64_C(0x780000000) + (uint64_t)i * UINT64_C(0x2000000));
+    }
+    memset(attr_sdr, 0, sizeof(attr_sdr));
+    memset(attr_hdr, 0, sizeof(attr_hdr));
+    memcpy(attr_sdr + 0x20u, &sdr_fmt, sizeof(sdr_fmt));
+    memcpy(attr_hdr + 0x20u, &hdr_fmt, sizeof(hdr_fmt));
+
+    /* When the module is attached before registration (e.g. early startup),
+     * FG OFF must still capture the first RegisterBuffers2 so enabling LSFG
+     * later needs no second registration/HDR toggle. Deferred OFF/OFF attach
+     * remains unchanged in the loader and is regression-tested separately. */
+    assert(opti_flip_pacer_on_register_buffers2(&pacer, 9, 0, 0, gb_sdr, 3, attr_sdr, 0, NULL) == 0);
+    assert(pacer.swap_captured == 1u && pacer.game_attr80_valid == 1u);
+    assert(pacer.buffers_registered == 0u && g_mock_sc.alloc_count == 0u);
+    assert(pacer.scanout_width == 3840u && pacer.scanout_height == 2160u && pacer.scanout_hdr == 0u);
+
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 0);
+    assert(opti_flip_pacer_ensure_buffers(&pacer) == 0);
+    assert(pacer.buffers_registered == 1u && pacer.reg_tier == 1u);
+    assert(g_mock_sc.alloc_count > 0u && g_mock_sc.free_count == 0u);
+    assert(pacer.reg_handle == 9);
+
+    /* HDR re-registration: tear down the old FG set and register a fresh one
+     * with the new native attr/format, no leak after final shutdown. */
+    {
+        const uint32_t old_allocs = g_mock_sc.alloc_count;
+        const uint32_t gen_before = pacer.swap_gen;
+        assert(opti_flip_pacer_on_register_buffers2(&pacer, 9, 0, 0, gb_hdr, 3, attr_hdr, 0, NULL) == 0);
+        assert(pacer.swap_gen == gen_before + 1u);
+        assert(pacer.scanout_hdr == 1u && pacer.format_matched == 1u);
+        assert(pacer.buffers_registered == 1u && pacer.reg_tier == 1u);
+        assert(g_mock_sc.unreg_calls >= 1u);
+        assert(g_mock_sc.free_count == old_allocs);
+        assert(g_mock_sc.alloc_count == old_allocs * 2u);
+        assert(pacer.game_buf0_metadata == gb_hdr[0].metadata);
+        opti_flip_pacer_get_stats(&pacer, &fst);
+        assert(fst.swap_reconfigs >= 1u);
+    }
+
+    opti_flip_pacer_shutdown(&pacer);
+    assert(g_mock_sc.alloc_count == g_mock_sc.free_count);
+}
+
+/* Recorded block = 17w opening barrier + 8w start TS + body + 8w end TS = 21,971 words. */
+#define PBZ_LSFG_TEST_BODY_WORDS    21938u
+#define PBZ_LSFG_TEST_RECORDED_WORDS (PBZ_LSFG_TEST_BODY_WORDS + 17u + 16u)
+static uint32_t g_pbz_lsfg_body[PBZ_LSFG_TEST_BODY_WORDS];
+
+static void pbz_lsfg_publish_block(OptiFlipPacer *pacer, uint32_t body_words, uint32_t adds) {
+    uint32_t c;
+    uint32_t r;
+    assert(opti_flip_pacer_begin_lsfg_update(pacer) == 1);
+    for (c = 0u; c < pacer->swap_buf_count; ++c) {
+        for (r = 0u; r < OPTI_FLIP_SWAP_FG_ROTATIONS; ++r) {
+            assert(opti_flip_pacer_set_swap_fg_slot_real_ex(
+                       pacer, c, r, (int32_t)(c ^ 1u), pacer->gen_bufs[0], -1,
+                       pacer->gen_bufs[1], g_pbz_lsfg_body, body_words,
+                       (uint8_t)adds, 1u) == 1);
+        }
+    }
+    opti_flip_pacer_commit_swap_fg_update(pacer, pacer->swap_gen, (uint32_t)OPTI_FG_LSFG,
+                                          (uint32_t)OPTI_FG_MULT_X2, 0x7777u, NULL, NULL, 1u);
+    assert(pacer->swap_fg_ready == 1u && pacer->lsfg_ready_gen != 0u);
+}
+
+static OPTI_TEST_NOINLINE void test_pbz_base_lsfg_x2_stage_and_append(int pro) {
+    static OptiFlipPacer pacer;
+    static uint32_t      dcb_buf[120];
+    OptiFlipPacerConfig  fpc;
+    OptiAgcCbHead        cb;
+    OptiVideoOutBuffer   game_bufs[2];
+    uint8_t              attr80[OPTI_VIDEO_OUT_ATTR_BYTES];
+    uint64_t             sdr_fmt = UINT64_C(0x8000000022000000);
+    uint32_t             i;
+    uint64_t             ib_va;
+    uint64_t             appended_va = 0u;
+    uint32_t             appended_words = 0u;
+
+    memset(&g_vrr_env, 0, sizeof(g_vrr_env));
+    memset(&g_mock_vo, 0, sizeof(g_mock_vo));
+    memset(&g_mock_sc, 0, sizeof(g_mock_sc));
+    staging_env_reset();
+    g_vrr_env.now_ns = UINT64_C(40000000000);
+    g_vrr_env.vblank_step_ns = UINT64_C(16667000);
+    for (i = 0u; i < 120u; ++i) dcb_buf[i] = OPTI_PM4_NOP1;
+    for (i = 0u; i < PBZ_LSFG_TEST_BODY_WORDS; ++i) g_pbz_lsfg_body[i] = OPTI_PM4_NOP1;
+
+    assert(staging_init_pacer(&pacer, &fpc, 0u, pro ? 0u : 1u) == 0);
+    pacer.cfg.pbz_base = pro ? 0u : 1u;
+    pacer.cfg.pbz_pro  = pro ? 1u : 0u;
+    pacer.cfg.orig_flip_va = (uint64_t)(uintptr_t)mock_pbz_native_cursor;
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 0);
+    memset(game_bufs, 0, sizeof(game_bufs));
+    game_bufs[0].data = (void *)(uintptr_t)UINT64_C(0x740000000);
+    game_bufs[1].data = (void *)(uintptr_t)UINT64_C(0x742000000);
+    memset(attr80, 0, sizeof(attr80));
+    memcpy(attr80 + 0x20u, &sdr_fmt, sizeof(sdr_fmt));
+    assert(opti_flip_pacer_on_register_buffers2(&pacer, 9, 0, 0, game_bufs, 2, attr80, 0, NULL) == 0);
+    assert(pacer.buffers_registered == 1u && pacer.gen_buf_count > 0u);
+
+    /* 1. First invalid present (code 4, n=21,971): native SetFlip observation only. */
+    pbz_lsfg_publish_block(&pacer, PBZ_LSFG_TEST_BODY_WORDS, 1u);
+    cb.bottom = &dcb_buf[0];
+    cb.top    = &dcb_buf[120];
+    cb.down   = &dcb_buf[120];
+    cb.up     = NULL;
+    g_mock_vo.orig_calls = 0u;
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 1, 0) ==
+           (uint64_t)(uintptr_t)&dcb_buf[4]);
+    assert(g_mock_vo.orig_calls == 1u);
+    assert(pacer.rt_append_state == 1u && pacer.rt_append_active == 1u);
+    assert(pacer.rt_append_probes == 1u);
+    assert(pacer.rt_append_probe_va == (uint64_t)(uintptr_t)&dcb_buf[4]);
+    assert(pacer.rt_append_need_bufs == 0u && pacer.vo_submit_ready == 0u);
+    assert(pacer.pub_seq == 0u);
+    assert(__atomic_load_n(&pacer.lsfg_claims, __ATOMIC_ACQUIRE) == 0u);
+    assert(pacer.swap_fg_ready == 0u);
+
+    /* 2. SubmitDcb confirms the written packet range -> state 2 + lazy allocation. */
+    assert(opti_flip_pacer_on_submit_dcb_rt(&pacer, (uint64_t)(uintptr_t)dcb_buf, 120u,
+                                            NULL, NULL) == -1);
+    assert(pacer.rt_append_state == 2u && pacer.rt_append_active == 0u);
+    assert(pacer.rt_append_need_bufs == 1u && pacer.rt_append_probes == 1u);
+    assert(opti_flip_pacer_step_worker(&pacer) == 0);
+    assert(pacer.vo_submit_ready == 1u && pacer.vo_submit_bytes == 0x30000u);
+    assert(pacer.rt_append_need_bufs == 0u);
+    assert(g_stg_env.last_alloc_bytes == OPTI_FLIP_LSFG_VO_SUBMIT_BYTES);
+    assert(g_stg_env.last_alloc_align == OPTI_FLIP_VO_SUBMIT_ALIGN);
+
+    /* 3. Empty cursor admitted ONLY after confirmed probe + staging allocation.
+     *    First present is a real-only handoff (next_seq == 1). */
+    pbz_lsfg_publish_block(&pacer, PBZ_LSFG_TEST_BODY_WORDS, 1u);
+    memset(&cb, 0, sizeof(cb));
+    pbz_lazy_chunk = dcb_buf;
+    pbz_lazy_words = 120u;
+    pbz_lazy_opens = 0u;
+    g_vrr_env.now_ns += UINT64_C(16667000);
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 1, 0) != 0u);
+    pbz_lazy_chunk = NULL;
+    assert(pbz_lazy_opens == 1u && pacer.pub_seq == 1u);
+    assert(pacer.rt_append_state == 2u && pacer.rt_append_match_va == 0u);
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+
+    /* 4. Second present stages the full 21,971-word block (+17 closing words)
+     *    into one 192 KiB slot and passes it to SubmitDcb as a top-level IB1. */
+    pbz_lsfg_publish_block(&pacer, PBZ_LSFG_TEST_BODY_WORDS, 1u);
+    memset(&cb, 0, sizeof(cb));
+    pbz_lazy_chunk = dcb_buf;
+    pbz_lazy_words = 120u;
+    pbz_lazy_opens = 0u;
+    g_vrr_env.now_ns += UINT64_C(16667000);
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 1, 1, 2, 0) != 0u);
+    pbz_lazy_chunk = NULL;
+    assert(pbz_lazy_opens == 1u && pacer.pub_seq == 2u);
+    assert(pacer.rt_append_match_va == (uint64_t)(uintptr_t)dcb_buf);
+    assert(pacer.rt_append_active == 1u);
+    assert(PBZ_LSFG_TEST_RECORDED_WORDS == 21971u);
+    assert(pacer.rt_append_ib_words == PBZ_LSFG_TEST_RECORDED_WORDS + 17u);
+    assert((size_t)pacer.rt_append_ib_words * sizeof(uint32_t) > 0x10000u);
+    assert((size_t)pacer.rt_append_ib_words * sizeof(uint32_t) <= OPTI_FLIP_LSFG_VO_SUBMIT_BYTES);
+    ib_va = pacer.rt_append_ib_va;
+    assert(ib_va == (uint64_t)(uintptr_t)pacer.vo_submit_va[0] ||
+           ib_va == (uint64_t)(uintptr_t)pacer.vo_submit_va[1]);
+    {
+        const uint32_t *ib = (const uint32_t *)(uintptr_t)ib_va;
+        const uint32_t  n  = PBZ_LSFG_TEST_RECORDED_WORDS;
+        assert(ib[0] == OPTI_PS5VK_RELEASE_MEM_HDR);
+        assert(ib[n] == OPTI_PS5VK_RELEASE_MEM_HDR);
+        assert(ib[n + 8u] == OPTI_PS5VK_WAIT_REG_MEM64_HDR);
+        assert(ib[n + 5u] == pacer.last_fg_gpu_label);
+    }
+    assert(opti_flip_pacer_on_submit_dcb_rt(&pacer, (uint64_t)(uintptr_t)dcb_buf, 120u,
+                                            &appended_va, &appended_words) == 1);
+    assert(appended_va == ib_va);
+    assert(appended_words == PBZ_LSFG_TEST_RECORDED_WORDS + 17u);
+    assert(pacer.rt_append_match_va == 0u && pacer.rt_append_active == 0u);
+
+    /* Simulate GPU retiring the staged closing label, then clean teardown. */
+    g_vrr_env.gpu_label = pacer.last_fg_gpu_label;
+    opti_flip_pacer_shutdown(&pacer);
+    assert(g_stg_env.live_count == 0u);
+    assert(g_stg_env.free_calls == g_stg_env.successful_allocs);
+}
+
+static void pbz_lsfg_negative_case(uint8_t pbz_base, uint8_t pbz_pro, uint32_t mult) {
+    static OptiFlipPacer pacer;
+    static uint32_t      dcb_buf[120];
+    OptiFlipPacerConfig  fpc;
+    OptiAgcCbHead        cb;
+    OptiVideoOutBuffer   game_bufs[2];
+    uint8_t              attr80[OPTI_VIDEO_OUT_ATTR_BYTES];
+    uint64_t             sdr_fmt = UINT64_C(0x8000000022000000);
+
+    memset(&g_vrr_env, 0, sizeof(g_vrr_env));
+    memset(&g_mock_vo, 0, sizeof(g_mock_vo));
+    memset(&g_mock_sc, 0, sizeof(g_mock_sc));
+    staging_env_reset();
+    g_vrr_env.now_ns = UINT64_C(41000000000);
+    memset(dcb_buf, 0, sizeof(dcb_buf));
+    assert(staging_init_pacer(&pacer, &fpc, 0u, pbz_base) == 0);
+    pacer.cfg.pbz_base = pbz_base;
+    pacer.cfg.pbz_pro = pbz_pro;
+    pacer.cfg.orig_flip_va = (uint64_t)(uintptr_t)mock_pbz_native_cursor;
+    opti_flip_pacer_set_enabled(&pacer, 1, mult, 0);
+    memset(game_bufs, 0, sizeof(game_bufs));
+    game_bufs[0].data = (void *)(uintptr_t)UINT64_C(0x744000000);
+    game_bufs[1].data = (void *)(uintptr_t)UINT64_C(0x746000000);
+    memset(attr80, 0, sizeof(attr80));
+    memcpy(attr80 + 0x20u, &sdr_fmt, sizeof(sdr_fmt));
+    assert(opti_flip_pacer_on_register_buffers2(&pacer, 9, 0, 0, game_bufs, 2, attr80, 0, NULL) == 0);
+    pbz_lsfg_publish_block(&pacer, PBZ_LSFG_TEST_BODY_WORDS, 1u);
+    /* Override commit multiplier for the x3 negative case. */
+    opti_flip_pacer_commit_swap_fg_update(&pacer, pacer.swap_gen, (uint32_t)OPTI_FG_LSFG,
+                                          mult, 0x7777u, NULL, NULL, 1u);
+    assert(pacer.swap_fg_ready == 1u);
+
+    /* Invalid/empty head must stay on the original fail-closed route. */
+    cb.bottom = &dcb_buf[0];
+    cb.top    = &dcb_buf[120];
+    cb.down   = &dcb_buf[120];
+    cb.up     = NULL;
+    pbz_lazy_chunk = dcb_buf;
+    pbz_lazy_words = 120u;
+    pbz_lazy_opens = 0u;
+    g_mock_vo.orig_calls = 0u;
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 1, 0) != 0u);
+    pbz_lazy_chunk = NULL;
+    assert(g_mock_vo.orig_calls == 1u);
+    assert(pbz_lazy_opens == 0u);
+    assert(pacer.rt_append_probes == 0u && pacer.rt_append_need_bufs == 0u);
+    assert(pacer.rt_append_state == 0u && pacer.rt_append_active == 0u);
+    assert(pacer.vo_submit_ready == 0u && pacer.pub_seq == 0u);
+    assert(__atomic_load_n(&pacer.lsfg_claims, __ATOMIC_ACQUIRE) == 0u);
+
+    /* Empty cursor too: still never opened by the scoped LSFG route. */
+    pbz_lsfg_publish_block(&pacer, PBZ_LSFG_TEST_BODY_WORDS, 1u);
+    opti_flip_pacer_commit_swap_fg_update(&pacer, pacer.swap_gen, (uint32_t)OPTI_FG_LSFG,
+                                          mult, 0x7777u, NULL, NULL, 1u);
+    memset(&cb, 0, sizeof(cb));
+    g_mock_vo.orig_calls = 0u;
+    pbz_lazy_chunk = dcb_buf;
+    pbz_lazy_opens = 0u;
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 2, 0) != 0u);
+    pbz_lazy_chunk = NULL;
+    assert(g_mock_vo.orig_calls == 1u && pbz_lazy_opens == 0u);
+    assert(pacer.vo_submit_ready == 0u && pacer.rt_append_probes == 0u);
+
+    opti_flip_pacer_shutdown(&pacer);
+    assert(g_stg_env.live_count == 0u);
+}
+
+static OPTI_TEST_NOINLINE void test_pbz_lsfg_x2_scope_capacity_and_fail_closed(void) {
+    static OptiFlipPacer pacer;
+    static uint32_t      dcb_buf[120];
+    OptiFlipPacerConfig  fpc;
+    OptiAgcCbHead        cb;
+    OptiVideoOutBuffer   game_bufs[2];
+    uint8_t              attr80[OPTI_VIDEO_OUT_ATTR_BYTES];
+    uint64_t             sdr_fmt = UINT64_C(0x8000000022000000);
+
+    /* Negative gates: x3, ambiguous both-console flags, and unrelated titles
+     * keep the original fail-closed behavior. Pro x2 is covered positively. */
+    pbz_lsfg_negative_case(0u, 1u, (uint32_t)OPTI_FG_MULT_X3); /* Pro LSFG x3 */
+    pbz_lsfg_negative_case(1u, 0u, (uint32_t)OPTI_FG_MULT_X3); /* Base LSFG x3 */
+    pbz_lsfg_negative_case(1u, 1u, (uint32_t)OPTI_FG_MULT_X2); /* ambiguous both flags */
+    pbz_lsfg_negative_case(0u, 0u, (uint32_t)OPTI_FG_MULT_X2); /* other title LSFG x2 */
+
+    /* Without matching SubmitDcb confirmation, a stale probe must not open the cursor. */
+    memset(&g_vrr_env, 0, sizeof(g_vrr_env));
+    memset(&g_mock_vo, 0, sizeof(g_mock_vo));
+    memset(&g_mock_sc, 0, sizeof(g_mock_sc));
+    staging_env_reset();
+    pbz_lazy_chunk = NULL;
+    g_vrr_env.now_ns = UINT64_C(42000000000);
+    memset(dcb_buf, 0, sizeof(dcb_buf));
+    assert(staging_init_pacer(&pacer, &fpc, 0u, 1u) == 0);
+    pacer.cfg.orig_flip_va = (uint64_t)(uintptr_t)mock_pbz_native_cursor;
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 0);
+    memset(game_bufs, 0, sizeof(game_bufs));
+    game_bufs[0].data = (void *)(uintptr_t)UINT64_C(0x748000000);
+    game_bufs[1].data = (void *)(uintptr_t)UINT64_C(0x74A000000);
+    memset(attr80, 0, sizeof(attr80));
+    memcpy(attr80 + 0x20u, &sdr_fmt, sizeof(sdr_fmt));
+    assert(opti_flip_pacer_on_register_buffers2(&pacer, 9, 0, 0, game_bufs, 2, attr80, 0, NULL) == 0);
+    pbz_lsfg_publish_block(&pacer, PBZ_LSFG_TEST_BODY_WORDS, 1u);
+    cb.bottom = &dcb_buf[0];
+    cb.top    = &dcb_buf[120];
+    cb.down   = &dcb_buf[120];
+    cb.up     = NULL;
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 1, 0) != 0u);
+    assert(pacer.rt_append_state == 1u && pacer.rt_append_probes == 1u);
+    /* Skip SubmitDcb; next present invalidates the stale probe and stays passthrough. */
+    pbz_lsfg_publish_block(&pacer, PBZ_LSFG_TEST_BODY_WORDS, 1u);
+    cb.up = NULL;
+    g_vrr_env.now_ns += UINT64_C(16667000);
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 2, 0) != 0u);
+    /* The stale probe was expired and replaced by a new observation; still no
+     * cursor open or staging allocation without a matching SubmitDcb. */
+    assert(pacer.rt_append_probes == 2u && pacer.rt_append_state == 1u);
+    assert(pacer.rt_append_active == 1u);
+    assert(pacer.rt_append_probe_va == (uint64_t)(uintptr_t)&dcb_buf[4]);
+    assert(pacer.pub_seq == 0u && pacer.vo_submit_ready == 0u);
+    assert(pacer.rt_append_need_bufs == 0u);
+    opti_flip_pacer_shutdown(&pacer);
+    assert(g_stg_env.live_count == 0u);
+
+    /* OOM on the second 192 KiB slot fails closed and frees the first slot. */
+    memset(&g_vrr_env, 0, sizeof(g_vrr_env));
+    memset(&g_mock_vo, 0, sizeof(g_mock_vo));
+    memset(&g_mock_sc, 0, sizeof(g_mock_sc));
+    staging_env_reset();
+    g_vrr_env.now_ns = UINT64_C(43000000000);
+    memset(dcb_buf, 0, sizeof(dcb_buf));
+    assert(staging_init_pacer(&pacer, &fpc, 0u, 1u) == 0);
+    pacer.cfg.orig_flip_va = (uint64_t)(uintptr_t)mock_pbz_native_cursor;
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 0);
+    memset(game_bufs, 0, sizeof(game_bufs));
+    game_bufs[0].data = (void *)(uintptr_t)UINT64_C(0x74C000000);
+    game_bufs[1].data = (void *)(uintptr_t)UINT64_C(0x74E000000);
+    memset(attr80, 0, sizeof(attr80));
+    memcpy(attr80 + 0x20u, &sdr_fmt, sizeof(sdr_fmt));
+    assert(opti_flip_pacer_on_register_buffers2(&pacer, 9, 0, 0, game_bufs, 2, attr80, 0, NULL) == 0);
+    pbz_lsfg_publish_block(&pacer, PBZ_LSFG_TEST_BODY_WORDS, 1u);
+    cb.bottom = &dcb_buf[0];
+    cb.top    = &dcb_buf[120];
+    cb.down   = &dcb_buf[120];
+    cb.up     = NULL;
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 1, 0) != 0u);
+    assert(opti_flip_pacer_on_submit_dcb_rt(&pacer, (uint64_t)(uintptr_t)dcb_buf, 120u,
+                                            NULL, NULL) == -1);
+    assert(pacer.rt_append_state == 2u && pacer.rt_append_need_bufs == 1u);
+    g_stg_env.fail_call = g_stg_env.alloc_calls + 2u;
+    assert(opti_flip_pacer_step_worker(&pacer) == 0);
+    assert(pacer.rt_append_state == 3u && pacer.rt_append_active == 0u);
+    assert(pacer.vo_submit_ready == 0u && pacer.vo_submit_bytes == 0u);
+    assert(g_stg_env.live_count == pacer.scanout_alloc_count);
+    /* Next present cannot open empty cursor after allocation failure. */
+    pbz_lsfg_publish_block(&pacer, PBZ_LSFG_TEST_BODY_WORDS, 1u);
+    memset(&cb, 0, sizeof(cb));
+    pbz_lazy_chunk = dcb_buf;
+    pbz_lazy_words = 120u;
+    pbz_lazy_opens = 0u;
+    g_mock_vo.orig_calls = 0u;
+    assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 2, 0) != 0u);
+    pbz_lazy_chunk = NULL;
+    assert(pbz_lazy_opens == 0u && g_mock_vo.orig_calls == 1u);
+    assert(pacer.pub_seq == 0u);
+    opti_flip_pacer_shutdown(&pacer);
+    assert(g_stg_env.live_count == 0u);
+}
+
 static OPTI_TEST_NOINLINE void test_fp16_64bpp_swapchain_fail_closed_and_recovery(void) {
     static OptiFlipPacer pacer;
     OptiFlipPacerConfig  fpc;
@@ -5459,6 +6090,25 @@ static OPTI_TEST_NOINLINE void test_fp16_64bpp_swapchain_fail_closed_and_recover
     assert(pacer.separate_set_failed == 0u);
     opti_flip_pacer_get_stats(&pacer, &fst);
     assert(strstr(fst.detail, "FP16 swapchain unsupported") != NULL);
+
+    /* 007 queue model: two native GPU flips already pending. Standby must never
+     * inject a CPU SubmitFlip or switch presentation ownership; the native flip
+     * hook remains the sole submission and the pending native queue is intact. */
+    {
+        OptiAgcCbHead cb;
+        memset(&cb, 0, sizeof(cb));
+        g_mock_vo.pending_flips = 2;
+        g_mock_vo.current_buf   = 0;
+        g_mock_vo.orig_calls    = 0u;
+        g_mock_vo.submit_calls  = 0u;
+        assert(opti_flip_pacer_on_agc_set_flip(&pacer, &cb, 9, 0, 1, 7, 0) != 0u);
+        assert(g_mock_vo.orig_calls == 1u);
+        assert(g_mock_vo.submit_calls == 0u);
+        assert(g_mock_vo.pending_flips == 2);
+        assert(pacer.buffers_registered == 0u);
+        assert(pacer.vo_submit_ready == 0u);
+        assert(pacer.pub_seq == 0u);
+    }
 
     /* 2. Reconfigure to supported 32-bpp SDR swapchain -> clears guard and registers FG buffers cleanly */
     memset(game_bufs, 0, sizeof(game_bufs));
@@ -6237,6 +6887,472 @@ static void test_stalled_passthrough_clock(void) {
     memset(&g_mock_vo, 0, sizeof(g_mock_vo));
 }
 
+static struct {
+    int32_t  rc;
+    uint32_t calls;
+    int32_t  last_handle;
+    uint64_t next[16];
+} g_hfw_gfs;
+
+static int32_t mock_hfw_get_flip_status(int32_t handle, uint64_t st[16]) {
+    g_hfw_gfs.calls++;
+    g_hfw_gfs.last_handle = handle;
+    if (g_hfw_gfs.rc != 0) {
+        return g_hfw_gfs.rc;
+    }
+    if (st) {
+        memcpy(st, g_hfw_gfs.next, sizeof(g_hfw_gfs.next));
+    }
+    return 0;
+}
+
+static uint64_t mock_hfw_flip_target(void *dcb, int32_t handle, int32_t buf,
+                                     int32_t mode, int64_t arg, uint64_t r9) {
+    (void)dcb; (void)handle; (void)buf; (void)mode; (void)arg; (void)r9;
+    return 0u;
+}
+
+static uint64_t hfw_expected_back(uint64_t vb_ns, uint64_t tsc_hz, uint32_t after) {
+    const uint64_t us = (uint64_t)after * (vb_ns ? vb_ns : UINT64_C(16683333)) / 1000u +
+                        UINT64_C(2500);
+    return us * (tsc_hz / 1000u) / 1000u;
+}
+
+static OPTI_TEST_NOINLINE void test_hfw_get_flip_status_pair_view(void) {
+    static OptiFlipPacer pacer;
+    OptiFlipPacerConfig  cfg;
+    OptiFlipPacerOps     ops;
+    OptiFlipPacerStats   st;
+    uint64_t             mock_gfs_got;
+    uint64_t             mock_flip_got;
+    uint64_t             mock_clk_got;
+    OptiVoGetFlipStatusFn gfs_fn;
+    uint64_t             stbuf[16];
+    uint32_t             i;
+    const uint64_t       tsc_hz = UINT64_C(1596300119);
+    const uint64_t       vb_ns  = UINT64_C(16683333);
+
+    memset(&g_hfw_gfs, 0, sizeof(g_hfw_gfs));
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&ops, 0, sizeof(ops));
+    mock_gfs_got  = (uint64_t)(uintptr_t)mock_hfw_get_flip_status;
+    mock_flip_got = (uint64_t)(uintptr_t)mock_hfw_flip_target;
+    mock_clk_got  = UINT64_C(0x1234500);
+    cfg.hfw_base                = 1u;
+    cfg.flip_got_va             = (uint64_t)(uintptr_t)&mock_flip_got;
+    cfg.orig_flip_va            = (uint64_t)(uintptr_t)mock_hfw_flip_target;
+    cfg.flip_is_agc_dcb         = 0u;
+    cfg.hfw10_status_got_va     = (uint64_t)(uintptr_t)&mock_gfs_got;
+    cfg.hfw10_clock_got_va      = (uint64_t)(uintptr_t)&mock_clk_got;
+    cfg.hfw10_image_lo          = 0u;
+    cfg.hfw10_image_hi          = 0u;
+    cfg.tsc_hz                  = tsc_hz;
+    ops.vo_get_flip_status      = mock_hfw_get_flip_status;
+    assert(opti_flip_pacer_init(&pacer, &cfg, &ops) == 0);
+    assert(pacer.hook_installed == 1u);
+    assert(pacer.hfw10.installed == 1u);
+    assert(pacer.hfw10.clock_va == mock_clk_got);
+    assert(mock_gfs_got != (uint64_t)(uintptr_t)mock_hfw_get_flip_status);
+    assert(pacer.ops.vo_get_flip_status == mock_hfw_get_flip_status);
+    opti_flip_pacer_get_stats(&pacer, &st);
+    assert(st.get_status_hook_installed == 1u);
+
+    /* Simulate a live x2 swapchain pair presentation on handle 5. */
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 0);
+    pacer.reg_handle = 5;
+    pacer.last_handle = 5;
+    __atomic_store_n(&pacer.swap_fg_ready, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.swap_fg_built_mode, (uint32_t)OPTI_FG_FSR3, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.fg_presenting_active, 1u, __ATOMIC_RELEASE);
+    pacer.vblank_ns = vb_ns;
+    gfs_fn = (OptiVoGetFlipStatusFn)(uintptr_t)mock_gfs_got;
+
+    for (i = 0u; i < 16u; ++i) {
+        g_hfw_gfs.next[i] = 0x1000u + i;
+    }
+    g_hfw_gfs.next[5] = 100000000u; /* reported TSC flip time */
+    g_hfw_gfs.next[6] = (UINT64_C(2) << 32) | 0x12345678u; /* raw pending=2 */
+    g_hfw_gfs.next[7] = 2u;     /* currentBuffer */
+    g_hfw_gfs.rc      = 0;
+
+    /* Untracked raw pending=1 must stay 1 (never a false 0 before a pair is
+     * actually tracked), and the raw answer is returned unchanged. */
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 2u && stbuf[5] == 100000000u);
+    for (i = 0u; i < OPTI_HFW10_RING; ++i) {
+        __atomic_store_n(&pacer.hfw10.first[i], 0u, __ATOMIC_RELAXED);
+    }
+    pacer.hfw10.subm = 0u;
+    g_hfw_gfs.next[6] = (UINT64_C(1) << 32) | 0x55u;
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 1u && (stbuf[6] & 0xFFFFFFFFull) == 0x55u);
+    assert(stbuf[5] == 100000000u); /* no pair tracking -> no time view */
+
+    /* Track frames 1 (real-only), 2 and 3 (generated + real). */
+    pacer.vo_flips_submitted = 5u;
+    opti_hfw10_note(&pacer.hfw10, 1u, 1u);
+    opti_hfw10_note(&pacer.hfw10, 2u, 2u);
+    opti_hfw10_note(&pacer.hfw10, 2u, 3u);
+    opti_hfw10_note(&pacer.hfw10, 3u, 4u);
+    opti_hfw10_note(&pacer.hfw10, 3u, 5u);
+    pacer.pub_seq = 3u;
+    pacer.worker_done = 3u;
+    __atomic_store_n(&pacer.hfw10.paired_seq, 3u, __ATOMIC_RELEASE);
+
+    /* 2 raw pending flips = one game frame pending; last shown flip is the
+     * real flip of frame 2, one flip after its generated frame. */
+    g_hfw_gfs.next[5] = 100000000u;
+    g_hfw_gfs.next[6] = (UINT64_C(2) << 32) | 0x12345678u;
+    g_hfw_gfs.next[7] = 2u;
+    assert(gfs_fn(5, stbuf) == 0);
+    assert(g_hfw_gfs.calls == 3u && g_hfw_gfs.last_handle == 5);
+    assert((stbuf[6] >> 32) == 1u);
+    assert((stbuf[6] & 0xFFFFFFFFull) == 0x12345678ull);
+    assert(stbuf[5] == 100000000u - hfw_expected_back(vb_ns, tsc_hz, 1u));
+    assert(stbuf[7] == 2u && stbuf[0] == 0x1000u && stbuf[15] == 0x100fu);
+
+    /* Raw pending=1 with a tracked frame whose generated flip is already on
+     * screen completes that game frame; the reported time moves back only the
+     * 2.5 ms generator cost. Untracked raw pending=1 above was left at 1. */
+    g_hfw_gfs.next[5] = 100000000u;
+    g_hfw_gfs.next[6] = (UINT64_C(1) << 32) | 0x55u;
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 0u && (stbuf[6] & 0xFFFFFFFFull) == 0x55u);
+    assert(stbuf[5] == 100000000u - hfw_expected_back(vb_ns, tsc_hz, 0u));
+    /* Raw pending=0 with real frame 3 already shown. */
+    g_hfw_gfs.next[5] = 100000000u;
+    g_hfw_gfs.next[6] = 0x66u;
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 0u);
+    assert(stbuf[5] == 100000000u - hfw_expected_back(vb_ns, tsc_hz, 1u));
+    /* Do not underflow/wrap the TSC when it is smaller than the offset. */
+    g_hfw_gfs.next[5] = 1u;
+    g_hfw_gfs.next[6] = 0x66u;
+    assert(gfs_fn(5, stbuf) == 0);
+    assert(stbuf[5] == 1u);
+    /* Four raw pending flips = two game frames pending, and the pair view is
+     * not a blind divide-by-two. */
+    g_hfw_gfs.next[5] = 100000000u;
+    g_hfw_gfs.next[6] = (UINT64_C(4) << 32) | 0x77u;
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 2u);
+    assert(stbuf[5] == 100000000u - hfw_expected_back(vb_ns, tsc_hz, 0u));
+
+    /* Other VideoOut handle always gets raw status/result. */
+    g_hfw_gfs.next[5] = 100000000u;
+    g_hfw_gfs.next[6] = (UINT64_C(7) << 32) | 0xAAu;
+    assert(gfs_fn(6, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 7u && stbuf[5] == 100000000u);
+
+    /* Non-zero original return leaves status untouched. */
+    g_hfw_gfs.rc = -5;
+    memset(stbuf, 0xA5, sizeof(stbuf));
+    assert(gfs_fn(5, stbuf) == -5);
+    assert(stbuf[5] == 0xA5A5A5A5A5A5A5A5ull &&
+           stbuf[6] == 0xA5A5A5A5A5A5A5A5ull);
+    g_hfw_gfs.rc = 0;
+
+    /* Native-only states (warmup/skip/OOM/fallback/switch/off/paused/stopped/
+     * x3/menu/small-DCB) return the original answer: no pair change, no time shift. */
+    g_hfw_gfs.next[5] = 100000000u;
+    g_hfw_gfs.next[6] = (UINT64_C(7) << 32) | 0xBBu;
+
+    /* LSFG retire clears swap_fg_ready after the block is consumed while the
+     * generated+real pair is still pending: the latest submitted frame is still
+     * paired, so the pair view MUST remain active. */
+    __atomic_store_n(&pacer.swap_fg_ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.swap_fg_built_mode, (uint32_t)OPTI_FG_FSR3, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.fg_presenting_active, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.hfw10.paired_seq, 3u, __ATOMIC_RELEASE);
+    g_hfw_gfs.next[6] = (UINT64_C(2) << 32) | 0xB1u;
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 1u && (stbuf[6] & 0xFFFFFFFFull) == 0xB1ull);
+    assert(stbuf[5] == 100000000u - hfw_expected_back(vb_ns, tsc_hz, 1u));
+
+    /* A native-only latest frame (worker-side skip or a real-only slot after a
+     * paired frame) must return raw even while swap_fg_ready/fg_presenting_active
+     * are still set. */
+    __atomic_store_n(&pacer.swap_fg_ready, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.hfw10.paired_seq, 0u, __ATOMIC_RELEASE);
+    g_hfw_gfs.next[5] = 100000000u;
+    g_hfw_gfs.next[6] = (UINT64_C(7) << 32) | 0xBBu;
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 7u && stbuf[5] == 100000000u);
+    __atomic_store_n(&pacer.hfw10.paired_seq, 3u, __ATOMIC_RELEASE);
+
+    __atomic_store_n(&pacer.swap_fg_built_mode, (uint32_t)OPTI_FG_OFF, __ATOMIC_RELEASE);
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 7u && stbuf[5] == 100000000u);
+    __atomic_store_n(&pacer.swap_fg_built_mode, (uint32_t)OPTI_FG_FSR3, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.fg_presenting_active, 0u, __ATOMIC_RELEASE);
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 7u && stbuf[5] == 100000000u);
+    __atomic_store_n(&pacer.fg_presenting_active, 1u, __ATOMIC_RELEASE);
+
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X3, 0);
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 7u && stbuf[5] == 100000000u);
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 0);
+    __atomic_store_n(&pacer.fg_presenting_active, 1u, __ATOMIC_RELEASE);
+
+    pacer.cfg.hfw_base = 0u;
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 7u && stbuf[5] == 100000000u);
+    pacer.cfg.hfw_base = 1u;
+
+    opti_flip_pacer_set_enabled(&pacer, 0, (uint32_t)OPTI_FG_MULT_X2, 0);
+    __atomic_store_n(&pacer.fg_presenting_active, 1u, __ATOMIC_RELEASE);
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 7u && stbuf[5] == 100000000u);
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 0);
+    __atomic_store_n(&pacer.swap_fg_ready, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.swap_fg_built_mode, (uint32_t)OPTI_FG_FSR3, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.fg_presenting_active, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.hfw10.paired_seq, pacer.hfw10.subm, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.menu_bypass_active, 1u, __ATOMIC_RELEASE);
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 7u && stbuf[5] == 100000000u);
+    __atomic_store_n(&pacer.menu_bypass_active, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.small_dcb_standby, 1u, __ATOMIC_RELEASE);
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 7u && stbuf[5] == 100000000u);
+    __atomic_store_n(&pacer.small_dcb_standby, 0u, __ATOMIC_RELEASE);
+
+    opti_flip_pacer_pause(&pacer);
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 7u && stbuf[5] == 100000000u);
+    opti_flip_pacer_resume(&pacer);
+    __atomic_store_n(&pacer.swap_fg_ready, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.swap_fg_built_mode, (uint32_t)OPTI_FG_FSR3, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.fg_presenting_active, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.hfw10.paired_seq, pacer.hfw10.subm, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.lag_paused, 1, __ATOMIC_RELEASE);
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 7u && stbuf[5] == 100000000u);
+    __atomic_store_n(&pacer.lag_paused, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.gpu_fault_paused, 1, __ATOMIC_RELEASE);
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 7u && stbuf[5] == 100000000u);
+    __atomic_store_n(&pacer.gpu_fault_paused, 0, __ATOMIC_RELEASE);
+
+    /* Generator switch clears swap_fg blocks -> raw status until a new pair is live. */
+    __atomic_store_n(&pacer.swap_fg_ready, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.swap_fg_built_mode, (uint32_t)OPTI_FG_FSR3, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.fg_presenting_active, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.hfw10.paired_seq, pacer.hfw10.subm, __ATOMIC_RELEASE);
+    opti_flip_pacer_clear_swap_fg_blocks(&pacer);
+    assert(gfs_fn(5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 7u && stbuf[5] == 100000000u);
+
+    /* Hook restore on shutdown. */
+    opti_flip_pacer_shutdown(&pacer);
+    assert(mock_gfs_got == (uint64_t)(uintptr_t)mock_hfw_get_flip_status);
+    assert(pacer.hfw10.installed == 0u);
+    assert(mock_flip_got == (uint64_t)(uintptr_t)mock_hfw_flip_target);
+
+    /* Non-HFW title never installs the GetFlipStatus hook. */
+    memset(&g_hfw_gfs, 0, sizeof(g_hfw_gfs));
+    mock_gfs_got  = (uint64_t)(uintptr_t)mock_hfw_get_flip_status;
+    mock_flip_got = (uint64_t)(uintptr_t)mock_hfw_flip_target;
+    cfg.hfw_base = 0u;
+    cfg.flip_got_va = (uint64_t)(uintptr_t)&mock_flip_got;
+    cfg.hfw10_status_got_va = (uint64_t)(uintptr_t)&mock_gfs_got;
+    assert(opti_flip_pacer_init(&pacer, &cfg, &ops) == 0);
+    assert(pacer.hfw10.installed == 0u);
+    assert(mock_gfs_got == (uint64_t)(uintptr_t)mock_hfw_get_flip_status);
+    opti_flip_pacer_shutdown(&pacer);
+
+    /* Direct handler fallback through ops when no GOT VA is configured:
+     * raw untracked pending=1 stays 1. */
+    cfg.hfw_base = 1u;
+    cfg.flip_got_va = 0u;
+    cfg.orig_flip_va = 0u;
+    cfg.hfw10_status_got_va = 0u;
+    cfg.hfw10_clock_got_va = 0u;
+    assert(opti_flip_pacer_init(&pacer, &cfg, &ops) == 0);
+    pacer.reg_handle = 5;
+    pacer.last_handle = 5;
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 0);
+    __atomic_store_n(&pacer.swap_fg_ready, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.swap_fg_built_mode, (uint32_t)OPTI_FG_FSR3, __ATOMIC_RELEASE);
+    __atomic_store_n(&pacer.fg_presenting_active, 1u, __ATOMIC_RELEASE);
+    g_hfw_gfs.next[5] = 100000000u;
+    g_hfw_gfs.next[6] = (UINT64_C(1) << 32) | 0xCCu;
+    assert(opti_flip_pacer_on_get_flip_status(&pacer, 5, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 1u && (stbuf[6] & 0xFFFFFFFFull) == 0xCCu);
+    assert(stbuf[5] == 100000000u);
+    opti_flip_pacer_shutdown(&pacer);
+}
+
+static int32_t mock_agc_submit_dcb_fail(const OptiAgcSubmitDesc *desc) {
+    (void)desc;
+    return -1;
+}
+
+static void hfw_lsfg_publish_block_with_bufs(OptiFlipPacer *pacer, int32_t gen0, int32_t real,
+                                             const uint32_t *body, uint32_t body_words) {
+    uint32_t c;
+    uint32_t r;
+    assert(opti_flip_pacer_begin_lsfg_update(pacer) == 1);
+    for (c = 0u; c < pacer->swap_buf_count; ++c) {
+        for (r = 0u; r < OPTI_FLIP_SWAP_FG_ROTATIONS; ++r) {
+            assert(opti_flip_pacer_set_swap_fg_slot_real_ex(
+                       pacer, c, r, (int32_t)(c ^ 1u), gen0, -1, real, body, body_words,
+                       1u, 1u) == 1);
+        }
+    }
+    opti_flip_pacer_commit_swap_fg_update(pacer, pacer->swap_gen, (uint32_t)OPTI_FG_LSFG,
+                                          (uint32_t)OPTI_FG_MULT_X2, 0x7777u, NULL, NULL, 1u);
+    assert(pacer->swap_fg_ready == 1u && pacer->lsfg_ready_gen != 0u);
+}
+
+static OPTI_TEST_NOINLINE void test_hfw_lsfg_worker_retire_pair_and_skip(void) {
+    static OptiFlipPacer pacer;
+    static uint32_t      body[64];
+    OptiFlipPacerConfig  cfg;
+    OptiFlipPacerOps     ops;
+    OptiVideoOutBuffer   game_bufs[2];
+    uint8_t              attr80[OPTI_VIDEO_OUT_ATTR_BYTES];
+    uint64_t             sdr_fmt = UINT64_C(0x8000000022000000);
+    uint64_t             mock_flip_got;
+    uint64_t             mock_gfs_got;
+    uint64_t             mock_clk_got = UINT64_C(0x1234600);
+    volatile uint32_t    gpu_label = 0u;
+    OptiVoGetFlipStatusFn gfs_fn;
+    uint64_t             stbuf[16];
+    uint32_t             i;
+    const uint64_t       tsc_hz = UINT64_C(1596300119);
+    const uint64_t       vb_ns  = UINT64_C(16683333);
+
+    memset(&g_hfw_gfs, 0, sizeof(g_hfw_gfs));
+    memset(&g_vrr_env, 0, sizeof(g_vrr_env));
+    memset(&g_mock_sc, 0, sizeof(g_mock_sc));
+    staging_env_reset();
+    g_vrr_env.now_ns         = UINT64_C(50000000000);
+    g_vrr_env.cur_disp       = -1;
+    g_vrr_env.vblank_step_ns = vb_ns;
+    for (i = 0u; i < 64u; ++i) body[i] = OPTI_PM4_NOP1;
+    g_mock_vo_sub_label_ptr = &gpu_label;
+    g_mock_vo_sub_calls     = 0u;
+
+    mock_flip_got = (uint64_t)(uintptr_t)mock_vrr_submit_flip;
+    mock_gfs_got  = (uint64_t)(uintptr_t)mock_hfw_get_flip_status;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.orig_flip_va          = (uint64_t)(uintptr_t)mock_vrr_submit_flip;
+    cfg.flip_got_va           = (uint64_t)(uintptr_t)&mock_flip_got;
+    cfg.gpu_label_va          = (uint64_t)(uintptr_t)&gpu_label;
+    cfg.flip_is_agc_dcb       = 0u;
+    cfg.spawn_thread          = 0u;
+    cfg.mem_budget_bytes      = UINT64_C(256) << 20;
+    cfg.hfw_base              = 1u;
+    cfg.hfw10_status_got_va   = (uint64_t)(uintptr_t)&mock_gfs_got;
+    cfg.hfw10_clock_got_va    = (uint64_t)(uintptr_t)&mock_clk_got;
+    cfg.hfw10_image_lo        = 0u;
+    cfg.hfw10_image_hi        = 0u;
+    cfg.tsc_hz                = tsc_hz;
+
+    memset(&ops, 0, sizeof(ops));
+    ops.agc_release_mem       = mock_rtapp_release_mem;
+    ops.agc_cb_nop            = mock_vo_agc_cb_nop;
+    ops.agc_submit_dcb        = mock_agc_submit_dcb_ok;
+    ops.vo_submit_flip        = mock_vrr_submit_flip;
+    ops.vo_get_flip_status    = mock_hfw_get_flip_status;
+    ops.vo_wait_vblank        = mock_vrr_wait_vblank;
+    ops.vo_set_flip_rate      = mock_vrr_set_flip_rate;
+    ops.vo_register_buffers2  = mock_sc_reg_bufs2;
+    ops.vo_unregister_buffers = mock_sc_unreg_bufs;
+    ops.dmem_alloc            = staging_mock_alloc;
+    ops.dmem_free             = staging_mock_free;
+    ops.now_ns                = mock_vrr_now_ns;
+    ops.sleep_us              = mock_vrr_sleep_us;
+
+    assert(opti_flip_pacer_init(&pacer, &cfg, &ops) == 0);
+    assert(pacer.hook_installed == 1u && pacer.hfw10.installed == 1u);
+    assert(pacer.ops.vo_get_flip_status == mock_hfw_get_flip_status);
+    pacer.vblank_ns = vb_ns;
+    opti_flip_pacer_set_enabled(&pacer, 1, (uint32_t)OPTI_FG_MULT_X2, 0);
+
+    memset(game_bufs, 0, sizeof(game_bufs));
+    game_bufs[0].data = (void *)(uintptr_t)UINT64_C(0x740000000);
+    game_bufs[1].data = (void *)(uintptr_t)UINT64_C(0x742000000);
+    memset(attr80, 0, sizeof(attr80));
+    memcpy(attr80 + 0x20u, &sdr_fmt, sizeof(sdr_fmt));
+    assert(opti_flip_pacer_on_register_buffers2(&pacer, 9, 0, 0, game_bufs, 2,
+                                                attr80, 0, NULL) == 0);
+    assert(pacer.buffers_registered == 1u && pacer.gen_buf_count > 0u);
+
+    g_hfw_gfs.next[5] = 100000000u;
+    g_hfw_gfs.next[6] = 0u;
+    g_hfw_gfs.next[7] = 0u;
+
+    /* Warmup frame 1: native-only handoff (no LSFG block published yet). */
+    assert(opti_flip_pacer_on_vo_submit_flip(&pacer, 9, 0, 1, 100) == 0);
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+    assert(g_vrr_env.sub_count == 1u);
+    assert(pacer.vo_flips_submitted == 1u);
+    assert(pacer.hfw10.subm == 1u && pacer.hfw10.paired_seq == 0u);
+    g_vrr_env.sub_count = 0u;
+
+    /* Frame 2: publish LSFG block; hook claims it (worker submits block and
+     * retires the claim before VideoOut flips are submitted). */
+    hfw_lsfg_publish_block_with_bufs(&pacer, pacer.gen_bufs[0], pacer.gen_bufs[1],
+                                     body, 64u);
+    assert(opti_flip_pacer_on_vo_submit_flip(&pacer, 9, 1, 1, 101) == 0);
+    assert(pacer.ring[2u % OPTI_FLIP_RING_SIZE].vo_submit_fg == 1u);
+    assert(pacer.ring[2u % OPTI_FLIP_RING_SIZE].gen_count == 1u);
+    assert(pacer.swap_fg_ready == 1u && pacer.lsfg_claims == 1u);
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+    assert(pacer.swap_fg_ready == 0u && pacer.lsfg_claims == 0u);
+    assert(pacer.vo_flips_submitted == 3u);
+    assert(g_vrr_env.sub_count == 2u && g_vrr_env.sub_bufs[0] == pacer.gen_bufs[0] &&
+           g_vrr_env.sub_bufs[1] == pacer.gen_bufs[1]);
+    assert(pacer.hfw10.subm == 2u && pacer.hfw10.paired_seq == 2u);
+
+    /* GetFlipStatus BEFORE any next LSFG build: swap_fg_ready is 0 after
+     * retire but the submitted generated+real pair is still pending. */
+    gfs_fn = (OptiVoGetFlipStatusFn)(uintptr_t)mock_gfs_got;
+    g_hfw_gfs.next[5] = 100000000u;
+    g_hfw_gfs.next[6] = (UINT64_C(2) << 32) | 0xA1u;
+    g_hfw_gfs.next[7] = 1u;
+    assert(gfs_fn(9, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 1u && (stbuf[6] & 0xFFFFFFFFull) == 0xA1u);
+    assert(stbuf[5] == 100000000u - hfw_expected_back(vb_ns, tsc_hz, 0u));
+    /* Raw pending=1 with the generated flip shown completes the game frame. */
+    g_hfw_gfs.next[5] = 100000000u;
+    g_hfw_gfs.next[6] = (UINT64_C(1) << 32) | 0xA2u;
+    assert(gfs_fn(9, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 0u && (stbuf[6] & 0xFFFFFFFFull) == 0xA2u);
+    assert(stbuf[5] == 100000000u - hfw_expected_back(vb_ns, tsc_hz, 0u));
+
+    /* Frame 3: a paired slot whose LSFG block submit fails falls back to a
+     * single native frame. It must not be treated as a pair (raw pending/time)
+     * even though fg_presenting_active/swap_fg_built_mode remain live. */
+    g_hfw_gfs.next[6] = 0u;
+    g_hfw_gfs.next[7] = 1u;
+    hfw_lsfg_publish_block_with_bufs(&pacer, pacer.gen_bufs[2], pacer.gen_bufs[3],
+                                     body, 64u);
+    assert(opti_flip_pacer_on_vo_submit_flip(&pacer, 9, 0, 1, 102) == 0);
+    assert(pacer.ring[3u % OPTI_FLIP_RING_SIZE].vo_submit_fg == 1u);
+    assert(pacer.ring[3u % OPTI_FLIP_RING_SIZE].gen_count == 1u);
+    pacer.ops.agc_submit_dcb = mock_agc_submit_dcb_fail;
+    assert(opti_flip_pacer_step_worker(&pacer) == 1);
+    assert(pacer.swap_fg_ready == 0u && pacer.lsfg_claims == 0u);
+    assert(pacer.vo_flips_submitted == 4u);
+    assert(pacer.hfw10.subm == 3u && pacer.hfw10.paired_seq == 2u);
+    assert(__atomic_load_n(&pacer.fg_presenting_active, __ATOMIC_ACQUIRE) == 1u);
+    g_hfw_gfs.next[5] = 100000000u;
+    g_hfw_gfs.next[6] = (UINT64_C(1) << 32) | 0xE1u;
+    assert(gfs_fn(9, stbuf) == 0);
+    assert((stbuf[6] >> 32) == 1u && (stbuf[6] & 0xFFFFFFFFull) == 0xE1u);
+    assert(stbuf[5] == 100000000u);
+
+    opti_flip_pacer_shutdown(&pacer);
+    assert(mock_gfs_got == (uint64_t)(uintptr_t)mock_hfw_get_flip_status);
+    assert(mock_flip_got == (uint64_t)(uintptr_t)mock_vrr_submit_flip);
+    assert(g_stg_env.live_count == 0u);
+    g_mock_vo_sub_label_ptr = NULL;
+}
+
 int main(void) {
     assert(strstr(opti_low_dmem_reason(OPTI_BOOT_FLAG_DIET_BLOCKED_NODIET, OPTI_MEM_DIET_ON), ".nodiet"));
     {
@@ -6362,6 +7478,8 @@ int main(void) {
     test_stage5_triple_buffer_and_x3_swapchain_fg();
     test_stage6_5000_frame_pacing_and_gpu_timestamps();
     test_universal_120hz_and_set_flip_rate_crash_guard();
+    test_hfw_get_flip_status_pair_view();
+    test_hfw_lsfg_worker_retire_pair_and_skip();
     test_loading_screen_warmup_gate();
     test_stage14_x3_vblank_cap_4buf_pingpong_fallback_and_ext_fg();
     test_module_compile_heap_and_worker_stack();
@@ -6389,6 +7507,11 @@ int main(void) {
     test_small_dcb_render_thread_ib1_append(11);
     test_small_dcb_render_thread_ib1_append(12);
     test_small_dcb_render_thread_ib1_append(13);
+    test_lsfg4_staging_alignment_type_and_lifecycle();
+    test_crimson_first_registration_and_hdr_reregistration();
+    test_pbz_base_lsfg_x2_stage_and_append(0);
+    test_pbz_base_lsfg_x2_stage_and_append(1);
+    test_pbz_lsfg_x2_scope_capacity_and_fail_closed();
     test_adaptive_fg();
     test_fp16_64bpp_swapchain_fail_closed_and_recovery();
     test_rt_append_cancel_gen_change_and_single_thread_alloc();

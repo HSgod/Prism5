@@ -23,6 +23,7 @@
 #endif
 
 #include "loader_internal.h"
+#include "gpu/gy06_capture.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -2232,6 +2233,92 @@ size_t opti_inject_emit_early_reg_hook(uint8_t *buf, size_t cap, uint64_t data_v
     return b.overflow ? 0u : b.len;
 }
 
+/* GY06 append-only native registration journal (Douglas Fernandes da Silva).
+ * Preserve the original System V eight-argument call; r12 is callee saved,
+ * native EAX returned. Never spin/serialize the game. An overlapping or
+ * overflowing call is forwarded and the journal is rejected by the module. */
+size_t opti_inject_emit_gy06_reg_hook(uint8_t *buf, size_t cap, uint64_t data_va) {
+    OptiAsmBuf b = {0};
+    size_t j_over, j_no_overlap, j_not_candidate[5], j_loop, loop, native, overflow;
+    if (!buf || cap < OPTI_GY06_STUB_CAP || !data_va) return 0;
+    b.p = buf; b.cap = cap;
+    ab_u8(&b, 0x41); ab_u8(&b, 0x54); /* push r12; stack aligned */
+    ab_u8(&b, 0x49); ab_u8(&b, 0xbb); ab_u64(&b, data_va); /* r11=journal */
+    ab_u8(&b, 0xb8); ab_u32(&b, 1); /* eax=1 */
+    /* lock xadd [r11+20],eax: prior number of inflight calls */
+    ab_u8(&b, 0xf0); ab_u8(&b, 0x41); ab_u8(&b, 0x0f); ab_u8(&b, 0xc1); ab_u8(&b, 0x43); ab_u8(&b, 0x14);
+    ab_u8(&b, 0x85); ab_u8(&b, 0xc0);
+    ab_u8(&b, 0x74); j_no_overlap = b.len; ab_u8(&b, 0);
+    /* lock or flags, concurrent */
+    ab_u8(&b, 0xf0); ab_u8(&b, 0x41); ab_u8(&b, 0x83); ab_u8(&b, 0x4b); ab_u8(&b, 0x10); ab_u8(&b, 1);
+    ab_patch_rel8(&b, j_no_overlap, b.len);
+    ab_u8(&b, 0xb8); ab_u32(&b, 1);
+    ab_u8(&b, 0xf0); ab_u8(&b, 0x41); ab_u8(&b, 0x0f); ab_u8(&b, 0xc1); ab_u8(&b, 0x43); ab_u8(&b, 0x0c);
+    ab_u8(&b, 0x83); ab_u8(&b, 0xf8); ab_u8(&b, OPTI_GY06_JOURNAL_MAX);
+    ab_u8(&b, 0x0f); ab_u8(&b, 0x83); j_over = b.len; ab_u32(&b, 0); /* jae overflow */
+    /* r12=&entries[eax] */
+    ab_u8(&b, 0x48); ab_u8(&b, 0x69); ab_u8(&b, 0xc0); ab_u32(&b, sizeof(OptiGy06Entry));
+    ab_u8(&b, 0x4d); ab_u8(&b, 0x8d); ab_u8(&b, 0x64); ab_u8(&b, 0x03); ab_u8(&b, 0x20);
+    /* handle, set, start, count, category; leave all argument registers intact */
+    {
+        const uint8_t fields[] = {0x41,0x89,0x7c,0x24,0x08, 0x41,0x89,0x74,0x24,0x0c,
+            0x41,0x89,0x54,0x24,0x10, 0x45,0x89,0x44,0x24,0x14,
+            0x8b,0x44,0x24,0x10, 0x41,0x89,0x44,0x24,0x18};
+        size_t fi;
+        for (fi = 0; fi < sizeof(fields); fi++) ab_u8(&b, fields[fi]);
+    }
+    /* Full pair snapshot ONLY for [2,4), 0..15, nonnull descriptors. */
+    ab_u8(&b, 0x83); ab_u8(&b, 0xfa); ab_u8(&b, 2);
+    ab_u8(&b, 0x0f); ab_u8(&b, 0x85); j_not_candidate[0] = b.len; ab_u32(&b, 0);
+    ab_u8(&b, 0x41); ab_u8(&b, 0x83); ab_u8(&b, 0xf8); ab_u8(&b, 2);
+    ab_u8(&b, 0x0f); ab_u8(&b, 0x85); j_not_candidate[1] = b.len; ab_u32(&b, 0);
+    ab_u8(&b, 0x83); ab_u8(&b, 0xfe); ab_u8(&b, 15);
+    ab_u8(&b, 0x0f); ab_u8(&b, 0x87); j_not_candidate[2] = b.len; ab_u32(&b, 0);
+    ab_u8(&b, 0x48); ab_u8(&b, 0x85); ab_u8(&b, 0xc9);
+    ab_u8(&b, 0x0f); ab_u8(&b, 0x84); j_not_candidate[3] = b.len; ab_u32(&b, 0);
+    ab_u8(&b, 0x4d); ab_u8(&b, 0x85); ab_u8(&b, 0xc9);
+    ab_u8(&b, 0x0f); ab_u8(&b, 0x84); j_not_candidate[4] = b.len; ab_u32(&b, 0);
+    /* buf0.data, buf1.data, buf0.metadata/reserved */
+    {
+        const uint8_t src_offs[] = {0,32,8,16,24};
+        const uint8_t dst_offs[] = {32,40,48,56,64};
+        size_t fi;
+        for (fi = 0; fi < 5; fi++) {
+            ab_u8(&b, 0x48); ab_u8(&b, 0x8b); ab_u8(&b, 0x41); ab_u8(&b, src_offs[fi]);
+            ab_u8(&b, 0x49); ab_u8(&b, 0x89); ab_u8(&b, 0x44); ab_u8(&b, 0x24); ab_u8(&b, dst_offs[fi]);
+        }
+    }
+    ab_u8(&b, 0x31); ab_u8(&b, 0xc0); /* xor eax,eax */
+    loop = b.len;
+    ab_u8(&b, 0x4d); ab_u8(&b, 0x8b); ab_u8(&b, 0x14); ab_u8(&b, 0xc1); /* r10=[r9+rax*8] */
+    ab_u8(&b, 0x4d); ab_u8(&b, 0x89); ab_u8(&b, 0x54); ab_u8(&b, 0xc4); ab_u8(&b, 0x48);
+    ab_u8(&b, 0xff); ab_u8(&b, 0xc0);
+    ab_u8(&b, 0x83); ab_u8(&b, 0xf8); ab_u8(&b, 10);
+    ab_u8(&b, 0x7c); j_loop = b.len; ab_u8(&b, 0); ab_patch_rel8(&b, j_loop, loop);
+    ab_u8(&b, 0x41); ab_u8(&b, 0xc7); ab_u8(&b, 0x44); ab_u8(&b, 0x24); ab_u8(&b, 0x1c); ab_u32(&b, 1);
+    native = b.len;
+    {
+        size_t fi;
+        for (fi = 0; fi < 5; fi++) ab_patch_rel32(&b, j_not_candidate[fi], native);
+    }
+    /* copy stack args, call original, preserve actual return code in eax. */
+    ab_u8(&b, 0xff); ab_u8(&b, 0x74); ab_u8(&b, 0x24); ab_u8(&b, 0x18);
+    ab_u8(&b, 0xff); ab_u8(&b, 0x74); ab_u8(&b, 0x24); ab_u8(&b, 0x18);
+    ab_u8(&b, 0x41); ab_u8(&b, 0xff); ab_u8(&b, 0x13); /* call [r11] */
+    ab_u8(&b, 0x48); ab_u8(&b, 0x83); ab_u8(&b, 0xc4); ab_u8(&b, 0x10);
+    ab_u8(&b, 0x41); ab_u8(&b, 0x89); ab_u8(&b, 0x44); ab_u8(&b, 0x24); ab_u8(&b, 4);
+    ab_u8(&b, 0x0f); ab_u8(&b, 0xae); ab_u8(&b, 0xf8); /* sfence publish */
+    ab_u8(&b, 0x41); ab_u8(&b, 0xc7); ab_u8(&b, 0x04); ab_u8(&b, 0x24); ab_u32(&b, 1);
+    ab_u8(&b, 0x49); ab_u8(&b, 0xbb); ab_u64(&b, data_va);
+    ab_u8(&b, 0xf0); ab_u8(&b, 0x41); ab_u8(&b, 0xff); ab_u8(&b, 0x4b); ab_u8(&b, 0x14);
+    ab_u8(&b, 0x41); ab_u8(&b, 0x5c); ab_u8(&b, 0xc3);
+    overflow = b.len; ab_patch_rel32(&b, j_over, overflow);
+    ab_u8(&b, 0xf0); ab_u8(&b, 0x41); ab_u8(&b, 0x83); ab_u8(&b, 0x4b); ab_u8(&b, 0x10); ab_u8(&b, 2);
+    ab_u8(&b, 0xf0); ab_u8(&b, 0x41); ab_u8(&b, 0xff); ab_u8(&b, 0x4b); ab_u8(&b, 0x14);
+    ab_u8(&b, 0x41); ab_u8(&b, 0x5c); ab_u8(&b, 0x41); ab_u8(&b, 0xff); ab_u8(&b, 0x23); /* tail jump */
+    return b.overflow || b.len > OPTI_GY06_STUB_CAP ? 0u : b.len;
+}
+
 _Static_assert(sizeof(OptiDmemDietData) == 112u, "OptiDmemDietData must fit 112 B slot");
 _Static_assert(offsetof(OptiDmemDietData, fn_get_size) == 0x00u, "fn_get_size offset");
 _Static_assert(offsetof(OptiDmemDietData, fn_avail) == 0x08u, "fn_avail offset");
@@ -3930,8 +4017,8 @@ int opti_title_has_early_diet_nodiet(const char *data_dir, const char *title_id)
         }
     }
     (void)fclose(f);
-    /* Legacy unversioned .nodiet files from older builds (e.g. pre-floor-fix) expire
-     * automatically so fixed releases do not trap titles in a permanent 0 MiB standby loop. */
+    /* Legacy unversioned .nodiet files from older builds (e.g. pre-floor-fix)
+     * expire automatically; existing v2+ markers always remain authoritative. */
     return (policy_ver >= OPTI_EARLY_DIET_POLICY_VER) ? 1 : 0;
 }
 
@@ -4160,7 +4247,7 @@ int opti_early_diet_teardown_is_boot_crash(int                         injected,
     int early_exit;
 
     if (!injected && loader_spawned == 0u) {
-        return 1; /* Died before reaching first flip/submit trigger */
+        return 1; /* Died before reaching first flip/submit trigger; delayed teardown still protects */
     }
     if (saw_frames) {
         return 0;
@@ -4193,12 +4280,13 @@ int opti_early_diet_teardown_is_boot_crash(int                         injected,
     }
 
     early_exit = (attach_done_ms == 0u ||
-                  (now_ms >= attach_done_ms && (now_ms - attach_done_ms) <= 20000u))
+                  (now_ms >= attach_done_ms &&
+                   (now_ms - attach_done_ms) <= OPTI_EARLY_DIET_BOOT_WATCH_MS))
                      ? 1
                      : 0;
     if (injected && !early_exit && attach_done_ms > 0u &&
         (game_heartbeat_ms == 0u || game_heartbeat_ms < attach_done_ms ||
-         (game_heartbeat_ms - attach_done_ms) <= 20000u)) {
+         (game_heartbeat_ms - attach_done_ms) <= OPTI_EARLY_DIET_BOOT_WATCH_MS)) {
         early_exit = 1; /* Game froze on CE-108255-1 within 20 s */
     }
     return (zero_frames && early_exit) ? 1 : 0;
@@ -5425,10 +5513,11 @@ uint8_t opti_injector_poll_force120(OptiInjectSession *sess) {
     return sess->force120_status;
 }
 
-int opti_injector_install_early_reg(OptiInjectSession      *sess,
-                                    int32_t                 pid,
-                                    const OptiPs5EbootInfo *eboot,
-                                    const OptiProfile      *profile) {
+static int install_early_reg_mode(OptiInjectSession      *sess,
+                                  int32_t                 pid,
+                                  const OptiPs5EbootInfo *eboot,
+                                  const OptiProfile      *profile,
+                                  int                     mode) {
     if (!sess || pid <= 0 || !eboot) {
         return -1;
     }
@@ -5437,8 +5526,10 @@ int opti_injector_install_early_reg(OptiInjectSession      *sess,
     }
 #ifdef __PROSPERO__
     {
-        OptiEarlySwapData data;
-        uint8_t           stub[256];
+        union { OptiEarlySwapData old; OptiGy06Journal journal; } data;
+        uint8_t           stub[OPTI_GY06_STUB_CAP];
+        const size_t      data_len = mode == 3 ? sizeof(data.journal) : sizeof(data.old);
+        const size_t      stub_cap = mode == 3 ? OPTI_GY06_STUB_CAP : 256u;
         size_t            stub_len;
         uint64_t          stub_va;
         uint64_t          data_va;
@@ -5461,6 +5552,14 @@ int opti_injector_install_early_reg(OptiInjectSession      *sess,
          * (stays completely clear of force120 at [cave_end - 768 .. cave_end) and slots[0..2]). */
         stub_va = (eboot->cave_va + (uint64_t)eboot->cave_len - 1280u) & ~UINT64_C(63);
         data_va = stub_va + 256u;
+        if (mode == 3) {
+            if (eboot->cave_len < 0x1400u || sess->dmem_diet_hooked || sess->dmem_diet_data_va) {
+                opti_core_logf((uint8_t)OPTI_LOG_WARN, "inject", "GY06 journal skipped: cave/diet conflict");
+                return -1;
+            }
+            stub_va = (eboot->cave_va + (uint64_t)eboot->cave_len - OPTI_GY06_CAVE_TAIL) & ~UINT64_C(63);
+            data_va = stub_va + OPTI_GY06_STUB_CAP;
+        }
 
         /* Pre-select candidate GOT slot (profile byte-verified PLT -> dynsec) so the rtld wait
          * completes in 0 ms when already bound and never patches pre-rtld read-only PT_SCE_RELRO. */
@@ -5642,8 +5741,14 @@ int opti_injector_install_early_reg(OptiInjectSession      *sess,
         }
 
         memset(&data, 0, sizeof(data));
-        data.orig_fn = orig_reg_va;
-        stub_len     = opti_inject_emit_early_reg_hook(stub, sizeof(stub), data_va);
+        if (mode == 3) {
+            data.journal.orig_fn = orig_reg_va;
+            data.journal.magic   = OPTI_GY06_JOURNAL_MAGIC;
+            stub_len = opti_inject_emit_gy06_reg_hook(stub, stub_cap, data_va);
+        } else {
+            data.old.orig_fn = orig_reg_va;
+            stub_len = opti_inject_emit_early_reg_hook(stub, stub_cap, data_va);
+        }
         if (stub_len == 0u) {
             opti_core_logf((uint8_t)OPTI_LOG_WARN, "inject",
                            "early RegisterBuffers2 capture failed (stub emit failed)");
@@ -5658,10 +5763,10 @@ int opti_injector_install_early_reg(OptiInjectSession      *sess,
             const char *eslot = NULL;
             uint64_t    eva   = 0u;
             size_t      elen  = 0u;
-            if (opti_proc_mem_write(pid, data_va, &data, sizeof(data)) != 0) {
+            if (opti_proc_mem_write(pid, data_va, &data, data_len) != 0) {
                 eslot = "data";
                 eva   = data_va;
-                elen  = sizeof(data);
+                elen  = data_len;
             } else if (opti_proc_mem_write(pid, stub_va, stub, stub_len) != 0) {
                 eslot = "stub";
                 eva   = stub_va;
@@ -5690,6 +5795,11 @@ int opti_injector_install_early_reg(OptiInjectSession      *sess,
         sess->early_reg_orig_va = orig_reg_va;
         sess->early_reg_stub_va = stub_va;
         sess->early_reg_data_va = data_va;
+        if (mode == 3) {
+            opti_core_logf((uint8_t)OPTI_LOG_INFO, "inject",
+                           "GY06 Reg2 journal armed capacity=%u stub=%zu data=%zu",
+                           (unsigned)OPTI_GY06_JOURNAL_MAX, stub_len, data_len);
+        }
         opti_core_logf((uint8_t)OPTI_LOG_INFO, "inject",
                        "early RegisterBuffers2 capture armed at %#llx -> %#llx (orig=%#llx, lazy=%u)",
                        (unsigned long long)reg_got_va,
@@ -5703,8 +5813,23 @@ int opti_injector_install_early_reg(OptiInjectSession      *sess,
     (void)pid;
     (void)eboot;
     (void)profile;
+    (void)mode;
     return -1;
 #endif
+}
+
+int opti_injector_install_early_reg(OptiInjectSession      *sess,
+                                    int32_t                 pid,
+                                    const OptiPs5EbootInfo *eboot,
+                                    const OptiProfile      *profile) {
+    return install_early_reg_mode(sess, pid, eboot, profile, 0);
+}
+
+int opti_injector_install_gy06_reg(OptiInjectSession      *sess,
+                                   int32_t                 pid,
+                                   const OptiPs5EbootInfo *eboot,
+                                   const OptiProfile      *profile) {
+    return install_early_reg_mode(sess, pid, eboot, profile, 3);
 }
 
 int opti_injector_attach(OptiInjectSession         *sess,

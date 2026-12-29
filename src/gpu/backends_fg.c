@@ -432,6 +432,7 @@ typedef struct OptiFgState {
     uint8_t           real_vk_ready;
     uint8_t           of_ready;            /* 1 = 5-level bidirectional standalone OF pyramid ready */
     uint8_t           gta_vi_fg;
+    uint8_t           keep_src_dcc;        /* GY only: preserve source T# words 6/7 for LSFG */
     uint8_t           fsr3_interp_ready;   /* 1 = opti_fg_fsr3_interp bidirectional shader ready */
     uint8_t           blit_ready;
     uint8_t           gen_out_ready;       /* 1 = lazy gen_out_img + motion/blit sets allocated */
@@ -1171,7 +1172,8 @@ static int fg_lsfg_desc_to_image(const OptiGfx10Desc *d,
                                  uint32_t             w,
                                  uint32_t             h,
                                  uint8_t              swap_hdr,
-                                 struct ng_image     *out) {
+                                 struct ng_image     *out,
+                                 uint8_t              keep_dcc) {
     uint64_t addr;
     if (!d || !out || !d->valid || w != OPTI_LSFG4_FRAME_W || h != OPTI_LSFG4_FRAME_H) {
         return -1;
@@ -1193,6 +1195,10 @@ static int fg_lsfg_desc_to_image(const OptiGfx10Desc *d,
         return -1;
     }
     out->address = addr;
+    /* Keep DCC so compressed game frames are decoded on read. Owned scanout
+     * descriptors carry zero here, so LSFG output stays uncompressed. */
+    out->dcc6 = keep_dcc ? d->words[6] : 0u;
+    out->dcc7 = keep_dcc ? d->words[7] : 0u;
     return 0;
 }
 
@@ -1229,15 +1235,15 @@ static uint32_t fg_lsfg_prepare_swapchain_block(OptiFgState           *st,
     if (!opti_lsfg4_ready(st->lsfg)) {
         return 0u;
     }
-    if (fg_lsfg_desc_to_image(prev_swap_desc, swap_w, swap_h, swap_hdr, &older) != 0 ||
-        fg_lsfg_desc_to_image(cur_swap_desc, swap_w, swap_h, swap_hdr, &newer) != 0 ||
-        fg_lsfg_desc_to_image(out_scanout_desc0, swap_w, swap_h, swap_hdr, &added[0]) != 0) {
+    if (fg_lsfg_desc_to_image(prev_swap_desc, swap_w, swap_h, swap_hdr, &older, st->keep_src_dcc) != 0 ||
+        fg_lsfg_desc_to_image(cur_swap_desc, swap_w, swap_h, swap_hdr, &newer, st->keep_src_dcc) != 0 ||
+        fg_lsfg_desc_to_image(out_scanout_desc0, swap_w, swap_h, swap_hdr, &added[0], st->keep_src_dcc) != 0) {
         return 0u;
     }
     mult = (cfg && cfg->fg_multiplier >= (uint32_t)OPTI_FG_MULT_X3) ? 3u : 2u;
     count = (mult >= 3u) ? 2u : 1u;
     if (count == 2u) {
-        if (fg_lsfg_desc_to_image(out_scanout_desc1, swap_w, swap_h, swap_hdr, &added[1]) != 0) {
+        if (fg_lsfg_desc_to_image(out_scanout_desc1, swap_w, swap_h, swap_hdr, &added[1], st->keep_src_dcc) != 0) {
             return 0u;
         }
     } else {
@@ -1764,6 +1770,7 @@ static int fg_common_init(void **state_out, const OptiBackendInitParams *p, uint
     }
     st->mode       = mode;
     st->gta_vi_fg = p->gta_vi_fg;
+    st->keep_src_dcc = p->keep_src_dcc;
     st->width      = p->output_width  > 0u ? p->output_width  : 2560u;
     st->height     = p->output_height > 0u ? p->output_height : 1440u;
     st->vram_bytes = vram;
@@ -2006,6 +2013,29 @@ void opti_gpu_fg_lsfg_test_stats(const void *fg_state,
         return;
     }
     opti_lsfg4_run_stats(st->lsfg, steps, restarts);
+}
+
+int opti_gpu_fg_test_keep_src_dcc(const void *fg_state) {
+    const OptiFgState *st = (const OptiFgState *)fg_state;
+    return (st && st->keep_src_dcc) ? 1 : 0;
+}
+
+int opti_gpu_fg_test_lsfg_desc_image(const OptiGfx10Desc *d,
+                                     uint32_t w, uint32_t h, uint8_t swap_hdr,
+                                     uint8_t keep_dcc, uint32_t out_words[8],
+                                     uint64_t *address_out) {
+    struct ng_image img;
+    if (!out_words) {
+        return -1;
+    }
+    if (fg_lsfg_desc_to_image(d, w, h, swap_hdr, &img, keep_dcc) != 0) {
+        return -1;
+    }
+    ng_desc_storage_image(out_words, &img);
+    if (address_out) {
+        *address_out = img.address;
+    }
+    return 0;
 }
 #endif
 

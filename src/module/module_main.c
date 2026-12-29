@@ -30,6 +30,7 @@
 #include "core/core_internal.h"
 #include "gpu/flip_pacer.h"
 #include "gpu/gpu_internal.h"
+#include "gpu/gy_scope.h"
 #include "gpu/vk_context.h"
 
 #ifdef __PROSPERO__
@@ -80,6 +81,10 @@ typedef struct OptiModuleRuntime {
     uint64_t             probe_capture_base_samples;
     uint32_t             adapter_retry_count;
     uint32_t             idle_ticks_after_build;
+    uint32_t             gy24_armed_gen;
+    uint32_t             gy12_logged_gen;
+    uint32_t             gy12_blocked_gen;
+    uint8_t              gy26_drop_logs;
     uint8_t              critical_low_dmem;
     uint32_t             standby_free_mib;
     uint8_t              idle_flip_diag_logged;
@@ -117,6 +122,70 @@ static int module_vk_available(const OptiModuleRuntime *m) {
     (void)m;
     return 1;
 #endif
+}
+
+/* Exact Ghost of Yotei Base/02.002.000 scope (never a prefix or other version). */
+static int module_gy_scope(const OptiModuleRuntime *m) {
+    const char *ver;
+    if (!m) {
+        return 0;
+    }
+    ver = m->boot_copy.param_version[0] != '\0'
+              ? m->boot_copy.param_version
+              : m->boot_copy.game_version;
+    return opti_gy_exact_scope(m->boot_copy.title_id, ver, m->boot_copy.console_model);
+}
+
+static int module_gy12_active(const OptiModuleRuntime *m) {
+    return module_gy_scope(m) &&
+           (m->boot_copy.flags & (uint32_t)OPTI_BOOT_FLAG_GY12_ACTIVE) != 0u;
+}
+
+/* Filter only the in-process effective config. No global or disk settings
+ * are changed. Exact Yotei source validation gates FSR3/LSFG; variant 2 is
+ * armed once per Apply generation. */
+static void module_gy_apply_config(OptiModuleRuntime *m, OptiConfig *cfg) {
+    if (!m || !cfg || !module_gy_scope(m)) {
+        return;
+    }
+    if ((cfg->fg_mode == (uint32_t)OPTI_FG_FSR3 ||
+         cfg->fg_mode == (uint32_t)OPTI_FG_LSFG) &&
+        module_gy12_active(m) && m->flip_pacer_init &&
+        m->gy24_armed_gen != cfg->generation &&
+        !opti_flip_pacer_gy12_source_ready(&m->flip_pacer, cfg->fg_mode)) {
+        int v;
+        m->gy24_armed_gen = cfg->generation;
+        v = opti_flip_pacer_gy23_next(&m->flip_pacer);
+        opti_core_logf(v ? OPTI_LOG_INFO : OPTI_LOG_WARN, "GY24",
+                       "auto-arm gen=%u mode=%s variant=%d (0: enter 3D and Apply again)",
+                       (unsigned)cfg->generation, opti_fg_mode_name(cfg->fg_mode), v);
+    }
+    if (cfg->fg_mode != (uint32_t)OPTI_FG_OFF) {
+        int allow = module_gy12_active(m) && m->flip_pacer_init &&
+                    opti_flip_pacer_gy12_source_ready(&m->flip_pacer, cfg->fg_mode) &&
+                    (!m->gy12_blocked_gen || m->gy12_blocked_gen != cfg->generation);
+        if (!allow) {
+            m->gy12_blocked_gen = cfg->generation;
+        }
+        if (m->gy12_logged_gen != cfg->generation) {
+            m->gy12_logged_gen = cfg->generation;
+            opti_core_logf(allow ? OPTI_LOG_INFO : OPTI_LOG_WARN, "GY12",
+                           "requested=%s source_ready=%d (compressed: exact T# pair required for FSR, LSFG variant 2 only)",
+                           opti_fg_mode_name(cfg->fg_mode), allow);
+        }
+        if (!allow) {
+            cfg->fg_mode = (uint32_t)OPTI_FG_OFF;
+        }
+    }
+    cfg->fg_multiplier          = 2u;
+    cfg->upscaler               = (uint32_t)OPTI_UPSCALER_OFF;
+    cfg->force_120hz            = 0u;
+    cfg->drs_override_enabled   = 0u;
+    cfg->adaptive_fg            = 0u;
+    cfg->rcas_enabled           = 0u;
+    cfg->color_grade_enabled    = 0u;
+    cfg->skip_original_upscaler = 0u;
+    cfg->split_compare_pct      = 0u;
 }
 
 /* In-process Direct Memory wrappers using pre-resolved target-PID kernel entrypoints */
@@ -702,6 +771,7 @@ static int module_tick_internal(OptiModuleRuntime *m, int fast_only) {
 
         if (opti_ipc_read_config(m->shm, &latest_cfg) == 0) {
             opti_apply_local_compat(m->boot_copy.flags, &latest_cfg);
+            module_gy_apply_config(m, &latest_cfg);
             const int gen_changed = (latest_cfg.generation != m->cfg.generation);
             if (gen_changed || memcmp(&latest_cfg, &m->cfg, sizeof(m->cfg)) != 0) {
                 m->cfg = latest_cfg;
@@ -954,7 +1024,11 @@ static int module_tick_internal(OptiModuleRuntime *m, int fast_only) {
                 tick_cfg.upscaler = (uint32_t)OPTI_UPSCALER_OFF;
                 tick_cfg.fg_mode  = (uint32_t)OPTI_FG_OFF;
                 (void)opti_gpu_worker_tick(&m->gpu, &tick_cfg, &m->dmem);
-                if (m->critical_low_dmem) {
+                if (module_gy_scope(m) && !module_gy12_active(m)) {
+                    snprintf(m->gpu.last_degradation_reason,
+                             sizeof(m->gpu.last_degradation_reason),
+                             "Yotei: memory cut not active; Vulkan/pacer skipped");
+                } else if (m->critical_low_dmem) {
                     snprintf(m->gpu.last_degradation_reason,
                              sizeof(m->gpu.last_degradation_reason),
                              "Safe standby: %u MiB free DMEM at startup (<= 96 MiB) - %s",
@@ -1206,6 +1280,14 @@ static int module_tick_internal(OptiModuleRuntime *m, int fast_only) {
                     (void)opti_flip_pacer_ensure_buffers(&m->flip_pacer);
                 } else if (!want_fg_cfg &&
                            __atomic_load_n(&m->flip_pacer.buffers_registered, __ATOMIC_ACQUIRE)) {
+                    if (module_gy12_active(m) && m->gy26_drop_logs < 8u) {
+                        ++m->gy26_drop_logs;
+                        opti_core_logf(OPTI_LOG_WARN, "module",
+                            "GY26 drop scanout: vk=%d gpu_fg=%u cfg_fg=%u rest=%d oom=%u gen=%u",
+                            (int)vk_ok, (unsigned)m->gpu.fg_mode, (unsigned)m->cfg.fg_mode,
+                            (int)m->rest_paused, (unsigned)m->gpu.fg_oom_disabled,
+                            (unsigned)m->cfg.generation);
+                    }
                     opti_gpu_pipeline_suspend_scanout(&m->gpu, 0);
                 }
             }
@@ -1338,6 +1420,7 @@ static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
     opti_config_init_defaults(&m->cfg);
     (void)opti_ipc_read_config(m->shm, &m->cfg);
     opti_apply_local_compat(m->boot_copy.flags, &m->cfg);
+    module_gy_apply_config(m, &m->cfg);
     m->compat_start_ms = opti_core_now_ms();
 
     if (m->boot_copy.data_dir[0] != '\0' &&
@@ -1408,8 +1491,9 @@ static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
          * Critical low-DMEM boot guard (<= 96 MiB free, where no upscaler or FG can activate):
          * skip Vulkan init, sync_page, and GOT hooks so tight titles (e.g. Avatar 70 MiB,
          * BG3 41 MiB, Horizon 27 MiB) never OOM-stall or crash! */
-        if (spawn_thread && m->dmem.free_probe_ok &&
-            m->dmem.total_free_bytes <= (UINT64_C(96) << 20)) {
+        if ((module_gy_scope(m) && !module_gy12_active(m)) ||
+            (spawn_thread && m->dmem.free_probe_ok &&
+            m->dmem.total_free_bytes <= (UINT64_C(96) << 20))) {
 #ifdef __PROSPERO__
             if (sceKernelMunmap &&
                 opti_vk_win_rsv_is_valid(m->boot_copy.vk_win_rsv_va, m->boot_copy.vk_win_rsv_bytes)) {
@@ -1419,14 +1503,20 @@ static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
 #endif
             m->boot_copy.vk_win_rsv_va    = 0u;
             m->boot_copy.vk_win_rsv_bytes = 0u;
-            m->critical_low_dmem = 1u;
+            m->critical_low_dmem = (uint8_t)(spawn_thread && m->dmem.free_probe_ok &&
+                m->dmem.total_free_bytes <= (UINT64_C(96) << 20) ? 1u : 0u);
             m->standby_free_mib = (uint32_t)(m->dmem.total_free_bytes >> 20);
-            opti_core_logf((uint8_t)OPTI_LOG_WARN, "module",
-                           "critical low DMEM (%u MiB <= 96 MiB) for %s (pid %d); skipping Vulkan init to protect game stability (%s)",
-                           (unsigned)(m->dmem.total_free_bytes >> 20),
-                           m->boot_copy.title_id,
-                           (int)m->boot_copy.target_pid,
-                           opti_low_dmem_reason(m->boot_copy.flags, m->cfg.mem_diet_mode));
+            if (module_gy_scope(m) && !module_gy12_active(m)) {
+                opti_core_logf((uint8_t)OPTI_LOG_INFO, "module",
+                               "Yotei: memory cut not active; Vulkan/pacer/adapters skipped (set Diet AUTO, Upscaler OFF, 120Hz OFF, no .nodiet; relaunch)");
+            } else {
+                opti_core_logf((uint8_t)OPTI_LOG_WARN, "module",
+                               "critical low DMEM (%u MiB <= 96 MiB) for %s (pid %d); skipping Vulkan init to protect game stability (%s)",
+                               (unsigned)(m->dmem.total_free_bytes >> 20),
+                               m->boot_copy.title_id,
+                               (int)m->boot_copy.target_pid,
+                               opti_low_dmem_reason(m->boot_copy.flags, m->cfg.mem_diet_mode));
+            }
         } else {
             int vk_rc;
             opti_vk_set_host_agc_initialized(host_uses_agc);
@@ -1531,6 +1621,14 @@ static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
     m->gpu.half_mv = (m->boot_copy.flags & OPTI_BOOT_FLAG_HALF_MV) != 0u;
     m->gpu.wukong_base = (m->boot_copy.console_model == (uint32_t)OPTI_CONSOLE_BASE &&
                           memcmp(m->boot_copy.title_id, "PPSA23226", 10u) == 0);
+    {
+        const char *exact_ver = m->boot_copy.param_version[0] != '\0'
+                                    ? m->boot_copy.param_version
+                                    : m->boot_copy.game_version;
+        m->gpu.keep_running_lsfg = (uint8_t)(
+            opti_title_is_hfw_base(m->boot_copy.console_model, m->boot_copy.title_id, exact_ver) ||
+            module_gy12_active(m));
+    }
 
     /* 4b. Initialize hardware-safe FG HDMI Flip Pacer & universal adapter ONLY when Vulkan
      *     is live (or Flip Pacer alone when force_120hz is explicitly active). Under
@@ -1540,11 +1638,15 @@ static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
         const int vk_init_ok    = module_vk_available(m);
         const int want_120hz    = (m->cfg.force_120hz != 0u ||
                                    m->boot_copy.hdmi_120hz_boot_state != 0u) ? 1 : 0;
-        const int want_pacer    = (!m->critical_low_dmem && (vk_init_ok || want_120hz)) ? 1 : 0;
-        const int want_adapters = (!m->critical_low_dmem && vk_init_ok) ? 1 : 0;
+        const int gy_runtime_ok = (!module_gy_scope(m) || module_gy12_active(m));
+        const int want_pacer    = (gy_runtime_ok && !m->critical_low_dmem && (vk_init_ok || want_120hz)) ? 1 : 0;
+        const int want_adapters = (gy_runtime_ok && !m->critical_low_dmem && vk_init_ok) ? 1 : 0;
 
         if (want_pacer) {
             OptiFlipPacerConfig fpc;
+            const char         *boot_ver =
+                (m->boot_copy.param_version[0] != '\0') ? m->boot_copy.param_version
+                                                        : m->boot_copy.game_version;
             memset(&fpc, 0, sizeof(fpc));
             fpc.flip_got_va            = m->boot_copy.flip_got_va;
             fpc.orig_flip_va           = m->boot_copy.orig_flip_va;
@@ -1631,6 +1733,18 @@ static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
                            memcmp(m->boot_copy.title_id, "PPSA34579", 10u) == 0);
             fpc.pbz_base = (m->boot_copy.console_model == (uint32_t)OPTI_CONSOLE_BASE &&
                             memcmp(m->boot_copy.title_id, "PPSA34579", 10u) == 0);
+            fpc.gy05_capture = (uint8_t)module_gy_scope(m);
+            fpc.gy06_journal = fpc.gy05_capture;
+            fpc.gy12_active  = (uint8_t)module_gy12_active(m);
+            fpc.hfw_base = (uint8_t)opti_title_is_hfw_base(m->boot_copy.console_model,
+                                                          m->boot_copy.title_id, boot_ver);
+            if (fpc.hfw_base && m->boot_copy.eboot_base != 0u &&
+                m->boot_copy.eboot_size > UINT64_C(0x2E46BA0)) {
+                fpc.hfw10_status_got_va = m->boot_copy.eboot_base + UINT64_C(0x2E46B50);
+                fpc.hfw10_clock_got_va  = m->boot_copy.eboot_base + UINT64_C(0x2E46B98);
+                fpc.hfw10_image_lo      = m->boot_copy.eboot_base;
+                fpc.hfw10_image_hi      = m->boot_copy.eboot_base + m->boot_copy.eboot_size;
+            }
             fpc.prefer_high_dmem_band  =
                 ((m->boot_copy.flags & (uint32_t)OPTI_BOOT_FLAG_MEM_DIET) != 0u) ? 1u : 0u;
             if (fpc.hdmi_120hz_boot_state == 0u && m->cfg.force_120hz) {
@@ -1692,9 +1806,15 @@ static int module_start_internal(OptiModuleBootstrap *boot, int spawn_thread) {
         }
 
         if (want_adapters) {
+            if (module_gy12_active(m)) {
+                m->boot_copy.active_profile.preferred_adapter = OPTI_ADAPTER_PROBE;
+                m->boot_copy.active_profile.fallback_adapter  = OPTI_ADAPTER_PROBE;
+            }
             memset(&m->adapter_ctx, 0, sizeof(m->adapter_ctx));
             m->adapter_ctx.title_id        = m->boot_copy.title_id;
-            m->adapter_ctx.game_version    = m->boot_copy.game_version;
+            m->adapter_ctx.game_version    = m->boot_copy.param_version[0] != '\0'
+                                                 ? m->boot_copy.param_version
+                                                 : m->boot_copy.game_version;
             m->adapter_ctx.eboot_base      = m->boot_copy.eboot_base;
             m->adapter_ctx.eboot_size      = m->boot_copy.eboot_size;
             m->adapter_ctx.console_model   = m->boot_copy.console_model;

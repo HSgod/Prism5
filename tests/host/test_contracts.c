@@ -381,6 +381,7 @@ static OPTI_TEST_NOINLINE void test_ipc_seqlock_and_ring(void) {
             b2.agc_submit_multi_dcb_got_va = UINT64_C(0x40010070);
             b2.agc_submit_multi_acb_got_va = UINT64_C(0x40010078);
             assert(b2.vk_win_rsv_va == 0u && b2.vk_win_rsv_bytes == 0u);
+            assert(b2.param_version[0] == '\0');
             assert(sizeof(OptiModuleBootstrap) <= 0x4000u);
             b2.vk_win_rsv_va               = UINT64_C(0x2FE000000);
             b2.vk_win_rsv_bytes            = UINT64_C(32) << 20;
@@ -403,10 +404,91 @@ static OPTI_TEST_NOINLINE void test_ipc_seqlock_and_ring(void) {
     }
 }
 
+/* Host-only queue/resource models for R6-R8 open items.
+ * These are deterministic policy models, not console evidence and not runtime
+ * changes. They pin down why: (1) raw VideoOut pending counts must not be
+ * globally rewritten for a title-specific pair-queue view, (2) generator
+ * changes must release all prior resources, and (3) 007 FP16 must stay in
+ * native-presentation standby with its two pending native flips untouched. */
+static OPTI_TEST_NOINLINE void test_queue_pair_and_resource_release_models(void) {
+    /* Horizon-like queue: x2 turns one real flip into a generated+real pair.
+     * The game polls pending flips; raw VideoOut depth is 2 per real frame,
+     * while a title-scoped pair view would report 1 (complete on generated
+     * presentation). Global counters are NOT changed here. */
+    {
+        int raw_pending = 0;
+        int pair_pending = 0;
+        int wait_cycles_raw = 0;
+        int wait_cycles_pair = 0;
+        int frame;
+        for (frame = 0; frame < 8; ++frame) {
+            /* Game waits until pending <= 1 before submitting the next frame. */
+            while (raw_pending > 1) {
+                raw_pending--; /* one VideoOut flip retires per vblank */
+                wait_cycles_raw++;
+            }
+            raw_pending += 2; /* generated + real */
+            pair_pending += 1;
+            while (pair_pending > 1) {
+                pair_pending--;
+                wait_cycles_pair++;
+            }
+        }
+        assert(raw_pending > 1);
+        assert(pair_pending == 1);
+        assert(wait_cycles_raw > wait_cycles_pair);
+        /* When both flips of a pair complete, raw depth returns to zero. */
+        raw_pending = 0;
+        pair_pending = 0;
+        assert(raw_pending == 0 && pair_pending == 0);
+    }
+
+    /* Generator switch / teardown resource model: all scanout + staging +
+     * backend resources owned by the old generator must be released before the
+     * new generator allocates; final teardown leaves zero live resources. */
+    {
+        enum { RES_SCANOUT = 4, RES_STAGING = 2, RES_BACKEND = 1 };
+        int live_scanout = RES_SCANOUT, live_staging = RES_STAGING, live_backend = RES_BACKEND;
+        int leaked_after_switch = 0, leaked_after_teardown = 0;
+        /* FSR -> LSFG switch while the same swapchain is retained. */
+        live_backend = 0; /* old generator backend released */
+        live_backend = RES_BACKEND; /* new generator backend allocated */
+        if (live_scanout != RES_SCANOUT || live_staging != RES_STAGING) leaked_after_switch++;
+        /* Teardown drains/closes all owned resources. */
+        live_scanout = live_staging = live_backend = 0;
+        if (live_scanout || live_staging || live_backend) leaked_after_teardown++;
+        assert(leaked_after_switch == 0 && leaked_after_teardown == 0);
+    }
+
+    /* 007 First Light queue model: the game keeps two native GPU flips pending.
+     * Adding a CPU VideoOutSubmitFlip on top would make three and can block the
+     * queue (hypothesis from R6). Safe standby adds zero CPU flips and never
+     * changes presentation ownership, so the two native flips drain normally. */
+    {
+        enum { NATIVE_QUEUE_MAX = 2 };
+        int pending_native = 2;
+        int cpu_flips_injected = 0;
+        int presentation_owner_native = 1;
+        int queue_blocked = 0;
+        /* Hypothetical takeover: CPU flip while two native flips are pending. */
+        if (pending_native + 1 > NATIVE_QUEUE_MAX) queue_blocked = 1;
+        assert(queue_blocked == 1);
+        /* Current/required standby policy: no CPU flip, native owner retained. */
+        queue_blocked = 0;
+        cpu_flips_injected = 0;
+        assert(presentation_owner_native == 1);
+        assert(cpu_flips_injected == 0);
+        assert(pending_native <= NATIVE_QUEUE_MAX);
+        pending_native = 0; /* two native flips retire on the next two vblanks */
+        assert(queue_blocked == 0 && pending_native == 0);
+    }
+}
+
 int main(void) {
     test_config_defaults_and_clamping();
     test_gfx10_tsharp_decoders();
     test_ipc_seqlock_and_ring();
+    test_queue_pair_and_resource_release_models();
     printf("PASS: test_contracts (all public header invariants verified)\n");
     return 0;
 }

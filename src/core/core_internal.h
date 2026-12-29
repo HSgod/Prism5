@@ -89,6 +89,16 @@ void     opti_dmem_evaluate_budget(const OptiDmemSnapshot *snap,
                                    OptiBudgetDecision     *out);
 void opti_dmem_preserve_pbz_fg(const OptiDmemSnapshot *snap, OptiConfig *cfg,
                                uint64_t fg_x2, uint64_t fg_x3, OptiBudgetDecision *bd);
+/* Keep an already running LSFG 4 alive when budget re-evaluation sees only the
+ * remaining free DMEM. Gated by caller on the exact title profile; starting
+ * LSFG still requires the normal 68 MiB estimate + 80 MiB floor. */
+int  opti_dmem_keep_running_lsfg(const OptiDmemSnapshot *live_snap,
+                                 const OptiConfig       *cfg,
+                                 uint32_t                active_fg_mode,
+                                 uint32_t                active_fg_multiplier,
+                                 uint64_t                fg_x2_need_bytes,
+                                 uint64_t                fg_x3_need_bytes,
+                                 OptiBudgetDecision     *bd);
 
 /* =========================================================================
  * 2. Rest-Mode Warning Monitor & Safe GPU Pause/Drain (rest_mode.c)

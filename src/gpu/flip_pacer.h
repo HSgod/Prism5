@@ -35,6 +35,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "gpu/hfw10_queue.h"
 #include "gpu_internal.h"
 
 #ifdef __cplusplus
@@ -53,7 +54,13 @@ extern "C" {
 #define OPTI_FLIP_LSFG_MAX_WORDS     32768u /* LSFG 4 dedicated limit (22,072 words at 4K x3 in FGNG) */
 #define OPTI_FLIP_FG_MAX_BARRIERS    32u
 #define OPTI_FLIP_VO_SUBMIT_SLOTS    2u /* Lazy DM staging ring for non-AGC sceVideoOutSubmitFlip FG */
-#define OPTI_FLIP_VO_SUBMIT_BYTES    (64u * 1024u) /* 64 KiB per slot (covers 4096 dwords + EOP label) */
+#define OPTI_FLIP_VO_SUBMIT_BYTES    (64u * 1024u) /* Legacy 64 KiB staging slot */
+#define OPTI_FLIP_VO_SUBMIT_ALIGN    UINT64_C(0x10000)
+/* 32768 words + 17 closing words rounded up to the 64 KiB allocator quantum.
+ * The allocator, mapping and release must all use this exact aligned size. */
+#define OPTI_FLIP_LSFG_VO_SUBMIT_BYTES \
+    ((((uint64_t)OPTI_FLIP_LSFG_MAX_WORDS + 17u) * sizeof(uint32_t) + \
+      (OPTI_FLIP_VO_SUBMIT_ALIGN - 1u)) & ~(OPTI_FLIP_VO_SUBMIT_ALIGN - 1u))
 #define OPTI_FLIP_FPS_WINDOW         64u
 #define OPTI_FLIP_REG_SET_SEPARATE   3
 #define OPTI_FLIP_REG_START_SEPARATE 12
@@ -78,6 +85,8 @@ typedef int32_t (*OptiVoSubmitFlipFn)(int32_t handle,
                                       int32_t buf_idx,
                                       int32_t flip_mode,
                                       int64_t flip_arg);
+
+typedef int32_t (*OptiVoGetFlipStatusFn)(int32_t handle, uint64_t status[16]);
 
 typedef int32_t (*OptiVoRegisterBufs2Fn)(int32_t handle,
                                          int32_t set_index,
@@ -177,6 +186,10 @@ typedef struct OptiFlipPacerConfig {
     uint64_t configure_output_got_va;     /* Optional sceVideoOutConfigureOutput GOT slot VA (UE5 120 Hz) */
     uint64_t orig_configure_output_va;    /* Original resolved sceVideoOutConfigureOutput VA */
     uint64_t configure_output_expected_va;/* Expected GOT value on hook install (0 = orig) */
+    uint64_t hfw10_clock_got_va;          /* Exact-HFW: GetProcessTimeCounter import slot (read only) */
+    uint64_t hfw10_status_got_va;         /* Exact-HFW: GetFlipStatus import slot, 0 = off */
+    uint64_t hfw10_image_lo;              /* Exact-HFW eboot image range for resolved GOT check */
+    uint64_t hfw10_image_hi;
     uint64_t fn_vo_is_output_supp;   /* Pre-resolved sceVideoOutIsOutputSupported */
     uint64_t fn_vo_configure_output; /* Pre-resolved sceVideoOutConfigureOutput */
     uint64_t fn_agc_submit_dcb;      /* Pre-resolved sceAgcDriverSubmitDcb (non-AGC FG submit) */
@@ -201,6 +214,10 @@ typedef struct OptiFlipPacerConfig {
     uint8_t  pbz_pro;
     uint8_t  crimson_base;
     uint8_t  acs_base;
+    uint8_t  hfw_base;               /* Exact HFW Base/01.030.000 (x2 pair-queue view) */
+    uint8_t  gy05_capture;           /* Exact Ghost of Yotei Base/02.002.000 pair capture */
+    uint8_t  gy06_journal;           /* Exact GY target uses append-only preboot journal */
+    uint8_t  gy12_active;            /* Exact GY target passed the verified local budget cut */
 } OptiFlipPacerConfig;
 
 typedef struct OptiFlipSlot {
@@ -229,6 +246,7 @@ typedef struct OptiFlipPacerStats {
     uint8_t  hook_installed;
     uint8_t  reg_hook_installed;
     uint8_t  set_rate_hook_installed;
+    uint8_t  get_status_hook_installed;
     uint8_t  hdmi_120hz_state;  /* 0=off, 1=120Hz active, 2=60Hz fallback, 3=armed */
     uint8_t  active;
     uint8_t  flip_is_agc_dcb;
@@ -290,6 +308,7 @@ typedef struct OptiFlipPacer {
     volatile int        reg_hook_inflight;
     volatile int        set_rate_hook_inflight;
     volatile int        cfg_hook_inflight;
+    volatile int32_t    hfw10_inflight;
     uint8_t             hook_installed;
     uint8_t             alt_vo_hook_installed;
     uint8_t             alt_acb_hook_installed;
@@ -358,7 +377,15 @@ typedef struct OptiFlipPacer {
     volatile uint8_t    format_matched;
     volatile uint8_t    capture_source;     /* OptiFgCaptureSource */
     volatile uint8_t    swap_hdr_confirmed; /* 1 = HDR/SDR confirmed via attr80 or pixel probe */
+    volatile uint32_t   gy12_source_gen;    /* Raw native source validated for this generation */
     volatile uint32_t   swap_gen;           /* Monotonic generation incremented on every capture */
+    volatile uint8_t    gy05_live_seen;     /* A live RegisterBuffers2 call superseded early data */
+    volatile uint8_t    gy05_target_valid;  /* Exact GY gameplay pair set1/start2/count2 validated */
+    uint32_t            gy05_seed_polls;
+    uint8_t             gy06_journal_logged;
+    uint64_t            gy05_seed_next_ns;
+    volatile uint32_t   gy05_reg_epoch;
+    uint32_t            gy05_reg_logs;
     uint32_t            swap_buf_count;     /* Captured game swapchain buffer count (2..4) */
     int32_t             swap_set_index;     /* Game's captured RegisterBuffers2 set_index */
     int32_t             swap_start_index;   /* Game's set start_index */
@@ -382,6 +409,10 @@ typedef struct OptiFlipPacer {
     uint32_t            swap_order_rebuilds;/* Bounded flip-order rebuild counter (reset on reconfig) */
     volatile uintptr_t  internal_reg_bufs;  /* Active internal RegisterBuffers2 buffers ptr (re-entrancy guard) */
 
+    /* GY23/24: owned DCC key planes for the two generated buffers. */
+    void               *gy23_meta_va[2];
+    int64_t             gy23_meta_phys[2];
+    uint32_t            gy23_variant;
     /* Direct Memory backing for up to 6 owned scanout buffers (gen + immutable real-frame copy) */
     void               *scanout_va[OPTI_FLIP_SCANOUT_COUNT];
     int64_t             scanout_phys[OPTI_FLIP_SCANOUT_COUNT];
@@ -447,6 +478,11 @@ typedef struct OptiFlipPacer {
     uint8_t             swap_fg_large[OPTI_FLIP_MAX_SWAP_BUFS][OPTI_FLIP_SWAP_FG_ROTATIONS];
     uint8_t             swap_fg_adds[OPTI_FLIP_MAX_SWAP_BUFS][OPTI_FLIP_SWAP_FG_ROTATIONS];
     uint32_t            vo_submit_bytes;
+    /* GY25: segmented inline LSFG injection (exact Yotei title only). */
+    uint32_t            gy25_seg_failed; /* 0 ok, else reason; latched until FG reset */
+    uint32_t            gy25_seg_count;  /* segments used by the last successful injection */
+    uint32_t            gy25_seg_words;
+    uint32_t            gy25_seg_logged;
     uint32_t            swap_fg_word_count[OPTI_FLIP_MAX_SWAP_BUFS][OPTI_FLIP_SWAP_FG_ROTATIONS];
     uint32_t            swap_fg_barrier_offs[OPTI_FLIP_MAX_SWAP_BUFS][OPTI_FLIP_SWAP_FG_ROTATIONS][OPTI_FLIP_FG_MAX_BARRIERS];
     uint32_t            swap_fg_barrier_count[OPTI_FLIP_MAX_SWAP_BUFS][OPTI_FLIP_SWAP_FG_ROTATIONS];
@@ -520,6 +556,7 @@ typedef struct OptiFlipPacer {
 
     /* Lock-free 16-slot flip queue (render thread -> present worker) */
     OptiFlipSlot        ring[OPTI_FLIP_RING_SIZE];
+    OptiHfw10Queue      hfw10;
     volatile uint64_t   pub_seq;
     volatile uint64_t   real_flip_seq; /* Monotonic real game flip hook counter (never generated flips) */
     volatile uint64_t   gpu_done_seq;
@@ -561,6 +598,7 @@ typedef struct OptiFlipPacer {
     char                detail[64];
 } OptiFlipPacer;
 
+int      opti_flip_pacer_dmem_type_order(uint64_t bytes, uint64_t align, int types_out[3]);
 uint64_t opti_flip_pacer_base_period_ns(const OptiFlipPacer *p, uint32_t eff_mult);
 int      opti_flip_pacer_init(OptiFlipPacer             *p,
                               const OptiFlipPacerConfig *cfg,
@@ -617,6 +655,11 @@ void     opti_flip_pacer_notify_3d_frame(OptiFlipPacer *p);
 void     opti_flip_pacer_reset_3d_seq(OptiFlipPacer *p);
 
 /* Post-tonemap swapchain query & lock-free flip-time inline FG block upload API */
+/* Exact Ghost of Yotei Base/02.002.000 source validation and variant selection. */
+int      opti_flip_pacer_gy10_pair(const OptiFlipPacer *p, uint64_t base[2],
+                                   uint32_t *generation, uint32_t *hdr);
+int      opti_flip_pacer_gy12_source_ready(const OptiFlipPacer *p, uint32_t mode);
+int      opti_flip_pacer_gy23_next(OptiFlipPacer *p);
 int      opti_flip_pacer_get_swapchain_info(const OptiFlipPacer *p,
                                             uint32_t            *swap_gen_out,
                                             uint32_t            *buf_count_out,
@@ -679,6 +722,9 @@ void     opti_flip_pacer_commit_swap_fg_update(OptiFlipPacer       *p,
                                                const OptiGfx10Desc *depth_desc,
                                                uint8_t              ready);
 void     opti_flip_pacer_clear_swap_fg_blocks(OptiFlipPacer *p);
+/* Waits for active swap_fg readers and GPU FG labels; returns 1 only when safe
+ * to release the current FG backend's resources. */
+int      opti_flip_pacer_wait_swap_fg_idle(OptiFlipPacer *p, uint32_t timeout_ms);
 
 /* Non-blocking check whether GPU bottom-of-pipe label has retired past last_fg_gpu_label */
 uint32_t opti_flip_pacer_adaptive_mult(OptiFlipPacer *p, int enabled, uint32_t manual);
@@ -735,6 +781,11 @@ int32_t  opti_flip_pacer_on_configure_output(OptiFlipPacer *p,
                                              const void    *a,
                                              const void    *b,
                                              const void    *c);
+
+/* Exact-HFW x2 VideoOut pair-queue view hooked at sceVideoOutGetFlipStatus GOT */
+int32_t  opti_flip_pacer_on_get_flip_status(OptiFlipPacer *p,
+                                            int32_t        handle,
+                                            uint64_t       status[16]);
 
 void     opti_flip_pacer_get_stats(const OptiFlipPacer *p, OptiFlipPacerStats *out);
 int      opti_flip_pacer_is_active(const OptiFlipPacer *p);

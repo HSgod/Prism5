@@ -1623,6 +1623,31 @@ void opti_profile_init(OptiProfile *prof) {
     prof->vtable_hook.this_arg_index   = 1u;
 }
 
+int opti_profile_clean_fallback(OptiProfile *out, const char *game_name,
+                                const char *game_version) {
+    if (!out) {
+        return -1;
+    }
+    opti_profile_init(out);
+    opti_copy_str(out->id, sizeof(out->id), "default");
+    opti_copy_str(out->game_name, sizeof(out->game_name),
+                  (game_name && game_name[0] != '\0') ? game_name : "Generic PS5 Title");
+    if (game_version && game_version[0] != '\0') {
+        opti_copy_str(out->min_game_version, sizeof(out->min_game_version), game_version);
+    }
+    opti_copy_str(out->title_ids[0], sizeof(out->title_ids[0]), "*");
+    out->title_id_count    = 1u;
+    out->is_wildcard       = 1u;
+    out->is_embedded       = 1u;
+    out->fingerprint_count = 0u;
+    out->sig_count         = 0u;
+    out->patch_count       = 0u;
+    memset(&out->vtable_hook, 0, sizeof(out->vtable_hook));
+    out->vtable_hook.output_deref_obj = 1u;
+    out->vtable_hook.this_arg_index   = 1u;
+    return 0;
+}
+
 int opti_profile_validate_title_id(const char *title_id) {
     size_t i, len;
     if (!title_id || title_id[0] == '\0') {

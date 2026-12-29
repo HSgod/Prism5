@@ -477,7 +477,15 @@ void main() {
                     } else if (vis_a) {
                         blended = c_a;
                     } else if (all(bvec2(in_a, in_b))) {
-                        blended = (err_cyc_a <= err_cyc_b) ? c_a : c_b;
+                        // Both cycle checks rejected the endpoints. Cycle error is
+                        // already known-bad here; choose the warped color closest
+                        // to the two real pixels at this position. Keep near ties
+                        // and GTA VI on the original cycle-error rule.
+                        float fit_a  = l1_rgb(c_a - px_a0) + l1_rgb(c_a - px_b0);
+                        float fit_b  = l1_rgb(c_b - px_a0) + l1_rgb(c_b - px_b0);
+                        bool  by_cyc = any(bvec2(gta_fg, abs(fit_a - fit_b) < 0.06 * hs));
+                        bool  pick_a = by_cyc ? (err_cyc_a <= err_cyc_b) : (fit_a < fit_b);
+                        blended      = pick_a ? c_a : c_b;
                     } else if (in_b) {
                         blended = c_b;
                     } else if (in_a) {

@@ -9,11 +9,11 @@
 
 Universal upscaler and open-source frame-generation bridge for jailbroken PlayStation 5 and PS5 Pro consoles. Ships as a single standalone `prism5.elf` containing the resident daemon, an embedded in-process `libps5vk` GPU module, and a `:8787` browser configurator — with zero proprietary or Windows binaries.
 
-> ❗ **[Prism5 v0.2.0 Public Alpha](https://github.com/HSgod/Prism5/releases/tag/v0.2.0)** · Build `a7c0ed9`. Save your progress before testing. See [known issues](KNOWN_ISSUES.md) and [Discord](https://discord.gg/Gv3dtgbc8) for compatibility reports.
+> ❗ **[Prism5 v0.2.0 Public Alpha](https://github.com/HSgod/Prism5/releases/tag/v0.2.0-alpha.5783246)** · Build `5783246`. Save your progress before testing. See [known issues](KNOWN_ISSUES.md) and [Discord](https://discord.gg/Gv3dtgbc8) for compatibility reports.
 
 ## Quick start
 
-1. Download `prism5-a7c0ed9.elf` from the release assets. Run it with Payload Manager before launching the game.
+1. Download `prism5-5783246.elf` from the release assets. Run it with Payload Manager before launching the game.
 2. On the same trusted local network, open `http://<PS5-IP>:8787`. Keep this port off the public internet.
 3. Start with the upscaler off and FSR 3.1 FG at 2x. Press **Apply** and check **Real** and **Gen** during gameplay. **Safe Reset (OFF)** disables the effects.
 4. See [model setup](SETUP.md) and [LSFG 4 pack requirements](docs/LSFG4.md) for optional packs.
@@ -37,6 +37,7 @@ See [build instructions](CONTRIBUTING.md), [game profiles](GAME_SUPPORT.md) and 
 
 Prism5 (`GPL-3.0-or-later`) builds on **[HSgod/ViceTuner](https://github.com/HSgod/ViceTuner)** (`GPL-3.0-or-later`, clean-room FSR 3.1.6 & BYO FSR 4 INT8 pipelines, 120 Hz FG pacer, `PT_SCE_RELRO` loader, and scanout co-existence) together with open-source PS5 homebrew and graphics projects:
 
+- **Douglas Fernandes da Silva** for the game compatibility patches, FSR 3.1 FG image improvements and PS5 testing that informed build 5783246.
 - **Mihawk-99** (`libps5vk` / `PS5_Mesa`, `GPL-3.0`) for the PS5 Vulkan 1.1 / PM4 compute driver, and **BlackBearReloaded** (`ps5-native-tool`, `GPL-3.0`) for SCE dynamic module linking.
 - **[windystrife (`ps5-vicefx`)](https://github.com/windystrife/ps5-vicefx)** (`GPL-3.0`) for PM4 `WAIT_REG_MEM` safety walking, inline DCB ring / Auto-Probe patterns, flip-pacer / HDR10 patterns, and SCE ELF64 loader/prebuilt archive patterns.
 - **[Swordpdf & contributors (`ps5-mvfg`)](https://github.com/Swordpdf/ps5-fgng/tree/v0.9)** (`GPL-3.0`) for resident payload architecture, Base/Pro Direct Memory detection, `-1 GiB` diet, `MOTION` FG, and Anti-Lag pacing; **[Lilpez & melon0918 (`LPZ-Framegen`)](https://github.com/Lilpez/LPZ-Framegen)** (`GPL-3.0`) for Rest-Mode safety guards and `.eh_frame` code-cave allocation.

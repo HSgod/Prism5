@@ -362,7 +362,8 @@ typedef enum OptiBootstrapFlags {
     OPTI_BOOT_FLAG_GTA_X3              = (1u << 14),
     OPTI_BOOT_FLAG_EMPTY_PRESENT       = (1u << 15),
     OPTI_BOOT_FLAG_SCALE_VIEW          = (1u << 16),
-    OPTI_BOOT_FLAG_FINAL_DISPLAY       = (1u << 17)
+    OPTI_BOOT_FLAG_FINAL_DISPLAY       = (1u << 17),
+    OPTI_BOOT_FLAG_GY12_ACTIVE         = (1u << 20) /* Exact Yotei Base/02.002.000 local budget verified */
 } OptiBootstrapFlags;
 
 typedef enum OptiModuleStatus {
@@ -468,6 +469,7 @@ typedef struct OptiModuleBootstrap {
     uint64_t agc_submit_multi_acb_got_va; /* sceAgcDriverSubmitMultiAcbs (HF3YllT3mXU) */
     uint64_t vk_win_rsv_va;               /* Pre-reserved 32-bit VA window in [0x2_0002_0000..0x3_0000_0000) */
     uint64_t vk_win_rsv_bytes;            /* Pre-reserved span in bytes (0 if none; released on init/shutdown) */
+    char     param_version[24];           /* Exact param.json contentVersion used for title gates */
 } OptiModuleBootstrap;
 
 static inline void opti_bootstrap_init(OptiModuleBootstrap *boot) {

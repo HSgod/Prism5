@@ -25,9 +25,14 @@
 #endif
 
 #include "loader_internal.h"
+#include "loader/hfw12_data.h"
+#include "loader/gy04_policy.h"
 
 #include <stdlib.h>
 #include <string.h>
+
+/* Exact HFW Base/01.030.000 scope flag consumed by the data-start correction. */
+int g_opti_hfw12_want = 0;
 
 #ifdef __PROSPERO__
 #include <sys/mman.h>
@@ -319,7 +324,9 @@ int opti_proc_mem_read(int32_t pid, uint64_t addr, void *dst, size_t len) {
 #endif
 }
 
-int opti_proc_mem_write(int32_t pid, uint64_t addr, const void *src, size_t len) {
+static int opti_proc_mem_write_attempts(int32_t pid, uint64_t addr,
+                                        const void *src, size_t len,
+                                        uint32_t attempts) {
     if (!src || len == 0u || addr == 0u) {
         return -1;
     }
@@ -338,13 +345,50 @@ int opti_proc_mem_write(int32_t pid, uint64_t addr, const void *src, size_t len)
             ps5_proc_alive_cb,
             ps5_sleep_15ms
         };
-        return opti_mem_write_tiered(&k_ps5_ops, &pid, addr, src, len, 8u);
+        return opti_mem_write_tiered(&k_ps5_ops, &pid, addr, src, len, attempts);
     }
 #else
     (void)pid;
+    (void)attempts;
     memcpy((void *)(uintptr_t)addr, src, len);
     return 0;
 #endif
+}
+
+int opti_proc_mem_write(int32_t pid, uint64_t addr, const void *src, size_t len) {
+    return opti_proc_mem_write_attempts(pid, addr, src, len, 8u);
+}
+
+/* GY04's boot-sensitive reads do not sleep/retry internally. */
+int opti_loader_mem_read_once_cb(void *ctx, uint64_t addr, void *dst, size_t len) {
+    const OptiProcMemCtx *m = (const OptiProcMemCtx *)ctx;
+    if (!m || !dst || !addr || !len) {
+        return -1;
+    }
+#ifdef __PROSPERO__
+    {
+        int32_t pid = m->pid;
+        if (pid <= 0) {
+            return -1;
+        }
+        if (opti_mem_copyout_paged(ps5_mdbg_copyout_cb, &pid, addr, dst, len) == 0 ||
+            opti_mem_copyout_paged(ps5_kernel_copyout_cb, &pid, addr, dst, len) == 0) {
+            return 0;
+        }
+        return -1;
+    }
+#else
+    return opti_proc_mem_read(m->pid, addr, dst, len);
+#endif
+}
+
+/* GY02: do not turn a failed early write into a delayed code mutation. */
+int opti_loader_mem_write_once_cb(void *ctx, uint64_t addr, const void *src, size_t len) {
+    const OptiProcMemCtx *m = (const OptiProcMemCtx *)ctx;
+    if (!m) {
+        return -1;
+    }
+    return opti_proc_mem_write_attempts(m->pid, addr, src, len, 1u);
 }
 
 int opti_loader_mem_read_cb(void *ctx, uint64_t addr, void *dst, size_t len) {
@@ -1799,6 +1843,61 @@ static int ps5_got_valid_page_fast_cb(void *ctx, uint64_t gva) {
 }
 #endif
 
+/* GY04: exact title/version/Base main-module bounds without heavy discovery.
+ * If dynlib text extent is unavailable, verify target VM pages independently.
+ * No writes, no guessed mapsize, no wait/suspend/new kernel mechanism. */
+int opti_gy04_discover_bounds_ps5(int32_t pid, OptiGy04Bounds *out) {
+    if (!out) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    out->stage = "mapping_no_main";
+#ifdef __PROSPERO__
+    {
+        intptr_t kp = kernel_get_proc((pid_t)pid);
+        unsigned long k = 0;
+        OptiPs5DynlibObj o;
+        int n;
+        if (!kp || kernel_copyout(kp + 0x3e8, &k, sizeof(k)) < 0 || !k ||
+            kernel_copyout((intptr_t)k, &k, sizeof(k)) < 0 || !k) {
+            return -1;
+        }
+        for (n = 0; k && n < 64; ++n) {
+            memset(&o, 0, sizeof(o));
+            if (kernel_copyout((intptr_t)k, &o, sizeof(o)) < 0) {
+                return -1;
+            }
+            if ((uint64_t)o.mapbase == OPTI_GY04_EXPECT_BASE) {
+                const int rc = opti_gy04_bounds_from_dynlib(
+                    o.mapbase, o.mapsize, o.textsize, o.database, o.datasize, out);
+                if (rc > 0) {
+                    return 0;
+                }
+                if (rc < 0) {
+                    return -1;
+                }
+                {
+                    const uint64_t page_mask = ~(OPTI_PS5_PAGE_SIZE - 1u);
+                    const int p0 = ps5_get_prot_cb(&pid, (out->base + OPTI_GY04_BUDGET_RVA) & page_mask,
+                                                   OPTI_PS5_PAGE_SIZE);
+                    const int p1 = ps5_get_prot_cb(&pid, (out->base + OPTI_GY04_CALLER_RVA) & page_mask,
+                                                   OPTI_PS5_PAGE_SIZE);
+                    const int p2 = ps5_get_prot_cb(&pid, (out->base + OPTI_GY04_FLAG_SET_RVA) & page_mask,
+                                                   OPTI_PS5_PAGE_SIZE);
+                    const int p3 = ps5_get_prot_cb(&pid, (out->base + OPTI_GY04_STARTED_RVA) & page_mask,
+                                                   OPTI_PS5_PAGE_SIZE);
+                    return opti_gy04_bounds_confirm_vmas(out, p0, p1, p2, p3) ? 0 : -1;
+                }
+            }
+            k = o.next;
+        }
+    }
+#else
+    (void)pid;
+#endif
+    return -1;
+}
+
 /*
  * Ultra-fast eboot-only discovery for boot-time early DMEM diet:
  * breaks immediately on main eboot (zero 512-PRX walk, zero o.path copyout),
@@ -1889,6 +1988,18 @@ int opti_eboot_discover_dmem_fast_ps5(int32_t pid, OptiPs5EbootInfo *out) {
                 if (rw_base == 0u) {
                     ps5_discover_rw_data_bounds(pid, (uint64_t)o.mapbase, span,
                                                 eff_text_size, &rw_base, &rw_size);
+                }
+                {
+                    const uint64_t fixed = opti_hfw12_data_base(
+                        g_opti_hfw12_want, (uint64_t)o.mapbase, rw_base);
+                    if (fixed != rw_base && fixed < (uint64_t)o.mapbase + span) {
+                        opti_core_logf((uint8_t)OPTI_LOG_INFO, "hfw12",
+                                       "data start corrected %llx -> %llx",
+                                       (unsigned long long)rw_base,
+                                       (unsigned long long)fixed);
+                        rw_base = fixed;
+                        rw_size = (uint64_t)o.mapbase + span - fixed;
+                    }
                 }
                 {
                     uint8_t ehdr_buf[4096];
@@ -2277,6 +2388,18 @@ int opti_eboot_discover_ps5(int32_t pid, OptiPs5EbootInfo *out) {
                     if (rw_base == 0u) {
                         ps5_discover_rw_data_bounds(pid, (uint64_t)o.mapbase, span,
                                                     eff_text_size, &rw_base, &rw_size);
+                    }
+                    {
+                        const uint64_t fixed = opti_hfw12_data_base(
+                            g_opti_hfw12_want, (uint64_t)o.mapbase, rw_base);
+                        if (fixed != rw_base && fixed < (uint64_t)o.mapbase + span) {
+                            opti_core_logf((uint8_t)OPTI_LOG_INFO, "hfw12",
+                                           "data start corrected %llx -> %llx",
+                                           (unsigned long long)rw_base,
+                                           (unsigned long long)fixed);
+                            rw_base = fixed;
+                            rw_size = (uint64_t)o.mapbase + span - fixed;
+                        }
                     }
                     /* Always check ELF PT_LOAD[0]/PT_LOAD[1] + PT_GNU_RELRO first (even if o.database was post-RELRO!) */
                     if (opti_proc_mem_read(pid, (uint64_t)o.mapbase, scratch, sizeof(scratch)) == 0) {

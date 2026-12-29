@@ -25,6 +25,7 @@
 #include "opti_profile.h"
 
 #include "adapters/adapter_internal.h"
+#include "adapters/hfw07_submit.h"
 #include "core/core_internal.h"
 #include "core/sha256.h"
 #include "gpu/flip_pacer.h"
@@ -33,6 +34,8 @@
 #include "gpu/gpu_internal.h"
 #include "loader/loader_internal.h"
 #include "loader/compat_rules.h"
+#include "loader/hfw03_budget.h"
+#include "loader/hfw12_data.h"
 #include "module/module_internal.h"
 #include "ps5vk/ps5vk_opti.h"
 
@@ -136,6 +139,64 @@ static OPTI_TEST_NOINLINE void test_multi_game_embedded_profiles_and_adapters(vo
     /* GTA VI 01.003.001 was reported under a distinct title ID. */
     assert(opti_profile_resolve_for_title("PPSA01547", NULL, &prof) == 0);
     assert(strcmp(prof.id, "default") == 0 && prof.is_wildcard && !prof.patch_count);
+
+    /* Embedded gta-vi profile sites were verified for 01.002.x, not 01.003.001:
+     * exact fallback gate only, leaving disk profiles/custom titles untouched. */
+    assert(opti_profile_unverified_gta_1003("PPSA38500", "01.003.001", "gta-vi"));
+    assert(!opti_profile_unverified_gta_1003("PPSA38500", "01.002.001", "gta-vi"));
+    assert(!opti_profile_unverified_gta_1003("PPSA38500", "01.002.002", "gta-vi"));
+    assert(!opti_profile_unverified_gta_1003("PPSA38500", "01.003.001", "custom"));
+    assert(!opti_profile_unverified_gta_1003("PPSA01547", "01.003.001", "gta-vi"));
+    assert(opti_profile_unverified_gta_1003("PPSA38500", NULL, "gta-vi"));
+    assert(opti_profile_unverified_gta_1003("PPSA38500", "", "gta-vi"));
+    /* Even a dirty old disk default.ini cannot leak patches/vtable/flip hints
+     * into the exact-version clean fallback. */
+    {
+        char dirty_dir[256];
+        char dirty_path[320];
+        FILE *df;
+        const char *dirty_default =
+            "[profile]\n"
+            "id = default\n"
+            "game_name = Old Dirty Default\n"
+            "title_ids = *\n"
+            "preferred_adapter = profile\n"
+            "[vtable_hook]\n"
+            "enabled = 1\n"
+            "active_upscaler_rva = 0x1000\n"
+            "flip_stub_rva = 0x10\n"
+            "flip_got_rva = 0x20\n"
+            "[patch.0]\n"
+            "name = stale_patch\n"
+            "offset = 0x100\n"
+            "expected = 00\n"
+            "patch = 01\n"
+            "category = stability\n";
+        snprintf(dirty_dir, sizeof(dirty_dir), "/tmp/opti_dirty_def_%ld", (long)getpid());
+        (void)mkdir(dirty_dir, 0755);
+        snprintf(dirty_path, sizeof(dirty_path), "%s/default.ini", dirty_dir);
+        df = fopen(dirty_path, "wb");
+        assert(df != NULL);
+        assert(fwrite(dirty_default, 1u, strlen(dirty_default), df) == strlen(dirty_default));
+        (void)fclose(df);
+        assert(opti_profile_resolve_for_title(NULL, dirty_dir, &prof) == 0);
+        assert(strcmp(prof.id, "default") == 0 && prof.is_wildcard &&
+               prof.patch_count > 0u && prof.vtable_hook.enabled);
+        assert(opti_profile_clean_fallback(&prof, "Grand Theft Auto VI", "01.003.001") == 0);
+        assert(strcmp(prof.id, "default") == 0 && prof.is_wildcard && prof.is_embedded);
+        assert(prof.title_id_count == 1u && strcmp(prof.title_ids[0], "*") == 0);
+        assert(strcmp(prof.min_game_version, "01.003.001") == 0);
+        assert(prof.patch_count == 0u && prof.fingerprint_count == 0u && prof.sig_count == 0u);
+        assert(!prof.vtable_hook.enabled && prof.vtable_hook.flip_stub_rva == 0u &&
+               prof.vtable_hook.flip_got_rva == 0u &&
+               prof.vtable_hook.reg_bufs_stub_rva == 0u &&
+               prof.vtable_hook.reg_bufs_got_rva == 0u &&
+               prof.vtable_hook.active_upscaler_rva == 0u);
+        assert(prof.preferred_adapter == (uint32_t)OPTI_ADAPTER_PSSR &&
+               prof.fallback_adapter == (uint32_t)OPTI_ADAPTER_PROBE);
+        unlink(dirty_path);
+        rmdir(dirty_dir);
+    }
 
     /* Any other PS5 title cleanly falls back to universal wildcard default.ini (zero INI required) */
     assert(opti_profile_resolve_for_title("PPSA07783", NULL, &prof) == 0);
@@ -7353,6 +7414,31 @@ static OPTI_TEST_NOINLINE void test_dmem_diet_rtld_gate_and_media_app_filter(voi
             assert(opti_title_should_arm_auto_early_diet(ddir, "PPSA17905") == 1);
             assert(opti_title_early_diet_cut_bytes(ddir, "PPSA17905") == (UINT64_C(768) << 20));
         }
+        /* 5b. Existing v2 .nodiet markers stay authoritative after real failures
+         * on any title; no automatic expiry/re-arm is performed. */
+        {
+            static const char *const k_v2_titles[] = {
+                "PPSA23226", "PPSA38500", "PPSA17905"
+            };
+            size_t vi;
+            assert(OPTI_EARLY_DIET_POLICY_VER == 2u);
+            for (vi = 0u; vi < sizeof(k_v2_titles) / sizeof(k_v2_titles[0]); ++vi) {
+                char wpath[576];
+                FILE *wf;
+                snprintf(wpath, sizeof(wpath), "%s/tight_dmem/%s.nodiet",
+                         ddir, k_v2_titles[vi]);
+                wf = fopen(wpath, "w");
+                assert(wf != NULL);
+                (void)fprintf(wf, "policy_ver=2\nreason=boot_crash_before_flip\n");
+                (void)fclose(wf);
+                assert(opti_title_has_early_diet_nodiet(ddir, k_v2_titles[vi]) == 1);
+                assert(opti_title_should_arm_auto_early_diet(ddir, k_v2_titles[vi]) == 0);
+                assert(opti_title_early_diet_cut_bytes(ddir, k_v2_titles[vi]) == 0u);
+                assert(opti_title_mark_tight_dmem(ddir, k_v2_titles[vi], 0u, 1) == 0);
+                assert(opti_title_has_early_diet_nodiet(ddir, k_v2_titles[vi]) == 1);
+                (void)unlink(wpath);
+            }
+        }
 
         /* 6. Single-step floor fallback: 1024 MiB boot crash steps down once to capped 768 MiB;
          * second crash at 768 MiB writes current-policy terminal .nodiet */
@@ -7379,6 +7465,16 @@ static OPTI_TEST_NOINLINE void test_dmem_diet_rtld_gate_and_media_app_filter(voi
             /* True pre-flip boot crash -> 1 */
             assert(opti_early_diet_teardown_is_boot_crash(
                        0, 0u, 0, 1000u, 5000u, 0u, OPTI_UPSCALER_FSR31, OPTI_FG_FSR3, NULL) == 1);
+            /* Delayed teardown without observed RUNNING never proves a good boot;
+             * even long after attach it must still protect via .nodiet. */
+            assert(opti_early_diet_teardown_is_boot_crash(
+                       0, 0u, 0, 1000u, 21000u, 0u, OPTI_UPSCALER_FSR31, OPTI_FG_FSR3, NULL) == 1);
+            assert(opti_early_diet_teardown_is_boot_crash(
+                       0, 0u, 0, 1000u, 21001u, 0u, OPTI_UPSCALER_FSR31, OPTI_FG_FSR3, NULL) == 1);
+            assert(opti_early_diet_teardown_is_boot_crash(
+                       0, 0u, 0, 1000u, 60000u, 0u, OPTI_UPSCALER_FSR31, OPTI_FG_FSR3, NULL) == 1);
+            assert(opti_early_diet_teardown_is_boot_crash(
+                       0, 0u, 0, 1000u, 3600000u, 0u, OPTI_UPSCALER_FSR31, OPTI_FG_FSR3, NULL) == 1);
             /* Safe standby user restart -> 0 */
             assert(opti_early_diet_teardown_is_boot_crash(
                        1, 1u, 0, 1000u, 5000u, 0u, OPTI_UPSCALER_FSR31, OPTI_FG_FSR3, &tel_standby) == 0);
@@ -7396,6 +7492,269 @@ static OPTI_TEST_NOINLINE void test_dmem_diet_rtld_gate_and_media_app_filter(voi
         (void)unlink(fpath);
         (void)unlink(npath);
     }
+}
+
+static OPTI_TEST_NOINLINE void test_hfw_reconciled_solutions_and_running_lsfg_budget(void) {
+    uint64_t lsfg_x2 = UINT64_C(68) << 20;
+    OptiDmemSnapshot live;
+    OptiConfig       cfg;
+    OptiBudgetDecision bd;
+    OptiFlipPacer    pacer;
+
+    /* Exact title/version/Base profile validation (R8). */
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905", "01.030.000") == 1);
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_PRO, "PPSA17905", "01.030.000") == 0);
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE, "PPSA17905", "01.030.001") == 0);
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE, "PPSA26344", "01.030.000") == 0);
+    assert(opti_title_is_hfw_base((uint32_t)OPTI_CONSOLE_BASE, NULL, "01.030.000") == 0);
+
+    /* HFW12: only the exact HFW Base image may replace an empty or too-high data start. */
+    assert(opti_hfw12_data_base(0, OPTI_HFW12_BASE, 0u) == 0u);
+    assert(opti_hfw12_data_base(1, OPTI_HFW12_BASE, 0u) == OPTI_HFW12_DATA);
+    assert(opti_hfw12_data_base(1, OPTI_HFW12_BASE, UINT64_C(0x39C4000)) == OPTI_HFW12_DATA);
+    assert(opti_hfw12_data_base(1, OPTI_HFW12_BASE, UINT64_C(0x246C000)) ==
+           UINT64_C(0x246C000));
+    assert(opti_hfw12_data_base(1, UINT64_C(0x500000), 0u) == 0u);
+
+    /* HFW07: exact submit descriptor parser and exact scope gate. */
+    struct {
+        uint64_t addr;
+        uint32_t words;
+        uint8_t  tail;
+    } desc;
+    uint64_t parsed_va = 0u;
+    uint32_t parsed_words = 0u;
+    memset(&desc, 0, sizeof(desc));
+    assert(opti_hfw07_scope("PPSA17905", "01.030.000", (uint32_t)OPTI_CONSOLE_BASE) == 1);
+    assert(opti_hfw07_scope("PPSA17905", "01.030.001", (uint32_t)OPTI_CONSOLE_BASE) == 0);
+    assert(opti_hfw07_scope("PPSA17905", "01.030.000", (uint32_t)OPTI_CONSOLE_PRO) == 0);
+    assert(opti_hfw07_scope("PPSA26344", "01.030.000", (uint32_t)OPTI_CONSOLE_BASE) == 0);
+    desc.addr = UINT64_C(0x800000000);
+    desc.words = 2293u;
+    assert(opti_hfw07_parse((uint64_t)(uintptr_t)&desc, &parsed_va, &parsed_words) == 1);
+    assert(parsed_va == desc.addr && parsed_words == 2293u);
+    desc.addr = UINT64_C(0x800000002); /* unaligned */
+    assert(opti_hfw07_parse((uint64_t)(uintptr_t)&desc, &parsed_va, &parsed_words) == 0);
+    desc.addr = UINT64_C(0x800000000);
+    desc.words = 0u;
+    assert(opti_hfw07_parse((uint64_t)(uintptr_t)&desc, &parsed_va, &parsed_words) == 0);
+    desc.words = 0x100000u;
+    assert(opti_hfw07_parse((uint64_t)(uintptr_t)&desc, &parsed_va, &parsed_words) == 0);
+    assert(opti_hfw07_parse(UINT64_C(0x100), &parsed_va, &parsed_words) == 0);
+
+    /* Running-LSFG keep policy uses TRUE free DMEM (before self-credit), keeps an
+     * already running LSFG at >= 32 MiB, and never bypasses the 148 MiB start check. */
+    memset(&live, 0, sizeof(live));
+    memset(&cfg, 0, sizeof(cfg));
+    opti_config_init_defaults(&cfg);
+    live.console_model      = (uint32_t)OPTI_CONSOLE_BASE;
+    live.free_probe_ok      = 1u;
+    live.total_free_bytes   = UINT64_C(82) << 20;
+    live.largest_free_bytes = UINT64_C(82) << 20;
+    cfg.upscaler            = (uint32_t)OPTI_UPSCALER_OFF;
+    cfg.fg_mode             = (uint32_t)OPTI_FG_LSFG;
+    cfg.fg_multiplier       = (uint32_t)OPTI_FG_MULT_X2;
+    cfg.fg_auto_disable_oom = 1u;
+
+    /* Start / not-yet-running: 82 MiB < 68 + 80 floor -> normal budget asks OFF,
+     * and keep helper must not rescue an absent instance. */
+    opti_dmem_evaluate_budget(&live, &cfg, 0u, lsfg_x2, lsfg_x2, &bd);
+    assert(bd.effective_fg_mode == (uint32_t)OPTI_FG_OFF);
+    assert(bd.fg_oom_disabled == 1u);
+    assert(opti_dmem_keep_running_lsfg(&live, &cfg, (uint32_t)OPTI_FG_OFF,
+                                       (uint32_t)OPTI_FG_MULT_X2,
+                                       lsfg_x2, lsfg_x2, &bd) == 0);
+    assert(bd.effective_fg_mode == (uint32_t)OPTI_FG_OFF);
+
+    /* Running LSFG: next tick budget asks OFF (free 82, need 148), keep keeps it. */
+    assert(opti_dmem_keep_running_lsfg(&live, &cfg, (uint32_t)OPTI_FG_LSFG,
+                                       (uint32_t)OPTI_FG_MULT_X2,
+                                       lsfg_x2, lsfg_x2, &bd) == 1);
+    assert(bd.effective_fg_mode == (uint32_t)OPTI_FG_LSFG);
+    assert(bd.effective_fg_multiplier == (uint32_t)OPTI_FG_MULT_X2);
+    assert(bd.fg_vram_bytes == lsfg_x2 && bd.fg_oom_disabled == 0u);
+    assert(strstr(bd.degradation_reason, "keep LSFG") != NULL);
+
+    /* Exactly 32 MiB truly free is kept; 32 MiB - 1 is not. */
+    live.total_free_bytes   = UINT64_C(32) << 20;
+    live.largest_free_bytes = live.total_free_bytes;
+    opti_dmem_evaluate_budget(&live, &cfg, 0u, lsfg_x2, lsfg_x2, &bd);
+    assert(bd.effective_fg_mode == (uint32_t)OPTI_FG_OFF);
+    assert(opti_dmem_keep_running_lsfg(&live, &cfg, (uint32_t)OPTI_FG_LSFG,
+                                       (uint32_t)OPTI_FG_MULT_X2,
+                                       lsfg_x2, lsfg_x2, &bd) == 1);
+    assert(bd.effective_fg_mode == (uint32_t)OPTI_FG_LSFG);
+
+    live.total_free_bytes   = (UINT64_C(32) << 20) - 1u;
+    live.largest_free_bytes = live.total_free_bytes;
+    opti_dmem_evaluate_budget(&live, &cfg, 0u, lsfg_x2, lsfg_x2, &bd);
+    assert(bd.effective_fg_mode == (uint32_t)OPTI_FG_OFF);
+    assert(opti_dmem_keep_running_lsfg(&live, &cfg, (uint32_t)OPTI_FG_LSFG,
+                                       (uint32_t)OPTI_FG_MULT_X2,
+                                       lsfg_x2, lsfg_x2, &bd) == 0);
+    assert(bd.effective_fg_mode == (uint32_t)OPTI_FG_OFF);
+
+    /* Real OOM (probe unavailable / 0 free) still disables. */
+    live.free_probe_ok = 0u;
+    assert(opti_dmem_keep_running_lsfg(&live, &cfg, (uint32_t)OPTI_FG_LSFG,
+                                       (uint32_t)OPTI_FG_MULT_X2,
+                                       lsfg_x2, lsfg_x2, &bd) == 0);
+    live.free_probe_ok    = 1u;
+    live.total_free_bytes = 0u;
+    live.largest_free_bytes = 0u;
+    opti_dmem_evaluate_budget(&live, &cfg, 0u, lsfg_x2, lsfg_x2, &bd);
+    assert(bd.effective_fg_mode == (uint32_t)OPTI_FG_OFF && bd.fg_oom_disabled == 1u);
+    assert(opti_dmem_keep_running_lsfg(&live, &cfg, (uint32_t)OPTI_FG_LSFG,
+                                       (uint32_t)OPTI_FG_MULT_X2,
+                                       lsfg_x2, lsfg_x2, &bd) == 0);
+
+    /* User OFF / different active backend / already allowed -> no keep override. */
+    live.total_free_bytes   = UINT64_C(82) << 20;
+    live.largest_free_bytes = live.total_free_bytes;
+    cfg.fg_mode = (uint32_t)OPTI_FG_LSFG;
+    opti_dmem_evaluate_budget(&live, &cfg, 0u, lsfg_x2, lsfg_x2, &bd);
+    assert(opti_dmem_keep_running_lsfg(&live, &cfg, (uint32_t)OPTI_FG_FSR3,
+                                       (uint32_t)OPTI_FG_MULT_X2,
+                                       lsfg_x2, lsfg_x2, &bd) == 0);
+    cfg.fg_mode = (uint32_t)OPTI_FG_OFF;
+    assert(opti_dmem_keep_running_lsfg(&live, &cfg, (uint32_t)OPTI_FG_LSFG,
+                                       (uint32_t)OPTI_FG_MULT_X2,
+                                       lsfg_x2, lsfg_x2, &bd) == 0);
+    cfg.fg_mode = (uint32_t)OPTI_FG_LSFG;
+    bd.effective_fg_mode = (uint32_t)OPTI_FG_LSFG;
+    assert(opti_dmem_keep_running_lsfg(&live, &cfg, (uint32_t)OPTI_FG_LSFG,
+                                       (uint32_t)OPTI_FG_MULT_X2,
+                                       lsfg_x2, lsfg_x2, &bd) == 0);
+
+    /* Starting LSFG still requires 68 + 80 = 148 MiB free: 147 fails, 148 fits. */
+    live.total_free_bytes   = UINT64_C(147) << 20;
+    live.largest_free_bytes = live.total_free_bytes;
+    opti_dmem_evaluate_budget(&live, &cfg, 0u, lsfg_x2, lsfg_x2, &bd);
+    assert(bd.effective_fg_mode == (uint32_t)OPTI_FG_OFF && bd.fg_oom_disabled == 1u);
+    live.total_free_bytes   = UINT64_C(148) << 20;
+    live.largest_free_bytes = live.total_free_bytes;
+    opti_dmem_evaluate_budget(&live, &cfg, 0u, lsfg_x2, lsfg_x2, &bd);
+    assert(bd.effective_fg_mode == (uint32_t)OPTI_FG_LSFG);
+    assert(bd.fg_vram_bytes == lsfg_x2);
+    assert(bd.fg_oom_disabled == 0u);
+
+    /* Reconfigure/release: helper restores the running x2 instance only while it
+     * exists; after release active_mode == OFF so keep returns 0. */
+    live.total_free_bytes   = UINT64_C(82) << 20;
+    live.largest_free_bytes = live.total_free_bytes;
+    opti_dmem_evaluate_budget(&live, &cfg, 0u, lsfg_x2, lsfg_x2, &bd);
+    assert(bd.effective_fg_mode == (uint32_t)OPTI_FG_OFF);
+    assert(opti_dmem_keep_running_lsfg(&live, &cfg, (uint32_t)OPTI_FG_OFF,
+                                       (uint32_t)OPTI_FG_MULT_X2,
+                                       lsfg_x2, lsfg_x2, &bd) == 0);
+    assert(opti_dmem_keep_running_lsfg(&live, &cfg, (uint32_t)OPTI_FG_LSFG,
+                                       (uint32_t)OPTI_FG_MULT_X2,
+                                       lsfg_x2, lsfg_x2, &bd) == 1);
+
+    /* Wait helper does not hang and reports busy readers; timeout 0 is fail-closed. */
+    memset(&pacer, 0, sizeof(pacer));
+    assert(opti_flip_pacer_wait_swap_fg_idle(&pacer, 0u) == 1);
+    __atomic_store_n(&pacer.swap_fg_readers, 1, __ATOMIC_RELEASE);
+    assert(opti_flip_pacer_wait_swap_fg_idle(&pacer, 0u) == 0);
+    __atomic_store_n(&pacer.swap_fg_readers, 0, __ATOMIC_RELEASE);
+    assert(opti_flip_pacer_wait_swap_fg_idle(&pacer, 0u) == 1);
+}
+
+static OPTI_TEST_NOINLINE void test_hfw_keep_running_lsfg_upscaler_budget(void) {
+    static OptiGpuPipeline pipe;
+    static OptiFlipPacer   pacer;
+    OptiConfig             cfg;
+    OptiDmemSnapshot       dmem;
+    OptiBackendInitParams  eip;
+    uint64_t               up_est;
+
+    opti_backend_reset_registry();
+    opti_backend_register_builtins();
+    opti_fg_backend_reset_registry();
+    opti_fg_backend_register_builtins();
+
+    memset(&pipe, 0, sizeof(pipe));
+    memset(&pacer, 0, sizeof(pacer));
+    assert(opti_gpu_pipeline_init(&pipe, (uint32_t)OPTI_CONSOLE_BASE) == 0);
+    pipe.keep_running_lsfg = 1u;
+    opti_gpu_pipeline_attach_flip_pacer(&pipe, &pacer);
+
+    memset(&dmem, 0, sizeof(dmem));
+    dmem.console_model     = (uint32_t)OPTI_CONSOLE_BASE;
+    dmem.free_probe_ok     = 1u;
+    dmem.total_bytes       = UINT64_C(12288) << 20;
+    dmem.total_free_bytes  = UINT64_C(4096) << 20;
+    dmem.largest_free_bytes = dmem.total_free_bytes;
+    dmem.safe_budget_bytes = UINT64_C(2048) << 20;
+    dmem.ownership_sampled = 1u;
+    dmem.vk_at_probe       = 0u;
+    dmem.scanout_at_probe  = UINT64_C(68) << 20;
+
+    opti_config_init_defaults(&cfg);
+    cfg.upscaler       = (uint32_t)OPTI_UPSCALER_OFF;
+    cfg.fg_mode        = (uint32_t)OPTI_FG_LSFG;
+    cfg.fg_multiplier  = (uint32_t)OPTI_FG_MULT_X2;
+    cfg.output_width   = 1920u;
+    cfg.output_height  = 1080u;
+    cfg.fg_hud_protect = 0u;
+
+    /* Start LSFG with generous memory (takes no path that depends on keep). */
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG && pipe.fg_state != NULL);
+    assert(pipe.upscaler_type == (uint32_t)OPTI_UPSCALER_OFF);
+
+    /* FSR 3.1 1080p estimate is ~50 MiB (including the 48 MiB survival floor:
+     * raw free 66 MiB rejects it, while raw 110 MiB fits alongside kept LSFG). */
+    memset(&eip, 0, sizeof(eip));
+    eip.render_width  = 1920u;
+    eip.render_height = 1080u;
+    eip.output_width  = 1920u;
+    eip.output_height = 1080u;
+    eip.vram_budget_bytes = UINT64_C(88) << 20;
+    up_est = g_opti_backend_fsr31.estimate_vram_bytes(&eip);
+    assert(up_est >= (UINT64_C(43) << 20) && up_est <= (UINT64_C(52) << 20));
+
+    /* Enable a new upscaler while running LSFG. Self-credit (scanout 68 MiB)
+     * made the normal evaluator accept FSR3 before keep restored LSFG; the
+     * kept LSFG scanout is NOT released, so the new upscaler must be rejected
+     * against true free (66 MiB: need ~50 + 48 floor = ~98 MiB). */
+    cfg.upscaler = (uint32_t)OPTI_UPSCALER_FSR31;
+    dmem.total_free_bytes  = UINT64_C(66) << 20;
+    dmem.largest_free_bytes = dmem.total_free_bytes;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG && pipe.fg_state != NULL);
+    assert(pipe.fg_vram_bytes == UINT64_C(68) << 20);
+    assert(pipe.upscaler_type == (uint32_t)OPTI_UPSCALER_OFF);
+    assert(pipe.upscaler_vram_bytes == 0u);
+    assert(pipe.oom_fallback == 1u);
+    assert(strstr(pipe.last_degradation_reason, "keep LSFG") != NULL);
+    assert(strstr(pipe.last_degradation_reason, "upscaler OOM") != NULL);
+
+    /* Same raw budget on the next tick remains stable and never oscillates. */
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG && pipe.fg_state != NULL);
+    assert(pipe.upscaler_type == (uint32_t)OPTI_UPSCALER_OFF);
+    assert(strstr(pipe.last_degradation_reason, "upscaler OOM") != NULL);
+
+    /* With truly free memory (110 MiB), both the kept LSFG and FSR3 fit. */
+    dmem.total_free_bytes  = UINT64_C(110) << 20;
+    dmem.largest_free_bytes = dmem.total_free_bytes;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_LSFG && pipe.fg_state != NULL);
+    assert(pipe.upscaler_type == (uint32_t)OPTI_UPSCALER_FSR31);
+    assert(pipe.upscaler_vram_bytes == up_est);
+
+    /* Release/reconfigure path: dropping below the 32 MiB keep floor retires
+     * LSFG normally rather than pinning it forever. */
+    cfg.upscaler = (uint32_t)OPTI_UPSCALER_OFF;
+    dmem.total_free_bytes  = (UINT64_C(32) << 20) - 1u;
+    dmem.largest_free_bytes = dmem.total_free_bytes;
+    assert(opti_gpu_worker_tick(&pipe, &cfg, &dmem) == 0);
+    assert(pipe.fg_mode == (uint32_t)OPTI_FG_OFF);
+    assert(pipe.fg_state == NULL);
+
+    opti_gpu_pipeline_attach_flip_pacer(&pipe, NULL);
+    assert(opti_gpu_pipeline_shutdown_checked(&pipe));
 }
 
 #if defined(__x86_64__) && !defined(__PROSPERO__) && (defined(MAP_ANONYMOUS) || defined(MAP_ANON))
@@ -8368,7 +8727,56 @@ static void test_pbz_array_discovery(void) {
 
 static void test_compat_rules(void) {
     assert(opti_keep_native_refresh(1, "PPSA38500", "01.003.001", 0, 15));
+    assert(opti_keep_native_refresh(1, "PPSA38500", "01.003.001", 0, 0));
     assert(opti_keep_native_refresh(1, "PPSA01547", "01.003.001", 0, 0));
+    assert(opti_gta_1003_generic_diet_blocked("PPSA38500", "01.003.001"));
+    assert(opti_gta_1003_generic_diet_blocked("PPSA01547", "01.003.001"));
+    assert(opti_gta_1003_generic_diet_blocked("PPSA38500", NULL));
+    assert(opti_gta_1003_generic_diet_blocked("PPSA01547", ""));
+    assert(!opti_gta_1003_generic_diet_blocked("PPSA38500", "01.002.001"));
+    assert(!opti_gta_1003_generic_diet_blocked("PPSA01547", "01.002.001"));
+    assert(!opti_gta_1003_generic_diet_blocked("PPSA23226", "01.003.001"));
+    assert(!opti_gta_1003_generic_diet_blocked("PPSA23226", NULL));
+    assert(opti_keep_native_refresh(1, "PPSA38500", NULL, 0, 0));
+    assert(opti_keep_native_refresh(1, "PPSA01547", "", 0, 0));
+    {
+        /* Single-launch version cache: failed first read stays unknown/blocked;
+         * failed second read retains an already verified version; both fail;
+         * normal 01.002.x start keeps existing non-blocked behavior. */
+        OptiGtaVersionCache vc;
+        opti_gta_version_reset(&vc);
+        assert(opti_gta_version_merge(&vc, 0, "01.003.001") == 0);
+        assert(!vc.known);
+        assert(opti_gta_1003_generic_diet_blocked("PPSA01547", vc.known ? vc.version : ""));
+        assert(opti_profile_unverified_gta_1003("PPSA38500", vc.known ? vc.version : "", "gta-vi"));
+        assert(opti_keep_native_refresh(1, "PPSA38500", vc.known ? vc.version : "", 0, 0));
+        assert(opti_gta_version_merge(&vc, 1, "01.003.001") == 1);
+        assert(vc.known && strcmp(vc.version, "01.003.001") == 0);
+
+        opti_gta_version_reset(&vc);
+        assert(opti_gta_version_merge(&vc, 1, "01.003.001") == 1);
+        assert(opti_gta_version_merge(&vc, 0, "") == 1);
+        assert(vc.known && strcmp(vc.version, "01.003.001") == 0);
+        assert(opti_gta_1003_generic_diet_blocked("PPSA38500", vc.version));
+        assert(opti_profile_unverified_gta_1003("PPSA38500", vc.version, "gta-vi"));
+        assert(opti_keep_native_refresh(1, "PPSA38500", vc.version, 0, 0));
+
+        opti_gta_version_reset(&vc);
+        assert(opti_gta_version_merge(&vc, 0, NULL) == 0);
+        assert(opti_gta_version_merge(&vc, 0, "") == 0);
+        assert(!vc.known);
+        assert(opti_gta_1003_generic_diet_blocked("PPSA38500", vc.known ? vc.version : ""));
+        assert(opti_profile_unverified_gta_1003("PPSA38500", vc.known ? vc.version : "", "gta-vi"));
+
+        opti_gta_version_reset(&vc);
+        assert(opti_gta_version_merge(&vc, 1, "01.002.001") == 1);
+        assert(opti_gta_version_merge(&vc, 1, "01.002.001") == 1);
+        assert(vc.known && strcmp(vc.version, "01.002.001") == 0);
+        assert(!opti_gta_1003_generic_diet_blocked("PPSA38500", vc.version));
+        assert(!opti_profile_unverified_gta_1003("PPSA38500", vc.version, "gta-vi"));
+        assert(opti_gta_version_merge(&vc, 0, NULL) == 1);
+        assert(vc.known && strcmp(vc.version, "01.002.001") == 0);
+    }
     assert(!opti_keep_native_refresh(0, "PPSA38500", "01.003.001", 0, 15));
     assert(!opti_keep_native_refresh(1, "PPSA38500", "01.003.001", 15, 0));
     assert(!opti_keep_native_refresh(1, "PPSA38500", "01.002.001", 0, 15));
@@ -10252,16 +10660,110 @@ static OPTI_TEST_NOINLINE void test_lsfg4_flip_pacer_generation_handoff_race(voi
     lsfg4_handoff_race_case(1);
 }
 
+static float test_l1_rgb3(float ar, float ag, float ab, float br, float bg, float bb) {
+    return fabsf(ar - br) + fabsf(ag - bg) + fabsf(ab - bb);
+}
+
+/* Reference model of the R7 both-rejected branch in opti_fg_fsr3_interp.comp.
+ * This is a deterministic host check of the selection thresholds across the
+ * reported modes; GPU image validation remains a console/software-Vulkan task. */
+static float test_fsr3_both_rejected_pick(const float px_a0[3], const float px_b0[3],
+                                          const float c_a[3], const float c_b[3],
+                                          float err_cyc_a, float err_cyc_b,
+                                          float hs, int gta_fg, int *used_cycle_out) {
+    const float fit_a = test_l1_rgb3(c_a[0], c_a[1], c_a[2], px_a0[0], px_a0[1], px_a0[2]) +
+                        test_l1_rgb3(c_a[0], c_a[1], c_a[2], px_b0[0], px_b0[1], px_b0[2]);
+    const float fit_b = test_l1_rgb3(c_b[0], c_b[1], c_b[2], px_a0[0], px_a0[1], px_a0[2]) +
+                        test_l1_rgb3(c_b[0], c_b[1], c_b[2], px_b0[0], px_b0[1], px_b0[2]);
+    const int by_cyc = gta_fg || (fabsf(fit_a - fit_b) < 0.06f * hs);
+    if (used_cycle_out) *used_cycle_out = by_cyc;
+    if (by_cyc) return (err_cyc_a <= err_cyc_b) ? 0.0f : 1.0f; /* 0=A, 1=B */
+    return (fit_a < fit_b) ? 0.0f : 1.0f;
+}
+
+static OPTI_TEST_NOINLINE void test_fsr3_interp_both_rejected_fit_and_ties(void) {
+    const float zero[3]  = { 0.0f, 0.0f, 0.0f };
+    const float far_c[3] = { 0.9f, 0.9f, 0.9f };
+    const float near_c[3] = { 0.0275f, 0.0f, 0.0f }; /* fit = 0.055 */
+    int used_cycle = 0;
+
+    /* SDR/HDR far fit: old cycle rule picks B (err_cyc 2 < 10), new
+     * photometric rule picks A for both SDR hs=1.0 and HDR hs=0.8. */
+    assert(test_fsr3_both_rejected_pick(zero, zero, zero, far_c, 10.0f, 2.0f, 1.0f, 0, &used_cycle) == 0.0f);
+    assert(used_cycle == 0);
+    assert(test_fsr3_both_rejected_pick(zero, zero, zero, far_c, 10.0f, 2.0f, 0.8f, 0, &used_cycle) == 0.0f);
+    assert(used_cycle == 0);
+
+    /* Near tie: within 0.06*hs keeps the original cycle-error rule. */
+    assert(test_fsr3_both_rejected_pick(zero, zero, zero, near_c, 1.0f, 2.0f, 1.0f, 0, &used_cycle) == 0.0f);
+    assert(used_cycle == 1);
+    assert(test_fsr3_both_rejected_pick(zero, zero, zero, near_c, 2.0f, 1.0f, 1.0f, 0, &used_cycle) == 1.0f);
+    assert(used_cycle == 1);
+    /* HDR scales the tie band to 0.048, so the same 0.055 fit delta is no
+     * longer a tie and uses the photometric winner (A in this construction). */
+    assert(test_fsr3_both_rejected_pick(zero, zero, zero, near_c, 2.0f, 1.0f, 0.8f, 0, &used_cycle) == 0.0f);
+    assert(used_cycle == 0);
+
+    /* GTA VI always keeps the original cycle-error choice. */
+    assert(test_fsr3_both_rejected_pick(zero, zero, zero, far_c, 10.0f, 2.0f, 1.0f, 1, &used_cycle) == 1.0f);
+    assert(used_cycle == 1);
+    assert(test_fsr3_both_rejected_pick(zero, zero, zero, far_c, 2.0f, 10.0f, 0.8f, 1, &used_cycle) == 0.0f);
+    assert(used_cycle == 1);
+
+    /* x2/x3 both use this branch; interpolation phase t does not alter the
+     * selection. HUD/static-reticle Guard C still overrides with px_near
+     * separately, so the fit choice only operates when Guard C does not hold. */
+    assert(test_fsr3_both_rejected_pick(zero, zero, zero, far_c, 10.0f, 2.0f, 1.0f, 0, NULL) == 0.0f);
+    assert(test_fsr3_both_rejected_pick(zero, zero, zero, far_c, 10.0f, 2.0f, 0.8f, 0, NULL) == 0.0f);
+}
+
 int main(void) {
     test_fw_profiles_sdk_confirmed_14xx();
     test_compat_rules();
+    test_fsr3_interp_both_rejected_fit_and_ties();
     {
         OptiConfig cfg = {0};
-        assert(!opti_gta_boot_watch_elapsed("PPSA38500", OPTI_PROC_RUNNING, 1000, 21000));
-        assert(opti_gta_boot_watch_elapsed("PPSA38500", OPTI_PROC_RUNNING, 1000, 21001));
-        assert(opti_gta_boot_watch_elapsed("PPSA01547", OPTI_PROC_RUNNING, 1000, 22000));
-        assert(!opti_gta_boot_watch_elapsed("PPSA38500", OPTI_PROC_GONE, 1000, 30000));
-        assert(!opti_gta_boot_watch_elapsed("PPSA34579", OPTI_PROC_RUNNING, 1000, 30000));
+        assert(!opti_early_diet_boot_watch_elapsed(OPTI_PROC_RUNNING, 1000, 21000));
+        assert(opti_early_diet_boot_watch_elapsed(OPTI_PROC_RUNNING, 1000, 21001));
+        assert(opti_early_diet_boot_watch_elapsed(OPTI_PROC_RUNNING, 1000, 22000));
+        assert(!opti_early_diet_boot_watch_elapsed(OPTI_PROC_GONE, 1000, 30000));
+        /* Generic watch also expires for Wukong/other titles only after an
+         * observed RUNNING sample beyond 20 s. */
+        assert(opti_early_diet_boot_watch_elapsed(OPTI_PROC_RUNNING, 1000, 30000));
+        assert(!opti_early_diet_boot_watch_elapsed(OPTI_PROC_SUSPENDED, 1000, 30000));
+        assert(!opti_early_diet_boot_watch_elapsed(OPTI_PROC_RUNNING, 0, 30000));
+        assert(opti_early_diet_boot_watch_should_clear(
+                   1, 0, 0u, OPTI_PROC_RUNNING, 1000u, 21001u) == 1);
+        assert(opti_early_diet_boot_watch_should_clear(
+                   1, 0, 0u, OPTI_PROC_RUNNING, 1000u, 21000u) == 0);
+        assert(opti_early_diet_boot_watch_should_clear(
+                   1, 0, 0u, OPTI_PROC_GONE, 1000u, 60000u) == 0);
+        assert(opti_early_diet_boot_watch_should_clear(
+                   1, 0, 0u, OPTI_PROC_SUSPENDED, 1000u, 60000u) == 0);
+        assert(opti_early_diet_boot_watch_should_clear(
+                   1, 1, 0u, OPTI_PROC_RUNNING, 1000u, 60000u) == 0);
+        assert(opti_early_diet_boot_watch_should_clear(
+                   0, 0, 0u, OPTI_PROC_RUNNING, 1000u, 60000u) == 0);
+        {
+            /* Observed RUNNING >20's clears the watch, so teardown does not write .nodiet. */
+            int boot_watch = 1;
+            if (opti_early_diet_boot_watch_should_clear(
+                    boot_watch, 0, 0u, OPTI_PROC_RUNNING, 1000u, 25000u)) {
+                boot_watch = 0;
+            }
+            assert(boot_watch == 0);
+            /* Delayed teardown with no observed RUNNING leaves the watch set. */
+            boot_watch = 1;
+            if (opti_early_diet_boot_watch_should_clear(
+                    boot_watch, 0, 0u, OPTI_PROC_GONE, 1000u, 60000u)) {
+                boot_watch = 0;
+            }
+            assert(boot_watch == 1);
+        }
+        /* Regression: the safe deferred OFF/OFF start stays enabled for
+         * Crimson (intro workaround) and AC Shadows (audio preservation). */
+        assert(opti_deferred_start_title(OPTI_CONSOLE_BASE, "PPSA25286"));
+        assert(opti_deferred_start_title(OPTI_CONSOLE_BASE, "PPSA20396"));
         assert(opti_wait_for_effect(OPTI_CONSOLE_BASE, "PPSA25286", 1, &cfg));
         assert(opti_wait_for_effect(OPTI_CONSOLE_BASE, "PPSA20396", 1, &cfg));
         assert(!opti_wait_for_effect(OPTI_CONSOLE_BASE, "PPSA25286", 0, &cfg));
@@ -10371,6 +10873,8 @@ int main(void) {
     test_p5mz_deflate_module_blob_and_corrupt_rejection();
     test_dmem_diet_lookup_policy_scenarios();
     test_dmem_diet_rtld_gate_and_media_app_filter();
+    test_hfw_reconciled_solutions_and_running_lsfg_budget();
+    test_hfw_keep_running_lsfg_upscaler_budget();
     test_loader_flex_mem_fallback_and_passthrough_refresh_measure();
     test_sandbox_copyin_boot_va_and_remote_shm_merge();
     test_pbz_pro_pssr_fsr4_report_sequence();

@@ -44,6 +44,9 @@ struct ng_image {
     uint64_t bytes;
     uint8_t format;    /* enum ng_format */
     uint8_t layout;    /* enum ng_layout */
+    /* Prism5 GY24 (Douglas Fernandes da Silva): compression words of a DCC
+     * input frame; 0 = uncompressed. */
+    uint32_t dcc6, dcc7;
 };
 
 unsigned ng_format_bytes(enum ng_format format); /* bytes of one texel */

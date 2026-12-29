@@ -554,6 +554,54 @@ void opti_dmem_evaluate_budget(const OptiDmemSnapshot *snap,
     }
 }
 
+/*
+ * LSFG 4 allocates its fixed/work Direct Memory directly (not through the
+ * Vulkan context or pacer scanout ring). Once running, the next probe sees
+ * that memory already subtracted from true free DMEM, while the normal
+ * budget check still requires the full 68 MiB estimate + 80 MiB floor.
+ * Keep the running instance only for the exact title gate selected by the
+ * caller, and only while at least 32 MiB is really free. Never credits
+ * future allocations and never relaxes the start requirement.
+ */
+int opti_dmem_keep_running_lsfg(const OptiDmemSnapshot *live_snap,
+                                const OptiConfig       *cfg,
+                                uint32_t                active_fg_mode,
+                                uint32_t                active_fg_multiplier,
+                                uint64_t                fg_x2_need_bytes,
+                                uint64_t                fg_x3_need_bytes,
+                                OptiBudgetDecision     *bd) {
+    static const uint64_t k_keep_min_free = UINT64_C(32) << 20;
+    uint64_t              need;
+    uint32_t              mult = active_fg_multiplier;
+
+    if (!live_snap || !cfg || !bd || !live_snap->free_probe_ok ||
+        live_snap->total_free_bytes < k_keep_min_free) {
+        return 0;
+    }
+    if (cfg->fg_mode != (uint32_t)OPTI_FG_LSFG ||
+        active_fg_mode != (uint32_t)OPTI_FG_LSFG) {
+        return 0;
+    }
+    if (bd->effective_fg_mode != (uint32_t)OPTI_FG_OFF) {
+        return 0; /* Normal budget already keeps the requested generator. */
+    }
+    if (mult < (uint32_t)OPTI_FG_MULT_X2) {
+        mult = (uint32_t)OPTI_FG_MULT_X2;
+    } else if (mult > (uint32_t)OPTI_FG_MULT_X3) {
+        mult = (uint32_t)OPTI_FG_MULT_X3;
+    }
+    need = (mult == (uint32_t)OPTI_FG_MULT_X3) ? fg_x3_need_bytes : fg_x2_need_bytes;
+    bd->effective_fg_mode       = (uint32_t)OPTI_FG_LSFG;
+    bd->effective_fg_multiplier = mult;
+    bd->fg_vram_bytes           = need;
+    bd->fg_oom_disabled         = 0u;
+    snprintf(bd->degradation_reason, sizeof(bd->degradation_reason),
+             "keep LSFG: budget asked OFF (free %u MiB, need %u MiB + 80 MiB floor); running instance kept",
+             (unsigned)(live_snap->total_free_bytes >> 20),
+             (unsigned)(need >> 20));
+    return 1;
+}
+
 /* Late discovery of PB0's FSR inputs must not displace FG. The caller
  * passes its local config copy. Reuse the normal floors and fit checks. */
 void opti_dmem_preserve_pbz_fg(const OptiDmemSnapshot *snap, OptiConfig *cfg,

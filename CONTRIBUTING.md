@@ -18,7 +18,7 @@ node tests/webui/test_requests.js
 make ps5
 ```
 
-The output is `dist/prism5.elf`. The public snapshot has its own Git history. When rebuilding the unmodified v0.2.0 source, export `GIT_SHA=a7c0ed9` before building to match the distributed version label. Keep your own revision for modified builds.
+The output is `dist/prism5.elf`. The public snapshot has its own Git history. When rebuilding the unmodified source for build 5783246, export `GIT_SHA=5783246` before building to match the distributed version label. Keep your own revision for modified builds.
 
 ## Pull requests
 

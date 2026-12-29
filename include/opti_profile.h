@@ -191,6 +191,11 @@ void opti_profile_init(OptiProfile *prof);
 int  opti_profile_parse_ini(const char *text, size_t len, OptiProfile *out);
 int  opti_profile_serialize_ini(const OptiProfile *prof, char *buf, size_t buf_size);
 int  opti_profile_matches_title(const OptiProfile *prof, const char *title_id);
+/* Known-clean wildcard fallback for an exact unverified profile revision.
+ * Never reads disk default.ini and carries no patches, fingerprints, sigs,
+ * vtable hook or flip/RegisterBuffers2 hints. */
+int  opti_profile_clean_fallback(OptiProfile *out, const char *game_name,
+                                 const char *game_version);
 
 /*
  * Strict TitleID / filename validator for Web UI profile uploads.

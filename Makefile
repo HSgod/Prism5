@@ -151,6 +151,30 @@ test: check-headers
 		$(TEST_BIN)/test_module_bootstrap; \
 		ran=$$((ran + 1)); \
 	fi; \
+	if [ -f tests/host/test_hfw03_budget.c ]; then \
+		echo "[test] Building & running tests/host/test_hfw03_budget.c"; \
+		$(CC) $(TEST_CFLAGS) -o $(TEST_BIN)/test_hfw03_budget tests/host/test_hfw03_budget.c src/loader/hfw03_budget.c src/core/config_store.c $(TEST_LDFLAGS); \
+		$(TEST_BIN)/test_hfw03_budget; \
+		ran=$$((ran + 1)); \
+	fi; \
+	if [ -f tests/host/test_gy04_policy.c ]; then \
+		echo "[test] Building & running tests/host/test_gy04_policy.c"; \
+		$(CC) $(TEST_CFLAGS) -o $(TEST_BIN)/test_gy04_policy tests/host/test_gy04_policy.c src/loader/gy04_policy.c $(TEST_LDFLAGS); \
+		$(TEST_BIN)/test_gy04_policy; \
+		ran=$$((ran + 1)); \
+	fi; \
+	if [ -f tests/host/test_gy_pacer.c ] && [ -n "$(LIB_SRCS)" ]; then \
+		echo "[test] Building & running tests/host/test_gy_pacer.c"; \
+		$(CC) $(TEST_CFLAGS) -o $(TEST_BIN)/test_gy_pacer tests/host/test_gy_pacer.c $(LIB_SRCS) $(TEST_LDFLAGS); \
+		$(TEST_BIN)/test_gy_pacer; \
+		ran=$$((ran + 1)); \
+	fi; \
+	if [ -f tests/host/test_hfw10_queue.c ]; then \
+		echo "[test] Building & running tests/host/test_hfw10_queue.c"; \
+		$(CC) $(TEST_CFLAGS) -o $(TEST_BIN)/test_hfw10_queue tests/host/test_hfw10_queue.c $(TEST_LDFLAGS); \
+		$(TEST_BIN)/test_hfw10_queue; \
+		ran=$$((ran + 1)); \
+	fi; \
 	if [ -f tests/host/test_lsfg4.c ] && [ -n "$(GPU_SRCS)" ]; then \
 		echo "[test] Building & running tests/host/test_lsfg4.c"; \
 		$(CC) $(TEST_CFLAGS) -o $(TEST_BIN)/test_lsfg4 tests/host/test_lsfg4.c \

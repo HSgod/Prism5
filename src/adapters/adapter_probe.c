@@ -24,6 +24,7 @@
 
 #include "opti_ipc.h"
 #include "adapter_internal.h"
+#include "adapters/hfw07_submit.h"
 
 /* =========================================================================
  * PM4 & GFX10 Format Constants
@@ -6841,6 +6842,7 @@ static char           g_probe_last_diag[128];
 static volatile uint64_t  g_probe_fg_append_cb_va   = 0u;
 static volatile uintptr_t g_probe_fg_append_user_va = 0u;
 static volatile uintptr_t g_probe_fg_append_flag_va = 0u;
+static volatile uint32_t  g_probe_hfw07             = 0u; /* exact HFW Base/01.030.000 */
 
 void opti_adapter_probe_set_fg_append(OptiFgSubmitAppendFn    cb,
                                       void                   *user,
@@ -10519,15 +10521,27 @@ static int64_t opti_probe_submit_dcb_hook(uint64_t a0, uint64_t a1, uint64_t a2,
         if (orig_fn && opti_probe_fg_append_is_active(&app_cb, &app_user)) {
             uint64_t dcb_va = 0u;
             uint32_t dcb_wc = 0u;
-            opti_mem_vma_epoch_begin();
-            if (opti_probe_extract_single_dcb_fast(a0, a1, a2, &app_lay, &app_is_b, &dcb_va, &dcb_wc)) {
-                if (opti_probe_fg_append_match_chain(dcb_va, dcb_wc, app_cb, app_user,
-                                                     &app_va, &app_wc) == 1 &&
+            if (__atomic_load_n(&g_probe_hfw07, __ATOMIC_ACQUIRE)) {
+                /* Exact HFW Base/01.030.000: range comparison only, same append
+                 * path and failure handling; no kernel readability query. */
+                if (opti_hfw07_parse(a0, &dcb_va, &dcb_wc) &&
+                    app_cb(app_user, dcb_va, dcb_wc, &app_va, &app_wc) == 1 &&
                     app_va != 0u && app_wc > 0u) {
+                    app_lay   = OPTI_LAY_S16;
+                    app_is_b  = 0u;
                     do_append = 1;
                 }
+            } else {
+                opti_mem_vma_epoch_begin();
+                if (opti_probe_extract_single_dcb_fast(a0, a1, a2, &app_lay, &app_is_b, &dcb_va, &dcb_wc)) {
+                    if (opti_probe_fg_append_match_chain(dcb_va, dcb_wc, app_cb, app_user,
+                                                         &app_va, &app_wc) == 1 &&
+                        app_va != 0u && app_wc > 0u) {
+                        do_append = 1;
+                    }
+                }
+                opti_mem_vma_epoch_end();
             }
-            opti_mem_vma_epoch_end();
         }
     }
 
@@ -11258,6 +11272,10 @@ static int opti_probe_install(OptiAdapterContext *ctx) {
     g_probe_state.ctx                = *ctx;
     g_probe_state.pbz_base = (ctx->console_model == (uint32_t)OPTI_CONSOLE_BASE &&
                               ctx->title_id && strcmp(ctx->title_id, "PPSA34579") == 0);
+    __atomic_store_n(&g_probe_hfw07,
+                     (uint32_t)opti_hfw07_scope(ctx->title_id, ctx->game_version,
+                                                ctx->console_model),
+                     __ATOMIC_RELEASE);
     g_probe_state.disp_w             = dw;
     g_probe_state.disp_h             = dh;
     g_probe_state.last_result.status = (uint32_t)OPTI_PROBE_IDLE;

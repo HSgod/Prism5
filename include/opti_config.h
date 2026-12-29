@@ -65,6 +65,18 @@ typedef enum OptiConsoleModel {
     OPTI_CONSOLE_PRO     = 2  /* ~13,654 MiB (~13.33 GiB) Direct Memory */
 } OptiConsoleModel;
 
+/* Experimental title profiles are strictly gated on exact title ID, exact
+ * game version and PS5 Base. Never apply them to Pro or another build. */
+#define OPTI_HFW_TITLE_ID       "PPSA17905"
+#define OPTI_HFW_GAME_VERSION   "01.030.000"
+
+static inline int opti_title_is_hfw_base(uint32_t model, const char *title,
+                                          const char *version) {
+    return model == (uint32_t)OPTI_CONSOLE_BASE && title && version &&
+           strcmp(title, OPTI_HFW_TITLE_ID) == 0 &&
+           strcmp(version, OPTI_HFW_GAME_VERSION) == 0;
+}
+
 /* =========================================================================
  * Upscaler Backends, Quality Presets & Calibration Enums
  * ========================================================================= */
