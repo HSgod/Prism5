@@ -3538,8 +3538,12 @@ static int compute_update_ubo_rt(void                  *state,
     if (!opti_gpu_recon_accepts_input(st, inputs)) return -1;
     ubo      = (OptiUpscaleUbo *)block->ubo_mapped;
     need_rst = (int)__atomic_exchange_n(&st->need_reset, 0u, __ATOMIC_ACQ_REL);
-    if (st->recon_1800 && (inputs->render_width != st->last_input_w ||
-                           inputs->render_height != st->last_input_h)) need_rst = 1;
+    if (st->recon_1800 &&
+        (st->last_input_w == 0u || st->last_input_h == 0u ||
+         opti_view_jump(st->last_input_w, inputs->render_width) ||
+         opti_view_jump(st->last_input_h, inputs->render_height))) {
+        need_rst = 1;
+    }
     /* Only enable mu-law RCAS decode when an actual mu-law ML pack is loaded! */
     opti_gpu_fill_upscale_ubo_ex(ubo,
                                  inputs,
@@ -3756,12 +3760,17 @@ int opti_gpu_upscaler_patch_slot_t_rt(void                  *state,
         (tp->has_mv != 0u) != (eff_mv != 0u)) {
         return -1;
     }
+    /* Pre-validate all descriptors before mutating any table slot so fail-closed errors
+     * never leave a READY ring slot partially patched. */
+    for (i = 0u; i < tp->count; ++i) {
+        const OptiGfx10Desc *desc = tpatch_role_desc(inputs, (uint32_t)tp->roles[i]);
+        if (!desc || !desc->valid || !tp->ptrs[i] || !opti_tsharp_dcc_meta_valid(desc->words)) {
+            return -1;
+        }
+    }
     for (i = 0u; i < tp->count; ++i) {
         const OptiGfx10Desc *desc = tpatch_role_desc(inputs, (uint32_t)tp->roles[i]);
         uint32_t            *dst  = tp->ptrs[i];
-        if (!desc || !desc->valid || !dst) {
-            return -1;
-        }
         memcpy(dst, desc->words, 32u);
         opti_ps5vk_flush_cache(dst, 32u);
     }

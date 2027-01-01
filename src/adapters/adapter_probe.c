@@ -248,6 +248,14 @@ static int opti_tsharp_is_plausible_2d(const uint32_t w[8]) {
     if (fmt == 0u || fmt > 255u) {
         return 0;
     }
+#if defined(__PROSPERO__) || defined(__ORBIS__)
+    if (base >= UINT64_C(0x10000000000)) {
+        return 0;
+    }
+#endif
+    if (!opti_tsharp_dcc_meta_valid(w)) {
+        return 0;
+    }
     return 1;
 }
 
@@ -7280,15 +7288,13 @@ static int opti_probe_try_splice_cluster(const OptiProbeClusterInfo *cl,
     opti_frame_inputs_init(&in);
     in.frame_index      = fidx;
     in.color            = cl->role[0].desc;
-    if (opti_tsharp_img_type(in.color.words) == 13u) {
-        in.color.words[3] = (in.color.words[3] & 0x0FFFFFFFu) | (9u << 28);
-    }
+    (void)opti_tsharp_normalize_2d_slice0(&in.color);
     in.depth            = cl->role[1].desc;
+    (void)opti_tsharp_normalize_2d_slice0(&in.depth);
     in.motion_vectors   = cl->role[2].desc;
+    (void)opti_tsharp_normalize_2d_slice0(&in.motion_vectors);
     in.output           = cl->role[3].desc;
-    if (opti_tsharp_img_type(in.output.words) == 13u) {
-        in.output.words[3]     = (in.output.words[3] & 0x0FFFFFFFu) | (9u << 28);
-        in.output.words[4]    &= ~0x1FFFu;
+    if (opti_tsharp_normalize_2d_slice0(&in.output)) {
         in.dcb_split_keep_orig = 1u;
     }
     in.render_width     = rw;

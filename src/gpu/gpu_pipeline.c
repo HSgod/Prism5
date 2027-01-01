@@ -597,6 +597,20 @@ static int is_ps5vk_barrier(const uint32_t *w) {
            w[10] == w[3] && w[11] == w[4] && w[12] == w[5] && w[13] == 0u;
 }
 
+/* Encodes an 8-word GFX10/RDNA2 PKT3_ACQUIRE_MEM invalidating GLK (scalar L0 K$), GLV, GL1,
+ * GLM, and GL2. GFX10 PKT3_RELEASE_MEM has no GLK_INV bit, so CPU-patched T# descriptor tables
+ * (tpatch) and per-frame UBOs on reused ring slots would otherwise hit stale K$ cachelines. */
+static void encode_acquire_mem_glk(uint32_t dst[8]) {
+    dst[0] = 0xC0065800u; /* PACKET3(PACKET3_ACQUIRE_MEM, 6) */
+    dst[1] = 0x00000000u; /* CP_COHER_CNTL (0 = GFX10 GCR_CNTL mode) */
+    dst[2] = 0xFFFFFFFFu; /* CP_COHER_SIZE */
+    dst[3] = 0x00FFFFFFu; /* CP_COHER_SIZE_HI */
+    dst[4] = 0x00000000u; /* CP_COHER_BASE */
+    dst[5] = 0x00000000u; /* CP_COHER_BASE_HI */
+    dst[6] = 0x0000000Au; /* POLL_INTERVAL */
+    dst[7] = 0x0000C3B0u; /* GCR_CNTL: GL2_WB|GL2_INV|GL1_INV|GLV_INV|GLK_INV|GLM_INV|GLM_WB */
+}
+
 /* Encodes a 17-word full EOP + GL2/GL1/GLV + DCC metadata (GLM) barrier to our GPU-mapped fence page */
 static void encode_fence_barrier(uint32_t dst[17], uint64_t fence_addr, uint32_t fence_val) {
     dst[0]  = OPTI_PS5VK_RELEASE_MEM_HDR;
@@ -3010,7 +3024,7 @@ int opti_gpu_on_frame_after(void *user, OptiFrameInputs *inputs) {
         const uint32_t sidx            = (uint32_t)(slot - pipe->slots);
         const uint64_t splice_fence_va = sync_splice_fence_va(pipe);
         const uint32_t epilogue_headrm = OPTI_CS_SH_REG_COUNT * 2u + 8u;
-        const uint32_t need_words      = 2u + slot->word_count + 17u + epilogue_headrm;
+        const uint32_t need_words      = 2u + 8u + slot->word_count + 17u + epilogue_headrm;
         /* Never skip the game's original upscaler when PSSR passthrough is selected,
          * because PSSR runs post-FX only (no replacement upscaler pass). */
         const int      allow_skip_orig =
@@ -3128,6 +3142,10 @@ int opti_gpu_on_frame_after(void *user, OptiFrameInputs *inputs) {
                 /* Drain any in-flight game compute work before opening timestamp */
                 ib[pos++] = 0xC0004600u; /* PKT3_EVENT_WRITE (count=0 -> 2 dwords) */
                 ib[pos++] = 0x00000407u; /* CS_PARTIAL_FLUSH */
+
+                /* Invalidate GPU scalar cache K$ (GLK_INV) + L1/L2/DCC before reading tpatch T#/UBO */
+                encode_acquire_mem_glk(ib + pos);
+                pos += 8u;
 
                 /* Defer the 8-word closing tail_fence RELEASE_MEM to the very end of `ib` so
                  * slot_gpu_retired() cannot release splice_ib_base[sidx] while GPU CP is still

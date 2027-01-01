@@ -1370,6 +1370,18 @@ static OPTI_TEST_NOINLINE void test_fsr4i8_engine_and_byo_packer(void) {
                 tfin.output.words[0] = 0x66666666u;
                 assert(opti_gpu_upscaler_patch_slot_t_rt(st, 0u, &tfin) == 0);
 
+                /* Corrupt DCC metadata VA (>=1 TiB) must fail closed atomically without mutating color/output */
+                {
+                    OptiFrameInputs bad_tfin = tfin;
+                    uint32_t        rd_col[8];
+                    bad_tfin.color.words[0]          = 0x77777777u;
+                    bad_tfin.motion_vectors.words[6] = 0x007B0000u;
+                    bad_tfin.motion_vectors.words[7] = 0x91B00204u;
+                    assert(opti_gpu_upscaler_patch_slot_t_rt(st, 0u, &bad_tfin) != 0);
+                    assert(opti_gpu_upscaler_read_slot_t_words(st, 0u, 2u, rd_col) == 1);
+                    assert(rd_col[0] == 0x55555555u);
+                }
+
                 /* Missing output sentinel must fail closed cleanly */
                 opti_gpu_upscaler_set_host_tpatch_mode(st, 2);
                 memset(&blk, 0, sizeof(blk));
@@ -1403,6 +1415,32 @@ static OPTI_TEST_NOINLINE void test_fsr4i8_engine_and_byo_packer(void) {
         assert(g_opti_backend_fsr4_full.update_ubo_render_thread(st, &blk, &fin, &cfg) == 0);
         assert(ubo.output_width == 3200u && ubo.output_height == 1800u && ubo._reserved_fsr == 2u);
         assert(ubo.reset_flag == (k != 1u));
+    }
+    /* Small DRS nudges (<12.5%) must preserve temporal history in recon_1800 mode */
+    fin.render_width = 1984u;
+    fin.render_height = 1116u;
+    assert(g_opti_backend_fsr4_full.update_ubo_render_thread(st, &blk, &fin, &cfg) == 0);
+    assert(ubo.reset_flag == 0u);
+    /* Verify SSOT GFX10 T# DCC metadata VA validator & 2D_ARRAY slice-0 normalizer */
+    {
+        OptiGfx10Desc td;
+        memset(&td, 0, sizeof(td));
+        td.valid = 1u;
+        td.words[0] = 0x30932600u;
+        td.words[1] = 0xC4100000u;
+        td.words[2] = 0x018FC2C7u;
+        td.words[3] = 0xD1B00FACu; /* 2D_ARRAY */
+        td.words[4] = 0x00000002u; /* 3 slices */
+        td.words[6] = 0x007B0000u; /* COMPRESSION_EN set */
+        td.words[7] = 0x00309565u; /* Valid 0x3095650000 DCC metadata VA */
+        assert(opti_tsharp_dcc_meta_valid(td.words) == 1);
+        td.words[7] = 0x91B00204u; /* Non-canonical 0x91b002040000 -> MUST reject */
+        assert(opti_tsharp_dcc_meta_valid(td.words) == 0);
+        td.words[6] = 0u; /* Uncompressed ignores w[7] */
+        assert(opti_tsharp_dcc_meta_valid(td.words) == 1);
+        assert(opti_tsharp_normalize_2d_slice0(&td) == 1);
+        assert(opti_tsharp_img_type(td.words) == 9u && (td.words[4] & 0x1FFFu) == 0u);
+        assert(opti_tsharp_normalize_2d_slice0(&td) == 0);
     }
     cfg.fsr_int8_optimized = 1u;
     assert(g_opti_backend_fsr4_full.update_ubo_render_thread(st, &blk, &fin, &cfg) == 0);
