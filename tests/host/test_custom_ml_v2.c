@@ -805,6 +805,10 @@ static OPTI_TEST_NOINLINE void test_d4rk_preset_k_engine(void) {
 
     /* 45-step network plan: exact count + zero aliasing on every dispatch */
     assert(opti_d4rk_compute_arena(2560u, 1440u, w_bytes + 600000u, &arena) == 0);
+    for (i = 0u; i < OPTI_D4RK_LAYERS; ++i) {
+        /* Limits assumed by opti_d4rk_proj_mlp.comp and opti_d4rk_pre_post.comp */
+        assert(g_opti_d4rk_channels[i] <= 160u && g_opti_d4rk_channels[i] % 8u == 0u);
+    }
     n_disp = opti_d4rk_build_net_plan(&shape, &arena, 1024u, 3u, plan);
     assert(n_disp == 45u);
     for (i = 0u; i < n_disp; ++i) {
@@ -819,6 +823,14 @@ static OPTI_TEST_NOINLINE void test_d4rk_preset_k_engine(void) {
         if (plan[i].shader_id == 1u) {
             /* Pre/post writes to distinct ActA destination */
             assert(plan[i].pc.src_off != plan[i].pc.dst_off);
+        }
+        if (plan[i].shader_id == 1u || plan[i].shader_id == 3u) {
+            /* 64 tokens per X tile, 16 Y groups of four tokens, 16 lanes per token */
+            const uint32_t act_w = plan[i].pc.active_wh & 0xFFFFu;
+            const uint32_t act_h = plan[i].pc.active_wh >> 16u;
+            assert(act_w > 0u && act_h > 0u);
+            assert(plan[i].gx == (act_w * act_h + 63u) / 64u);
+            assert(plan[i].gy == 16u);
         }
         if (plan[i].shader_id == 3u && plan[i].pc.mode == OPTI_D4RK_PM_CHUNK_MLP) {
             /* Reads ActB[y_off], writes ActA[dst_off] (two distinct SSBOs) */
