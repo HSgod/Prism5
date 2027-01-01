@@ -66,10 +66,8 @@ float safe_depth(float d, bool rev_z) {
 }
 
 vec3 safe_rgb(vec3 c) {
-    float r = (c.r >= 0.0 && c.r <= 64000.0) ? c.r : (c.r > 64000.0 ? 64000.0 : 0.0);
-    float g = (c.g >= 0.0 && c.g <= 64000.0) ? c.g : (c.g > 64000.0 ? 64000.0 : 0.0);
-    float b = (c.b >= 0.0 && c.b <= 64000.0) ? c.b : (c.b > 64000.0 ? 64000.0 : 0.0);
-    return vec3(r, g, b);
+    // Ordered comparison rejects NaNs before the upper bound is selected.
+    return mix(vec3(0.0), min(c, vec3(64000.0)), greaterThanEqual(c, vec3(0.0)));
 }
 
 float safe_unit(float x) {
@@ -262,52 +260,8 @@ void main() {
         exposure = ubo.pre_exposure;
     }
 
-    // Exact full-render-res unrolled 5-tap cross nearest-depth MV dilation (zero 2x2 blockiness!)
     const ivec2 base_i = ivec2(floor(lr_pos));
-    const ivec2 lr_c   = clamp(base_i, ivec2(0), lr_hi);
-    float best_d = safe_depth(texelFetch(t_depth, lr_c, 0).r, rev_z);
-    ivec2 best_lr = lr_c;
-    const ivec2 dqL = ivec2(max(lr_c.x - 1, 0), lr_c.y);
-    const ivec2 dqR = ivec2(min(lr_c.x + 1, lr_hi.x), lr_c.y);
-    const ivec2 dqU = ivec2(lr_c.x, max(lr_c.y - 1, 0));
-    const ivec2 dqD = ivec2(lr_c.x, min(lr_c.y + 1, lr_hi.y));
-    const float ddL = safe_depth(texelFetch(t_depth, dqL, 0).r, rev_z);
-    if (rev_z ? (ddL > best_d) : (ddL < best_d)) { best_d = ddL; best_lr = dqL; }
-    const float ddR = safe_depth(texelFetch(t_depth, dqR, 0).r, rev_z);
-    if (rev_z ? (ddR > best_d) : (ddR < best_d)) { best_d = ddR; best_lr = dqR; }
-    const float ddU = safe_depth(texelFetch(t_depth, dqU, 0).r, rev_z);
-    if (rev_z ? (ddU > best_d) : (ddU < best_d)) { best_d = ddU; best_lr = dqU; }
-    const float ddD = safe_depth(texelFetch(t_depth, dqD, 0).r, rev_z);
-    if (rev_z ? (ddD > best_d) : (ddD < best_d)) { best_d = ddD; best_lr = dqD; }
-
-    ivec2 mv_p = best_lr;
-    if (mv_display_res) {
-        mv_p = clamp(ivec2(floor((vec2(best_lr) + 0.5) * ubo.scale)),
-                     ivec2(0),
-                     ivec2(ow - 1, oh - 1));
-    }
-    vec2 raw_mv = texelFetch(t_mv, mv_p, 0).xy;
-    if ((ubo.fsr_flags & 32u) != 0u) {
-        const bool mv_unorm = (raw_mv.x >= 0.0 && raw_mv.x <= 1.0 &&
-                               raw_mv.y >= 0.0 && raw_mv.y <= 1.0);
-        raw_mv = (mv_unorm && (raw_mv.x + raw_mv.y >= 1e-4))
-                     ? ((raw_mv - vec2(32767.0 / 65535.0)) * (1.0 / (0.499 * 0.5)))
-                     : vec2(0.0);
-    }
-    const float max_mv_abs = float(max(max(rw, rh), max(ow, oh)));
-    const bool  mv_ok      = (raw_mv.x >= -max_mv_abs && raw_mv.x <= max_mv_abs &&
-                              raw_mv.y >= -max_mv_abs && raw_mv.y <= max_mv_abs);
-    const vec2  mv         = clamp(mv_ok ? (raw_mv * ubo.mv_scale - ubo.mv_jitter_cancel) : vec2(0.0),
-                                   vec2(-2.0), vec2(2.0));
-
-    // Bilinearly sampled half-res masks for gentle anti-shimmer & accumulation tracking
-    const vec4 masks = textureLod(s_masks, uv, 0.0);
-    const float reactive    = safe_unit(masks.r);
-    const float disocc      = safe_unit(masks.g);
-    const float luma_instab = safe_unit(masks.b);
-    const float accum       = safe_unit(masks.a);
-
-    // Spatial reconstruction + YCoCg neighborhood moments:
+    // Reconstruct current color and YCoCg moments before fetching motion and masks.
     //  - Native 1:1 AA (upsc_ratio <= 1.15): unrolled 5-tap cross Gaussian (strictly positive
     //    weights, zero Lanczos2 ringing/jitter amplification, ~44% fewer color fetches)
     //  - True upscaling (upsc_ratio > 1.15): streaming 3x3 Lanczos2ApproxSq + deringing
@@ -379,6 +333,50 @@ void main() {
                      ? clamp(lanczos_sum / lanczos_w, dering_min, dering_max)
                      : clamp(0.5 * (dering_min + dering_max), vec3(0.0), vec3(1.0));
     }
+    // Exact full-render-res unrolled 5-tap cross nearest-depth MV dilation (zero 2x2 blockiness!)
+    const ivec2 lr_c   = clamp(base_i, ivec2(0), lr_hi);
+    float best_d = safe_depth(texelFetch(t_depth, lr_c, 0).r, rev_z);
+    ivec2 best_lr = lr_c;
+    const ivec2 dqL = ivec2(max(lr_c.x - 1, 0), lr_c.y);
+    const ivec2 dqR = ivec2(min(lr_c.x + 1, lr_hi.x), lr_c.y);
+    const ivec2 dqU = ivec2(lr_c.x, max(lr_c.y - 1, 0));
+    const ivec2 dqD = ivec2(lr_c.x, min(lr_c.y + 1, lr_hi.y));
+    const float ddL = safe_depth(texelFetch(t_depth, dqL, 0).r, rev_z);
+    if (rev_z ? (ddL > best_d) : (ddL < best_d)) { best_d = ddL; best_lr = dqL; }
+    const float ddR = safe_depth(texelFetch(t_depth, dqR, 0).r, rev_z);
+    if (rev_z ? (ddR > best_d) : (ddR < best_d)) { best_d = ddR; best_lr = dqR; }
+    const float ddU = safe_depth(texelFetch(t_depth, dqU, 0).r, rev_z);
+    if (rev_z ? (ddU > best_d) : (ddU < best_d)) { best_d = ddU; best_lr = dqU; }
+    const float ddD = safe_depth(texelFetch(t_depth, dqD, 0).r, rev_z);
+    if (rev_z ? (ddD > best_d) : (ddD < best_d)) { best_d = ddD; best_lr = dqD; }
+
+    ivec2 mv_p = best_lr;
+    if (mv_display_res) {
+        mv_p = clamp(ivec2(floor((vec2(best_lr) + 0.5) * ubo.scale)),
+                     ivec2(0),
+                     ivec2(ow - 1, oh - 1));
+    }
+    vec2 raw_mv = texelFetch(t_mv, mv_p, 0).xy;
+    if ((ubo.fsr_flags & 32u) != 0u) {
+        const bool mv_unorm = (raw_mv.x >= 0.0 && raw_mv.x <= 1.0 &&
+                               raw_mv.y >= 0.0 && raw_mv.y <= 1.0);
+        raw_mv = (mv_unorm && (raw_mv.x + raw_mv.y >= 1e-4))
+                     ? ((raw_mv - vec2(32767.0 / 65535.0)) * (1.0 / (0.499 * 0.5)))
+                     : vec2(0.0);
+    }
+    const float max_mv_abs = float(max(max(rw, rh), max(ow, oh)));
+    const bool  mv_ok      = (raw_mv.x >= -max_mv_abs && raw_mv.x <= max_mv_abs &&
+                              raw_mv.y >= -max_mv_abs && raw_mv.y <= max_mv_abs);
+    const vec2  mv         = clamp(mv_ok ? (raw_mv * ubo.mv_scale - ubo.mv_jitter_cancel) : vec2(0.0),
+                                   vec2(-2.0), vec2(2.0));
+
+    // Bilinearly sampled half-res masks for gentle anti-shimmer & accumulation tracking
+    const vec4 masks = textureLod(s_masks, uv, 0.0);
+    const float reactive    = safe_unit(masks.r);
+    const float disocc      = safe_unit(masks.g);
+    const float luma_instab = safe_unit(masks.b);
+    const float accum       = safe_unit(masks.a);
+
     const vec3  cur_ycocg = rgb_to_ycocg(cur_tm);
     const float safe_peak = clamp(nb_lin_peak * 1.25, 4.0, 65000.0);
 

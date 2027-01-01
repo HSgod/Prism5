@@ -49,7 +49,7 @@ bool is_finite_f(float x) {
 }
 
 bool is_finite_v3(vec3 v) {
-    return is_finite_f(v.x) && is_finite_f(v.y) && is_finite_f(v.z);
+    return all(lessThanEqual(abs(v), vec3(65504.0)));
 }
 
 float rcp_medium(float v) {
