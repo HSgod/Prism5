@@ -1488,7 +1488,7 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
     memset(&ip, 0, sizeof(ip));
     ip.half_mv = pipe->half_mv;
     ip.reconstruct_1800 = cfg.reconstruct_1800 && cfg.upscaler == OPTI_UPSCALER_FSR4_FULL &&
-                          !cfg.rcas_enabled && !cfg.color_grade_enabled && !cfg.split_compare_pct;
+                          !cfg.color_grade_enabled && !cfg.rcas_enabled;
     ip.render_width      = have_pub && pub_key.render_width  > 0u ? pub_key.render_width  : 1920u;
     ip.render_height     = have_pub && pub_key.render_height > 0u ? pub_key.render_height : 1080u;
     ip.output_width      = have_pub && pub_key.output_width  > 0u
@@ -1657,6 +1657,17 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                     }
                 }
                 keep_dmem_valid = 1;
+                if (cfg.reconstruct_1800 && req_upscaler == (uint32_t)OPTI_UPSCALER_FSR4_FULL &&
+                    !cfg.color_grade_enabled && cfg.rcas_enabled &&
+                    dmem->console_model == (uint32_t)OPTI_CONSOLE_BASE) {
+                    const uint64_t recon_thresh =
+                        (pipe->upscaler_type == (uint32_t)OPTI_UPSCALER_FSR4_FULL && pipe->upscaler_recon)
+                            ? (UINT64_C(480) << 20)
+                            : (UINT64_C(425) << 20);
+                    if (keep_dmem.total_free_bytes < recon_thresh) {
+                        ip.reconstruct_1800 = 1u;
+                    }
+                }
                 budget_snap = &eval_dmem;
                 up_budget_snap = budget_snap;
                 {
@@ -1765,9 +1776,10 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
         {
             const int up_latched_fail = failed_request && bd.effective_upscaler != OPTI_UPSCALER_OFF;
             const int up_res_changed =
-                have_pub && pipe->upscaler &&
+                pipe->upscaler &&
                 pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_OFF &&
-                (pipe->upscaler_out_w != ip.output_width || pipe->upscaler_out_h != ip.output_height ||
+                ((have_pub && (pipe->upscaler_out_w != ip.output_width ||
+                               pipe->upscaler_out_h != ip.output_height)) ||
                  pipe->upscaler_recon != ip.reconstruct_1800);
             const int ml_id_changed =
                 pipe->upscaler &&
@@ -1816,6 +1828,7 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                 pipe->upscaler       = NULL;
                 pipe->upscaler_state = NULL;
                 pipe->upscaler_type  = (uint32_t)OPTI_UPSCALER_OFF;
+                pipe->upscaler_recon = 0u;
                 pipe->upscaler_out_w = 0u;
                 pipe->upscaler_out_h = 0u;
 
@@ -1845,7 +1858,9 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                         pipe->upscaler        = nb;
                         pipe->upscaler_state  = ns;
                         pipe->upscaler_type   = nb->type;
-                        pipe->upscaler_recon  = ip.reconstruct_1800;
+                        pipe->upscaler_recon  = (nb->type == (uint32_t)OPTI_UPSCALER_FSR4_FULL)
+                                                    ? ip.reconstruct_1800
+                                                    : 0u;
                         pipe->upscaler_out_w  = ip.output_width;
                         pipe->upscaler_out_h  = ip.output_height;
                         pipe->failed_up_type  = (uint32_t)OPTI_UPSCALER_OFF;
@@ -1860,6 +1875,7 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                         pipe->upscaler        = opti_backend_find((uint32_t)OPTI_UPSCALER_OFF);
                         pipe->upscaler_state  = NULL;
                         pipe->upscaler_type   = (uint32_t)OPTI_UPSCALER_OFF;
+                        pipe->upscaler_recon  = 0u;
                         pipe->failed_up_type  = bd.effective_upscaler;
                         pipe->failed_up_gen   = cfg.generation;
                         pipe->failed_up_w     = ip.output_width;
@@ -2999,6 +3015,8 @@ int opti_gpu_on_frame_after(void *user, OptiFrameInputs *inputs) {
          * because PSSR runs post-FX only (no replacement upscaler pass). */
         const int      allow_skip_orig =
             (rt_cfg.skip_original_upscaler &&
+             !inputs->dcb_split_keep_orig &&
+             !(pipe->upscaler_recon && rt_cfg.split_compare_pct > 0u) &&
              pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_OFF &&
              pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_PSSR)
                 ? 1
@@ -3205,6 +3223,8 @@ int opti_gpu_on_frame_after(void *user, OptiFrameInputs *inputs) {
         const uint64_t splice_fence_va = sync_splice_fence_va(pipe);
         const int      allow_skip_orig =
             (rt_cfg.skip_original_upscaler &&
+             !inputs->dcb_split_keep_orig &&
+             !(pipe->upscaler_recon && rt_cfg.split_compare_pct > 0u) &&
              pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_OFF &&
              pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_PSSR)
                 ? 1
@@ -3297,6 +3317,8 @@ int opti_gpu_on_frame_after(void *user, OptiFrameInputs *inputs) {
         if (pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_OFF &&
             pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_PSSR &&
             rt_cfg.skip_original_upscaler &&
+            !inputs->dcb_split_keep_orig &&
+            !(pipe->upscaler_recon && rt_cfg.split_compare_pct > 0u) &&
             inputs->dcb_ptr_before != NULL &&
             orig_end != NULL &&
             orig_end > inputs->dcb_ptr_before &&

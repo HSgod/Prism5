@@ -257,7 +257,8 @@ void opti_gpu_fill_upscale_ubo_ex(OptiUpscaleUbo        *ubo,
                           (inputs->depth_inverted ? 4u : 0u) |
                           ((split_pct > 0u &&
                             cfg->upscaler != (uint32_t)OPTI_UPSCALER_PSSR &&
-                            cfg->skip_original_upscaler != 0u)
+                            cfg->skip_original_upscaler != 0u &&
+                            inputs->dcb_split_keep_orig == 0u)
                                ? 8u
                                : 0u) |
                           (split_pct << 8u);
@@ -4016,11 +4017,18 @@ const OptiBackend g_opti_backend_fsr31_sharp = {
  * Backend 3: FSR 3.1.6 Ultra (BYO FSR 4 INT8 / ML Pack if present; else MIT FSR 3.1.6+ Ultra Anti-Shimmer)
  * ========================================================================= */
 static uint64_t fsr4_full_estimate_vram(const OptiBackendInitParams *p) {
-    const uint32_t ow     = (p && p->output_width  > 0u) ? p->output_width  : 3840u;
-    const uint32_t oh     = (p && p->output_height > 0u) ? p->output_height : 2160u;
+    uint32_t       ow     = (p && p->output_width  > 0u) ? p->output_width  : 3840u;
+    uint32_t       oh     = (p && p->output_height > 0u) ? p->output_height : 2160u;
     const char    *dir    = (p && p->custom_shader_dir && p->custom_shader_dir[0])
                                 ? p->custom_shader_dir
                                 : OPTI_DEFAULT_SHADERS_DIR;
+    if (p && p->reconstruct_1800 == 1u && ow == 3840u && oh == 2160u &&
+        p->render_width > 0u && p->render_height > 0u &&
+        p->render_width <= 3200u && p->render_height <= 1800u &&
+        pack_has_fsr4i8_model(dir, "fsr4_full") && !pack_has_d4rk_model(dir, "fsr4_full")) {
+        ow = 3200u;
+        oh = 1800u;
+    }
     const uint64_t ml_est = byo_ml_pack_estimate_vram(dir, "fsr4_full", ow, oh);
     if (ml_est > 0u && (!p || p->vram_budget_bytes == 0u || ml_est <= p->vram_budget_bytes)) {
         return ml_est;

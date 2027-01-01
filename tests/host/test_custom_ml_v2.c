@@ -1674,6 +1674,22 @@ static OPTI_TEST_NOINLINE void test_fsr4_recon_1800_slot_guard(void) {
     assert(opti_gpu_worker_tick(pipe, &cfg, &dmem) == 0);
     assert(pipe->upscaler_type == (uint32_t)OPTI_UPSCALER_FSR4_FULL);
     assert(pipe->upscaler_recon == 1u && pipe->upscaler_state != NULL);
+    /* Verify fsr4_full_estimate_vram honors reconstruct_1800 (235 MiB vs 336 MiB). */
+    {
+        OptiBackendInitParams est_ip;
+        memset(&est_ip, 0, sizeof(est_ip));
+        est_ip.render_width     = 2848u;
+        est_ip.render_height    = 1600u;
+        est_ip.output_width     = 3840u;
+        est_ip.output_height    = 2160u;
+        est_ip.console_model    = (uint32_t)OPTI_CONSOLE_BASE;
+        est_ip.reconstruct_1800 = 1u;
+        assert(g_opti_backend_fsr4_full.estimate_vram_bytes(&est_ip) ==
+               opti_fsr4i8_estimate_vram_bytes(3200u, 1800u));
+        est_ip.reconstruct_1800 = 0u;
+        assert(g_opti_backend_fsr4_full.estimate_vram_bytes(&est_ip) ==
+               opti_fsr4i8_estimate_vram_bytes(3840u, 2160u));
+    }
     opti_gpu_upscaler_get_ml_info(pipe->upscaler_state, &info);
     assert(info.loaded && strstr(info.detail, "1800p") != NULL);
     opti_gpu_upscaler_set_host_tpatch_mode(pipe->upscaler_state, 1);
@@ -1855,6 +1871,88 @@ static OPTI_TEST_NOINLINE void test_fsr4_recon_1800_slot_guard(void) {
     f.dcb_ptr_before = &dcb[8];
     f.dcb_ptr_after  = cb.up;
     assert(opti_gpu_on_frame_after(pipe, &f) == 1);
+
+    /* With recon_1800 active and split_compare_pct > 0, skip_original_upscaler
+     * must NOT nop/skip the original upscaler (left half relies on it). */
+    pipe->gpu_tail_fence_mem = pipe->last_submitted_tail_fence;
+    cfg.skip_original_upscaler = 1u;
+    cfg.split_compare_pct      = 50u;
+    assert(opti_gpu_worker_tick(pipe, &cfg, &dmem) == 0);
+    assert(pipe->upscaler_recon == 1u);
+    dcb[8]  = 0xC0031500u;
+    dcb[9]  = 480u;
+    dcb[10] = 270u;
+    dcb[11] = 1u;
+    dcb[12] = 1u;
+    dcb[13] = 0xFFFF1000u;
+    dcb[14] = 0xFFFF1000u;
+    dcb[15] = 0xFFFF1000u;
+    ml_test_build_frame(&f, 2560u, 1440u, 3840u, 2160u, 6u, 8u);
+    cb.up = &dcb[16];
+    f.agc_dcb = &cb;
+    f.dcb_ptr_before = &dcb[8];
+    f.dcb_ptr_after  = cb.up;
+    assert(opti_gpu_on_frame_after(pipe, &f) == 1);
+    assert(pipe->stat_skipped_orig == 0u);
+    assert(dcb[8] == 0xC0031500u);
+
+    /* With a published 4K frame (have_pub=1), test Base PS5 tight-DMEM reconstruct_1800
+     * precedence over rcas_enabled, 425/480 MiB hysteresis, and self-credited non-oscillation. */
+    {
+        OptiDmemSnapshot tight_dmem = dmem;
+        OptiConfig       tight_cfg  = cfg;
+        pipe->gpu_tail_fence_mem      = pipe->last_submitted_tail_fence;
+        tight_cfg.rcas_enabled        = 1u;
+        tight_cfg.split_compare_pct   = 50u;
+        tight_dmem.ownership_sampled  = 1u;
+        tight_dmem.vk_at_probe        = pipe->upscaler_vram_bytes;
+        /* True-free = 105 + 235 = 340 MiB (< 425 MiB) -> stays 1800p recon even with rcas=1. */
+        tight_dmem.total_free_bytes   = UINT64_C(105) << 20;
+        tight_dmem.largest_free_bytes = UINT64_C(105) << 20;
+        tight_dmem.safe_budget_bytes  = UINT64_C(84) << 20;
+        assert(opti_gpu_worker_tick(pipe, &tight_cfg, &tight_dmem) == 0);
+        assert(pipe->upscaler_type == (uint32_t)OPTI_UPSCALER_FSR4_FULL);
+        assert(pipe->upscaler_recon == 1u);
+        assert(pipe->oom_fallback == 0u);
+
+        /* Hysteresis hold: true-free = 215 + 235 = 450 MiB (< 480 MiB) -> stays 1800p recon. */
+        tight_dmem.vk_at_probe        = pipe->upscaler_vram_bytes;
+        tight_dmem.total_free_bytes   = UINT64_C(215) << 20;
+        tight_dmem.largest_free_bytes = UINT64_C(215) << 20;
+        tight_dmem.safe_budget_bytes  = UINT64_C(172) << 20;
+        assert(opti_gpu_worker_tick(pipe, &tight_cfg, &tight_dmem) == 0);
+        assert(pipe->upscaler_type == (uint32_t)OPTI_UPSCALER_FSR4_FULL && pipe->oom_fallback == 0u);
+        assert(pipe->upscaler_recon == 1u);
+
+        /* Exit hysteresis at >= 480 MiB true-free (raw 265 + 235 = 500 MiB) -> native 4K + RCAS. */
+        tight_dmem.vk_at_probe        = pipe->upscaler_vram_bytes;
+        tight_dmem.total_free_bytes   = UINT64_C(265) << 20;
+        tight_dmem.largest_free_bytes = UINT64_C(265) << 20;
+        tight_dmem.safe_budget_bytes  = UINT64_C(212) << 20;
+        assert(opti_gpu_worker_tick(pipe, &tight_cfg, &tight_dmem) == 0);
+        assert(pipe->upscaler_type == (uint32_t)OPTI_UPSCALER_FSR4_FULL && pipe->oom_fallback == 0u);
+        assert(pipe->upscaler_recon == 0u);
+
+        /* Non-oscillation: native 4K (~336 MiB) active + raw free 364 MiB
+         * (true self-credited free = 700 MiB >= 425 MiB) -> MUST stay native 4K (no flap!). */
+        tight_dmem.vk_at_probe        = pipe->upscaler_vram_bytes;
+        tight_dmem.total_free_bytes   = UINT64_C(364) << 20;
+        tight_dmem.largest_free_bytes = UINT64_C(364) << 20;
+        tight_dmem.safe_budget_bytes  = UINT64_C(291) << 20;
+        assert(opti_gpu_worker_tick(pipe, &tight_cfg, &tight_dmem) == 0);
+        assert(pipe->upscaler_type == (uint32_t)OPTI_UPSCALER_FSR4_FULL && pipe->oom_fallback == 0u);
+        assert(pipe->upscaler_recon == 0u);
+
+        /* Re-enter tight-DMEM (< 425 MiB): raw free 64 + 336 = 400 MiB -> drops cleanly to 1800p! */
+        tight_dmem.vk_at_probe        = pipe->upscaler_vram_bytes;
+        tight_dmem.total_free_bytes   = UINT64_C(64) << 20;
+        tight_dmem.largest_free_bytes = UINT64_C(64) << 20;
+        tight_dmem.safe_budget_bytes  = UINT64_C(51) << 20;
+        assert(opti_gpu_worker_tick(pipe, &tight_cfg, &tight_dmem) == 0);
+        assert(pipe->upscaler_type == (uint32_t)OPTI_UPSCALER_FSR4_FULL && pipe->oom_fallback == 0u);
+        assert(pipe->upscaler_recon == 1u);
+    }
+
     pipe->gpu_tail_fence_mem = pipe->last_submitted_tail_fence;
     assert(opti_gpu_pipeline_shutdown_checked(pipe));
     free(pipe);
