@@ -274,6 +274,24 @@ void main() {
         }
         barrier();
         if (p.x >= 3840 || p.y >= 2160) return;
+        const uint r_split_pct = (ubo.rcas_flags >> 8u) & 0xFFu;
+        const int  r_split_x   = (r_split_pct > 0u && r_split_pct < 100u)
+                                     ? clamp(int((3840u * r_split_pct) / 100u), 1, 3838)
+                                     : -1;
+        if (r_split_x >= 0) {
+            if (p.x < r_split_x)
+                return;
+            if (p.x == r_split_x || p.x == r_split_x + 1) {
+                const float div_a = (ubo.rcas_flags & 2u) != 0u ? imageLoad(rw_rcas_output, p).a : 1.0;
+                const bool  ae    = (ubo.fsr_flags & 2u) != 0u;
+                const float ie    = ae ? texelFetch(r_input_exposure, ivec2(0), 0).r : 1.0;
+                const float pre   = max(ubo.pre_exposure, 1e-6);
+                const float ev    = ae ? max(((ie > 1e-6 && ie <= 65504.0) ? ie : 1.0) / pre, 1e-6) : pre;
+                const float div_v = clamp(2.0 / max(ev, 1e-4), 2.0, 64.0);
+                imageStore(rw_rcas_output, p, vec4(vec3(div_v), div_a));
+                return;
+            }
+        }
         vec3 rgb = cache_ok ? recon_1800_cached(p, patch_base, patch_w) : recon_1800(p);
         if (!is_finite_v3(rgb)) return;
         float a = (ubo.rcas_flags & 2u) != 0u ? imageLoad(rw_rcas_output, p).a : 1.0;
@@ -292,10 +310,12 @@ void main() {
             return; // Left half: preserve untouched original Before image
         if (p.x == split_x || p.x == split_x + 1) {
             const float div_a = ((ubo.rcas_flags & 2u) != 0u) ? imageLoad(rw_rcas_output, p).a : 1.0;
-            const float exp_s = (ubo.pre_exposure > 1.0 && ubo.pre_exposure <= 65504.0)
-                                    ? min(ubo.pre_exposure, 16.0)
-                                    : 1.0;
-            imageStore(rw_rcas_output, p, vec4(vec3(2.0 * exp_s), div_a));
+            const bool  ae    = (ubo.fsr_flags & 2u) != 0u;
+            const float ie    = ae ? texelFetch(r_input_exposure, ivec2(0), 0).r : 1.0;
+            const float pre   = max(ubo.pre_exposure, 1e-6);
+            const float ev    = ae ? max(((ie > 1e-6 && ie <= 65504.0) ? ie : 1.0) / pre, 1e-6) : pre;
+            const float div_v = clamp(2.0 / max(ev, 1e-4), 2.0, 64.0);
+            imageStore(rw_rcas_output, p, vec4(vec3(div_v), div_a));
             return;
         }
     }
