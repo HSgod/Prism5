@@ -12215,6 +12215,76 @@ static OPTI_TEST_NOINLINE void test_splice_role_alias_and_subdisplay_display_pas
     printf("[PASS] test_splice_role_alias_and_subdisplay_display_pass_guards\n");
 }
 
+static OPTI_TEST_NOINLINE void test_sh2_halfres_reject_and_4k_array_slice0_arm(void) {
+    static uint32_t tbl_sh2_half[1024];
+    static uint32_t tbl_sh2_4k[1024];
+    static uint32_t dcb_half_only[128];
+    static uint32_t dcb_half_then_4k[128];
+    static uint32_t dcb_4k_then_half[128];
+    OptiFrameInputs cap;
+    uint32_t        i;
+    int             armed;
+
+    for (i = 0u; i < 16u; ++i) {
+        g_split_fake_our_ib[i] = 0x80000000u;
+    }
+
+    /* Live SH2 PPSA08709 v01.007.000 Performance-mode half-res pass:
+     * 240x135 dispatch, 1424x800 -> 1920x1080 color/out with 2848x1600 depth+mv (> out!). */
+    memset(tbl_sh2_half, 0, sizeof(tbl_sh2_half));
+    make_gfx10_tsharp_sw(&tbl_sh2_half[0u / 4u],  UINT64_C(0x7500000000), 1424u, 800u,  0x47u, 27u);
+    make_gfx10_tsharp_sw(&tbl_sh2_half[32u / 4u], UINT64_C(0x7510000000), 2848u, 1600u, 0x16u, 11u);
+    make_gfx10_tsharp_sw(&tbl_sh2_half[64u / 4u], UINT64_C(0x7520000000), 2848u, 1600u, 0x41u, 11u);
+    make_gfx10_tsharp_sw(&tbl_sh2_half[96u / 4u], UINT64_C(0x7530000000), 1920u, 1080u, 0x47u, 27u);
+
+    /* Live SH2 PPSA08709 true main UE5 TSR pass:
+     * 480x270 dispatch, 2848x1600 -> 3840x2160, output is 2D_ARRAY (type=13, z=3, swz=27, dcc=0). */
+    memset(tbl_sh2_4k, 0, sizeof(tbl_sh2_4k));
+    make_gfx10_tsharp_sw(&tbl_sh2_4k[0u / 4u],  UINT64_C(0x7600000000), 2848u, 1600u, 0x24u, 27u);
+    make_gfx10_tsharp_sw(&tbl_sh2_4k[32u / 4u], UINT64_C(0x7610000000), 2848u, 1600u, 0x16u, 11u);
+    make_gfx10_tsharp_sw(&tbl_sh2_4k[64u / 4u], UINT64_C(0x7620000000), 2848u, 1600u, 0x41u, 11u);
+    make_gfx10_tsharp_sw(&tbl_sh2_4k[96u / 4u], UINT64_C(0x7630000000), 3840u, 2160u, 0x24u, 27u);
+    tbl_sh2_4k[96u / 4u + 3u] = (tbl_sh2_4k[96u / 4u + 3u] & 0x0FFFFFFFu) | (13u << 28);
+    tbl_sh2_4k[96u / 4u + 4u] = (tbl_sh2_4k[96u / 4u + 4u] & ~0x1FFFu) | 2u; /* depth=3 (z-1=2) */
+
+    ta_fill_nop1(dcb_half_only, 128u);
+    ta_put_dispatch(dcb_half_only, 0u, tbl_sh2_half, 240u, 135u);
+
+    ta_fill_nop1(dcb_half_then_4k, 128u);
+    ta_put_dispatch(dcb_half_then_4k, 0u, tbl_sh2_half, 240u, 135u);
+    ta_put_dispatch(dcb_half_then_4k, 20u, tbl_sh2_4k, 480u, 270u);
+
+    ta_fill_nop1(dcb_4k_then_half, 128u);
+    ta_put_dispatch(dcb_4k_then_half, 0u, tbl_sh2_4k, 480u, 270u);
+    ta_put_dispatch(dcb_4k_then_half, 20u, tbl_sh2_half, 240u, 135u);
+
+    /* 1. Half-res 1920x1080 pass with 2848x1600 depth+mv must NEVER arm. */
+    armed = ta_run_probe_dcb("PPSA08709", 0u, dcb_half_only, 128u, 5u, &cap);
+    assert(armed == 0 && cap.output_width == 0u && cap.output_height == 0u);
+
+    /* 2. SH2 PPSA08709 arms the true 480x270 2848x1600->3840x2160 TSR pass in both orders,
+     *    rewrites output T# from 2D_ARRAY(13) -> 2D(9) slice-0 (depth=0), and forces keep_orig=1. */
+    armed = ta_run_probe_dcb("PPSA08709", 0u, dcb_half_then_4k, 128u, 5u, &cap);
+    assert(armed == 1 && cap.render_width == 2848u && cap.render_height == 1600u);
+    assert(cap.output_width == 3840u && cap.output_height == 2160u);
+    assert(opti_tsharp_img_type(cap.output.words) == 9u);
+    assert((cap.output.words[4] & 0x1FFFu) == 0u);
+    assert(cap.dcb_split_keep_orig == 1u);
+
+    armed = ta_run_probe_dcb("PPSA08709", 0u, dcb_4k_then_half, 128u, 5u, &cap);
+    assert(armed == 1 && cap.render_width == 2848u && cap.render_height == 1600u);
+    assert(cap.output_width == 3840u && cap.output_height == 2160u);
+    assert(opti_tsharp_img_type(cap.output.words) == 9u);
+    assert((cap.output.words[4] & 0x1FFFu) == 0u);
+    assert(cap.dcb_split_keep_orig == 1u);
+
+    /* 3. Unrelated title must NOT opt into SH2 2D_ARRAY slice-0 reinterpretation. */
+    armed = ta_run_probe_dcb("PPSA99999", 0u, dcb_half_then_4k, 128u, 5u, &cap);
+    assert(armed == 0 && cap.output_width == 0u && cap.output_height == 0u);
+
+    printf("[PASS] test_sh2_halfres_reject_and_4k_array_slice0_arm\n");
+}
+
 int main(void) {
     test_title_id_validation();
     test_embedded_profiles_and_resolution();
@@ -12277,6 +12347,7 @@ int main(void) {
     test_rg16f_mv_engine_gate();
     test_ue5_cbv_active_drs_viewport_and_no_drs_reset();
     test_splice_role_alias_and_subdisplay_display_pass_guards();
-    printf("ALL 61 ADAPTER UNIT TEST SUITES PASSED!\n");
+    test_sh2_halfres_reject_and_4k_array_slice0_arm();
+    printf("ALL 62 ADAPTER UNIT TEST SUITES PASSED!\n");
     return 0;
 }

@@ -213,6 +213,7 @@ typedef struct OptiFrameInputs {
     uint8_t   dcb_split_skip_orig; /* Out: 1 = caller should skip original upscaler dispatch */
     uint8_t   dcb_split_coalesced;        /* Out: 1 = dcb_split_ib_va embeds [orig_pre | our_IB1 | orig_post | tail_fence] */
     uint8_t   dcb_split_coalesced_chains; /* Out: 1 = dcb_split_ib_va also embeds dcb_split_chain_vas[0..count-1] */
+    uint8_t   dcb_split_keep_orig;        /* In:  1 = keep original dispatch running first (e.g. 2D_ARRAY slice-0 overwrite) */
     uint32_t *dcb_splice_pkt;      /* Sealed-DCB 5-dword PKT3_DISPATCH_DIRECT site */
     uint64_t  dcb_split_ib_va;     /* Out: GPU-mapped our_IB1 VA ready for SubmitDcb/MultiDcbs */
     uint32_t  dcb_split_ib_words;  /* Out: dword count of our_IB1 */

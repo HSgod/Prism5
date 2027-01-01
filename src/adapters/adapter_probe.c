@@ -100,6 +100,9 @@
 #define OPTI_PROBE_FG_APPEND_MAX_BATCH  65u
 #define OPTI_PROBE_COALESCE_MAX_CHAINS  32u
 
+static int opti_probe_fsr_requested(void);
+static int opti_probe_sh2_array_out(void);
+
 /*
  * GFX10 / PS5 RDNA2 IMG_FORMAT codes:
  * Includes BOTH hardware-verified PS5 silicon codes (ps5vk_image.c) AND
@@ -3362,8 +3365,9 @@ static void opti_probe_eval_dispatch(OptiProbeWalker *wk,
         const uint32_t mv_h          = (mv_idx >= 0)  ? wk->disp_cands[mv_idx].height  : (inh_mv  ? inh_mv->height  : 0u);
         const int      col_render_ok =
             !(dep_w > 0u && dep_h > 0u && dep_w == mv_w && dep_h == mv_h &&
-              dep_w < out_w && dep_h < out_h &&
-              (col_w * 5u < dep_w * 4u || col_h * 5u < dep_h * 4u));
+              (dep_w > out_w || dep_h > out_h ||
+               (dep_w < out_w && dep_h < out_h &&
+                (col_w * 5u < dep_w * 4u || col_h * 5u < dep_h * 4u))));
         int      dcc_ok         = (opti_tsharp_dcc_rank(wk->disp_cands[out_idx].desc.words) < 2);
         int      split_ok       = 0;
         int      out_eligible   = 0;
@@ -3493,10 +3497,35 @@ static void opti_probe_eval_dispatch(OptiProbeWalker *wk,
         if (!role_bases_distinct || chain_blocked_sub) {
             out_eligible = 0;
         }
-        if (out_eligible && is_2d_col_out && dcc_ok && col_render_ok) {
-            score += 16000u;
-            if (split_ok) {
-                score += 8000u;
+        {
+            const uint32_t *out_w_desc = wk->disp_cands[out_idx].desc.words;
+            const int       out_slice0_ok =
+                (opti_probe_sh2_array_out() &&
+                 color_is_2d && out_is_array &&
+                 (out_w_desc[4] & 0x1FFF0000u) == 0u &&
+                 (out_w_desc[3] & 0xFF000u) == 0u &&
+                 out_w_desc[6] == 0u && out_w_desc[7] == 0u &&
+                 opti_tsharp_swizzle_mode(out_w_desc) == 27u &&
+                 gx == 480u && gy16 == 270u &&
+                 out_w == 3840u && out_h == 2160u &&
+                 (wk->disp_cands[out_idx].data_format == 0x24u ||
+                  wk->disp_cands[out_idx].data_format == 0x47u) &&
+                 strict_up && is_tsr_scale &&
+                 col_w >= 960u && col_h >= 540u &&
+                 dep_w > 0u && dep_w == mv_w && dep_h == mv_h &&
+                 opti_probe_fsr_requested())
+                    ? 1
+                    : 0;
+            if (out_eligible && is_2d_col_out && dcc_ok && col_render_ok) {
+                score += 16000u;
+                if (split_ok) {
+                    score += 8000u;
+                }
+            } else if (out_eligible && out_slice0_ok && dcc_ok && col_render_ok) {
+                score += 14000u;
+                if (split_ok) {
+                    score += 8000u;
+                }
             }
         }
         cluster_hit = 1;
@@ -6792,6 +6821,7 @@ typedef struct OptiProbeState {
     int                multi_acb_got_hooked;
     uint8_t            is_ue_engine;
     uint8_t            pbz_base;
+    uint8_t            sh2_array_out;
     uint8_t            pbz_array_rejected;
     uint32_t           pbz_idle_flips;
     uint32_t           lazy_pending_mask;
@@ -6818,6 +6848,10 @@ static int opti_probe_fsr_requested(void) {
     const uint32_t up = __atomic_load_n(&g_probe_state.ctx.config->upscaler, __ATOMIC_RELAXED);
     return up == OPTI_UPSCALER_FSR31 || up == OPTI_UPSCALER_FSR31_SHARP ||
            up == OPTI_UPSCALER_FSR4_FULL;
+}
+
+static int opti_probe_sh2_array_out(void) {
+    return __atomic_load_n(&g_probe_state.sh2_array_out, __ATOMIC_RELAXED) != 0u ? 1 : 0;
 }
 
 static void opti_probe_note_pbz_array(const OptiProbeClusterInfo *cl) {
@@ -6962,6 +6996,27 @@ static int opti_probe_single_color_slice(const OptiProbeClusterInfo *cl) {
            cl->role[0].base_va != cl->role[3].base_va;
 }
 
+static int opti_probe_single_output_slice(const OptiProbeClusterInfo *cl) {
+    const uint32_t *w = cl->role[3].desc.words;
+    if (!opti_probe_sh2_array_out() ||
+        opti_tsharp_img_type(w) != 13u ||
+        (w[4] & 0x1FFF0000u) != 0u ||
+        (w[3] & 0xFF000u) != 0u ||
+        w[6] != 0u || w[7] != 0u ||
+        opti_tsharp_swizzle_mode(w) != 27u ||
+        !opti_probe_fsr_requested()) {
+        return 0;
+    }
+    return cl->gx == 480u && cl->gy == 270u &&
+           cl->role[3].width == 3840u && cl->role[3].height == 2160u &&
+           (cl->role[3].fmt == 0x24u || cl->role[3].fmt == 0x47u) &&
+           opti_tsharp_img_type(cl->role[0].desc.words) == 9u &&
+           cl->role[0].width >= 960u && cl->role[0].height >= 540u &&
+           cl->role[0].width < 3840u && cl->role[0].height < 2160u &&
+           cl->role[1].width > 0u && cl->role[1].width == cl->role[2].width &&
+           cl->role[1].height == cl->role[2].height;
+}
+
 static int opti_probe_cluster_can_splice_dcb(const OptiProbeClusterInfo *cl,
                                              uint32_t                   *rw_out,
                                              uint32_t                   *rh_out,
@@ -6996,7 +7051,8 @@ static int opti_probe_cluster_can_splice_dcb(const OptiProbeClusterInfo *cl,
         cl->role[2].base_va == cl->role[3].base_va ||
         (opti_tsharp_img_type(cl->role[0].desc.words) != 9u &&
          !opti_probe_single_color_slice(cl)) ||
-        opti_tsharp_img_type(cl->role[3].desc.words) != 9u ||
+        (opti_tsharp_img_type(cl->role[3].desc.words) != 9u &&
+         !opti_probe_single_output_slice(cl)) ||
         opti_tsharp_dcc_rank(cl->role[3].desc.words) >= 2 ||
         cl->pkt_va == 0u || (cl->pkt_va & 3u) != 0u ||
         !opti_mem_is_readable(cl->pkt_va, 5u * sizeof(uint32_t))) {
@@ -7041,8 +7097,9 @@ static int opti_probe_cluster_can_splice_dcb(const OptiProbeClusterInfo *cl,
     if (cl->role[1].width > 0u && cl->role[1].height > 0u &&
         cl->role[1].width == cl->role[2].width &&
         cl->role[1].height == cl->role[2].height &&
-        cl->role[1].width < ow && cl->role[1].height < oh &&
-        (rw * 5u < cl->role[1].width * 4u || rh * 5u < cl->role[1].height * 4u)) {
+        (cl->role[1].width > cl->role[3].width || cl->role[1].height > cl->role[3].height ||
+         (cl->role[1].width < ow && cl->role[1].height < oh &&
+          (rw * 5u < cl->role[1].width * 4u || rh * 5u < cl->role[1].height * 4u)))) {
         return 0;
     }
     dw = __atomic_load_n(&g_probe_state.disp_w, __ATOMIC_RELAXED);
@@ -7229,6 +7286,11 @@ static int opti_probe_try_splice_cluster(const OptiProbeClusterInfo *cl,
     in.depth            = cl->role[1].desc;
     in.motion_vectors   = cl->role[2].desc;
     in.output           = cl->role[3].desc;
+    if (opti_tsharp_img_type(in.output.words) == 13u) {
+        in.output.words[3]     = (in.output.words[3] & 0x0FFFFFFFu) | (9u << 28);
+        in.output.words[4]    &= ~0x1FFFu;
+        in.dcb_split_keep_orig = 1u;
+    }
     in.render_width     = rw;
     in.render_height    = rh;
     in.output_width     = ow;
@@ -8383,9 +8445,7 @@ static int opti_probe_should_sample_wc(uint32_t wc,
             return 1;
         }
         return opti_probe_discovery_due(sample_idx, misses,
-            large_n != 0u && g_probe_state.pbz_base &&
-            __atomic_load_n(&g_probe_state.pbz_array_rejected, __ATOMIC_RELAXED) &&
-            opti_probe_fsr_requested());
+            large_n != 0u && opti_probe_fsr_requested());
     }
 }
 
@@ -11272,6 +11332,12 @@ static int opti_probe_install(OptiAdapterContext *ctx) {
     g_probe_state.ctx                = *ctx;
     g_probe_state.pbz_base = (ctx->console_model == (uint32_t)OPTI_CONSOLE_BASE &&
                               ctx->title_id && strcmp(ctx->title_id, "PPSA34579") == 0);
+    g_probe_state.sh2_array_out =
+        (ctx->title_id &&
+         (strcmp(ctx->title_id, "PPSA08709") == 0 ||
+          strcmp(ctx->title_id, "PPSA08710") == 0))
+            ? 1u
+            : 0u;
     __atomic_store_n(&g_probe_hfw07,
                      (uint32_t)opti_hfw07_scope(ctx->title_id, ctx->game_version,
                                                 ctx->console_model),
