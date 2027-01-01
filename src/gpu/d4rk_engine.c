@@ -919,7 +919,7 @@ uint32_t opti_d4rk_build_net_plan(const OptiD4rkShape       *shape,
             memset(it, 0, sizeof(*it));
             it->shader_id           = 3u;
             it->gx                  = flat_gx;
-            it->gy                  = 1u;
+            it->gy                  = 16u; /* Four tokens per group, 64 per X tile. */
             it->gz                  = 1u;
             it->pc.layer_idx        = i;
             it->pc.mode             = OPTI_D4RK_PM_OUT_PROJ;
@@ -934,13 +934,13 @@ uint32_t opti_d4rk_build_net_plan(const OptiD4rkShape       *shape,
             it->pc.active_wh        = act_wh;
         }
 
-        /* 4. Fused Chunked MLP (4 KiB LDS, NO Norm2 before MLP) -> ActA[mlp_dst_off] */
+        /* 4. Fused Chunked MLP (256 B LDS, NO Norm2 before MLP) -> ActA[mlp_dst_off] */
         {
             OptiD4rkDispatchItem *it = &out_items[n++];
             memset(it, 0, sizeof(*it));
             it->shader_id           = 3u;
             it->gx                  = flat_gx;
-            it->gy                  = 1u;
+            it->gy                  = 16u; /* Four tokens per group, 64 per X tile. */
             it->gz                  = 1u;
             it->pc.layer_idx        = i;
             it->pc.mode             = OPTI_D4RK_PM_CHUNK_MLP;

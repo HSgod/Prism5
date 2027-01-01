@@ -8,9 +8,8 @@
 //   mode 0 (OUT_PROJ)  : y = f16(bo + sum_h ao[h] @ W_o[h]) + f16(x0) -> ActB[y_off]
 //   mode 1 (CHUNK_MLP) : out = y + b2 + sum_ch gelu(y @ W1[ch] + b1[ch]) @ W2[ch] -> ActA[dst_off]
 //                        (NO Norm2 before MLP — exact d4r Preset K; folded g2 in W1)
-// Workgroup: 64x1, 4 KiB per-thread LDS slice (s_h[64*16], zero barriers needed),
-// 0 private arrays, < 28 VGPRs, 0 subgroup ops, 0 OpIsNan/OpIsInf/tanh.
-
+// 16 lanes per token. Dispatch ceil(active tokens / 64) x 16 groups.
+// Inactive lanes duplicate token zero through both barriers and never store.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) buffer ActA { uint data[]; } buf_a;
@@ -36,7 +35,7 @@ layout(push_constant) uniform D4rkNetPush {
     uint active_wh;
 } pc;
 
-shared uint s_h[64u * 16u]; // 4096 B (4 KiB LDS, per-thread hidden chunk of 32 f16s)
+shared uint s_h[64];
 
 uint layer_off_f16(uint slot) {
     return buf_w.data[pc.offsets_word_off + pc.layer_idx * 108u + slot];
@@ -66,23 +65,22 @@ vec2 d4r_gelu(vec2 x) {
 void main() {
     const uint act_w = pc.active_wh & 0xFFFFu;
     const uint act_h = (pc.active_wh >> 16u) & 0xFFFFu;
-    const uint idx   = gl_GlobalInvocationID.x;
-    if (act_w == 0u || act_h == 0u || idx >= act_w * act_h) {
-        return;
-    }
-
-    const uint tx  = idx % act_w;
-    const uint ty  = idx / act_w;
-    const uint tok = ty * pc.w + tx;
-    const uint C   = pc.c_dim;
-    const uint HC  = C >> 1u;
+    if (act_w == 0u || act_h == 0u) return;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 15u;
+    const uint idx = gl_WorkGroupID.x * 64u + gl_WorkGroupID.y * 4u + (tid >> 4u);
+    const bool valid = idx < act_w * act_h;
+    const uint tok = valid ? (idx / act_w) * pc.w + idx % act_w : 0u;
+    const uint C = pc.c_dim;
+    const uint HC = C >> 1u;
 
     if (pc.mode == 0u) {
         // OUT_PROJ: y = f16(bo + sum_h ao[h] @ W_o[h]) + f16(x0) -> ActB[y_off]
         const uint bo_w    = layer_off_f16(1u) >> 1u;
         const uint x0_base = pc.src_off + tok * HC;
         const uint y_base  = pc.y_off + tok * HC;
-        for (uint dp = 0u; dp < HC; ++dp) {
+        if (!valid) return;
+        for (uint dp = lane; dp < HC; dp += 16u) {
             const uint oc0 = dp * 2u;
             vec2 bv = unpackHalf2x16(buf_w.data[bo_w + dp]);
             float a0 = bv.x;
@@ -101,50 +99,46 @@ void main() {
             buf_b.data[y_base + dp] = packHalf2x16(clamp_f16(proj16 + x0_16));
         }
     } else {
-        // CHUNK_MLP: fused C/8 hidden chunks of 32 channels each in thread-private 4 KiB LDS slice
-        const uint tid      = gl_LocalInvocationID.x;
-        const uint h_base   = tid * 16u;
-        const uint b2_w     = layer_off_f16(3u) >> 1u;
-        const uint y_base   = pc.y_off + tok * HC;
+        // Preset K has at most 160 channels. Preserve stock half rounding
+        // between chunks, with one final ActA write per channel pair.
+        uint partial[5];
+        const uint b2_w = layer_off_f16(3u) >> 1u;
+        const uint y_base = pc.y_off + tok * HC;
         const uint dst_base = pc.dst_off + tok * HC;
-        const uint nch      = C >> 3u;
-
-        for (uint ch = 0u; ch < nch; ++ch) {
+        for (uint ch = 0u; ch < (C >> 3u); ++ch) {
             const uint w1_w = layer_off_f16(44u + 3u * ch) >> 1u;
             const uint b1_w = layer_off_f16(45u + 3u * ch) >> 1u;
             const uint w2_w = layer_off_f16(46u + 3u * ch) >> 1u;
-
-            // Compute 32 hidden activations -> d4r_gelu -> store into this thread's 16-dword LDS slice
-            for (uint hp = 0u; hp < 16u; ++hp) {
-                const uint hc0 = hp * 2u;
-                vec2 bv = unpackHalf2x16(buf_w.data[b1_w + hp]);
-                float h0 = bv.x;
-                float h1 = bv.y;
-                for (uint kp = 0u; kp < HC; ++kp) {
-                    uint yv = buf_b.data[y_base + kp];
-                    h0 = d2(yv, buf_w.data[w1_w + kp * 32u + hc0], h0);
-                    h1 = d2(yv, buf_w.data[w1_w + kp * 32u + hc0 + 1u], h1);
-                }
-                s_h[h_base + hp] = packHalf2x16(d4r_gelu(vec2(h0, h1)));
+            vec2 h = unpackHalf2x16(buf_w.data[b1_w + lane]);
+            for (uint kp = 0u; kp < HC; ++kp) {
+                uint yv = buf_b.data[y_base + kp];
+                uint wi = w1_w + kp * 32u + lane * 2u;
+                h.x = d2(yv, buf_w.data[wi], h.x);
+                h.y = d2(yv, buf_w.data[wi + 1u], h.y);
             }
-
-            // Accumulate hidden chunk @ W2[ch] into ActA[dst_base] (seed y + b2 on ch == 0)
-            for (uint dp = 0u; dp < HC; ++dp) {
-                const uint oc0 = dp * 2u;
-                vec2 acc;
-                if (ch == 0u) {
-                    acc = unpackHalf2x16(buf_b.data[y_base + dp]) + unpackHalf2x16(buf_w.data[b2_w + dp]);
-                } else {
-                    acc = unpackHalf2x16(buf_a.data[dst_base + dp]);
+            s_h[tid] = packHalf2x16(d4r_gelu(h));
+            barrier();
+            for (uint j = 0u; j < 5u; ++j) {
+                uint dp = lane + 16u * j;
+                if (dp < HC) {
+                    vec2 acc = ch == 0u
+                        ? unpackHalf2x16(buf_b.data[y_base + dp]) + unpackHalf2x16(buf_w.data[b2_w + dp])
+                        : unpackHalf2x16(partial[j]);
+                    for (uint kp = 0u; kp < 16u; ++kp) {
+                        uint hv = s_h[tid - lane + kp];
+                        uint wi = w2_w + kp * C + dp * 2u;
+                        acc.x = d2(hv, buf_w.data[wi], acc.x);
+                        acc.y = d2(hv, buf_w.data[wi + 1u], acc.y);
+                    }
+                    partial[j] = packHalf2x16(clamp_f16(acc));
                 }
-                float a0 = acc.x;
-                float a1 = acc.y;
-                for (uint kp = 0u; kp < 16u; ++kp) {
-                    uint hv = s_h[h_base + kp];
-                    a0 = d2(hv, buf_w.data[w2_w + kp * C + oc0], a0);
-                    a1 = d2(hv, buf_w.data[w2_w + kp * C + oc0 + 1u], a1);
-                }
-                buf_a.data[dst_base + dp] = packHalf2x16(clamp_f16(vec2(a0, a1)));
+            }
+            barrier();
+        }
+        if (valid) {
+            for (uint j = 0u; j < 5u; ++j) {
+                uint dp = lane + 16u * j;
+                if (dp < HC) buf_a.data[dst_base + dp] = partial[j];
             }
         }
     }
