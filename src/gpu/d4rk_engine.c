@@ -855,7 +855,7 @@ uint32_t opti_d4rk_build_net_plan(const OptiD4rkShape       *shape,
             memset(it, 0, sizeof(*it));
             it->shader_id           = 1u;
             it->gx                  = flat_gx;
-            it->gy                  = 1u;
+            it->gy                  = 16u; /* Lanes per pre/post token. */
             it->gz                  = 1u;
             it->pc.layer_idx        = i;
             it->pc.mode             = OPTI_D4RK_PP_EMBED;
@@ -875,7 +875,7 @@ uint32_t opti_d4rk_build_net_plan(const OptiD4rkShape       *shape,
             memset(it, 0, sizeof(*it));
             it->shader_id           = 1u;
             it->gx                  = flat_gx;
-            it->gy                  = 1u;
+            it->gy                  = 16u; /* Lanes per pre/post token. */
             it->gz                  = 1u;
             it->pc.layer_idx        = i;
             it->pc.mode             = OPTI_D4RK_PP_EXPAND_SKP;
@@ -965,7 +965,7 @@ uint32_t opti_d4rk_build_net_plan(const OptiD4rkShape       *shape,
             memset(it, 0, sizeof(*it));
             it->shader_id           = 1u;
             it->gx                  = (m_aw * m_ah + 63u) / 64u;
-            it->gy                  = 1u;
+            it->gy                  = 16u; /* Lanes per pre/post token. */
             it->gz                  = 1u;
             it->pc.layer_idx        = i;
             it->pc.mode             = OPTI_D4RK_PP_MERGE;
@@ -983,7 +983,7 @@ uint32_t opti_d4rk_build_net_plan(const OptiD4rkShape       *shape,
             memset(it, 0, sizeof(*it));
             it->shader_id           = 1u;
             it->gx                  = flat_gx;
-            it->gy                  = 1u;
+            it->gy                  = 16u; /* Lanes per pre/post token. */
             it->gz                  = 1u;
             it->pc.layer_idx        = i;
             it->pc.mode             = OPTI_D4RK_PP_HEAD;

@@ -8,7 +8,7 @@
 //   mode 1 (EXPAND_SKP) : dec4..dec0 X -> 4C (sub-token q) + residual skip add
 //   mode 2 (MERGE)      : enc0..enc4 2x2 tokens (4C) -> KMerged[layer]
 //   mode 3 (HEAD)       : dec0 32 -> 40 (weight stride 48 cols)
-// Workgroup: 64x1, 0 B LDS, 0 private arrays, < 24 VGPRs, 0 OpIsNan/OpIsInf/tanh.
+// Workgroup: 64x1, 0 B LDS, 0 private arrays, 0 OpIsNan/OpIsInf/tanh.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -51,10 +51,35 @@ vec2 clamp_f16(vec2 v) {
     return vec2(x, y);
 }
 
+// All K projection widths are multiples of eight channels. Issue four
+// packed input loads together without changing the dependent FMA order.
+void accumulate_row(uint src, uint wt, uint stride, uint pairs,
+                    inout float a0, inout float a1) {
+    for (uint k = 0u; k < pairs; k += 4u) {
+        uint row = wt + k * stride;
+        uint x0 = buf_a.data[src + k];
+        uint x1 = buf_a.data[src + k + 1u];
+        uint x2 = buf_a.data[src + k + 2u];
+        uint x3 = buf_a.data[src + k + 3u];
+        a0 = d2(x0, buf_w.data[row], a0);
+        a1 = d2(x0, buf_w.data[row + 1u], a1);
+        a0 = d2(x1, buf_w.data[row + stride], a0);
+        a1 = d2(x1, buf_w.data[row + stride + 1u], a1);
+        a0 = d2(x2, buf_w.data[row + 2u * stride], a0);
+        a1 = d2(x2, buf_w.data[row + 2u * stride + 1u], a1);
+        a0 = d2(x3, buf_w.data[row + 3u * stride], a0);
+        a1 = d2(x3, buf_w.data[row + 3u * stride + 1u], a1);
+    }
+}
+
 void main() {
     const uint act_w = pc.active_wh & 0xFFFFu;
     const uint act_h = (pc.active_wh >> 16u) & 0xFFFFu;
-    const uint idx   = gl_GlobalInvocationID.x;
+    // Each X tile still covers 64 tokens. Y splits the tile into
+    // groups of 4 tokens. Adjacent lanes own adjacent output pairs.
+    const uint lane = gl_LocalInvocationID.x % 16u;
+    const uint idx = gl_WorkGroupID.x * 64u + gl_WorkGroupID.y * 4u
+                   + gl_LocalInvocationID.x / 16u;
     if (act_w == 0u || act_h == 0u || idx >= act_w * act_h) {
         return;
     }
@@ -71,16 +96,12 @@ void main() {
         const uint b_base = layer_off_f16(107u) >> 1u;
         const uint src_t  = pc.src_off + tok * 8u;
         const uint dst_t  = pc.dst_off + tok * HC;
-        for (uint dp = 0u; dp < HC; ++dp) {
+        for (uint dp = lane; dp < HC; dp += 16u) {
             const uint oc0 = dp * 2u;
             vec2 bv = unpackHalf2x16(buf_w.data[b_base + dp]);
             float a0 = bv.x;
             float a1 = bv.y;
-            for (uint kp = 0u; kp < 8u; ++kp) {
-                uint xv = buf_a.data[src_t + kp];
-                a0 = d2(xv, buf_w.data[w_base + kp * C + oc0], a0);
-                a1 = d2(xv, buf_w.data[w_base + kp * C + oc0 + 1u], a1);
-            }
+            accumulate_row(src_t, w_base + oc0, C, 8u, a0, a1);
             vec2 out_v = max(clamp_f16(vec2(a0, a1)), vec2(0.0));
             buf_a.data[dst_t + dp] = packHalf2x16(out_v);
         }
@@ -96,16 +117,12 @@ void main() {
         const uint src_t  = pc.src_off + lo_tok * XH;
         const uint dst_t  = pc.dst_off + tok * HC;
         const uint skp_t  = pc.skip_off + tok * HC;
-        for (uint dp = 0u; dp < HC; ++dp) {
+        for (uint dp = lane; dp < HC; dp += 16u) {
             const uint col0 = q * C + dp * 2u;
             vec2 bv = unpackHalf2x16(buf_w.data[b_base + (col0 >> 1u)]);
             float a0 = bv.x;
             float a1 = bv.y;
-            for (uint kp = 0u; kp < XH; ++kp) {
-                uint xv = buf_a.data[src_t + kp];
-                a0 = d2(xv, buf_w.data[w_base + kp * N4C + col0], a0);
-                a1 = d2(xv, buf_w.data[w_base + kp * N4C + col0 + 1u], a1);
-            }
+            accumulate_row(src_t, w_base + col0, N4C, XH, a0, a1);
             vec2 exp_f16 = unpackHalf2x16(packHalf2x16(clamp_f16(vec2(a0, a1))));
             vec2 sk_f16  = unpackHalf2x16(buf_a.data[skp_t + dp]);
             buf_a.data[dst_t + dp] = packHalf2x16(clamp_f16(exp_f16 + sk_f16));
@@ -122,34 +139,15 @@ void main() {
         const uint t01    = pc.src_off + ((ty * 2u) * hi_w + (tx * 2u + 1u)) * HC;
         const uint t10    = pc.src_off + ((ty * 2u + 1u) * hi_w + (tx * 2u)) * HC;
         const uint t11    = pc.src_off + ((ty * 2u + 1u) * hi_w + (tx * 2u + 1u)) * HC;
-        for (uint dp = 0u; dp < XH; ++dp) {
+        for (uint dp = lane; dp < XH; dp += 16u) {
             const uint oc0 = dp * 2u;
             vec2 bv = unpackHalf2x16(buf_w.data[b_base + dp]);
             float a0 = bv.x;
             float a1 = bv.y;
-            for (uint kp = 0u; kp < HC; ++kp) {
-                uint v0 = buf_a.data[t00 + kp];
-                a0 = d2(v0, buf_w.data[w_base + kp * mn + oc0], a0);
-                a1 = d2(v0, buf_w.data[w_base + kp * mn + oc0 + 1u], a1);
-            }
-            for (uint kp = 0u; kp < HC; ++kp) {
-                uint v1 = buf_a.data[t01 + kp];
-                uint rw = (HC + kp) * mn;
-                a0 = d2(v1, buf_w.data[w_base + rw + oc0], a0);
-                a1 = d2(v1, buf_w.data[w_base + rw + oc0 + 1u], a1);
-            }
-            for (uint kp = 0u; kp < HC; ++kp) {
-                uint v2 = buf_a.data[t10 + kp];
-                uint rw = (2u * HC + kp) * mn;
-                a0 = d2(v2, buf_w.data[w_base + rw + oc0], a0);
-                a1 = d2(v2, buf_w.data[w_base + rw + oc0 + 1u], a1);
-            }
-            for (uint kp = 0u; kp < HC; ++kp) {
-                uint v3 = buf_a.data[t11 + kp];
-                uint rw = (3u * HC + kp) * mn;
-                a0 = d2(v3, buf_w.data[w_base + rw + oc0], a0);
-                a1 = d2(v3, buf_w.data[w_base + rw + oc0 + 1u], a1);
-            }
+            accumulate_row(t00, w_base + oc0, mn, HC, a0, a1);
+            accumulate_row(t01, w_base + 1u * HC * mn + oc0, mn, HC, a0, a1);
+            accumulate_row(t10, w_base + 2u * HC * mn + oc0, mn, HC, a0, a1);
+            accumulate_row(t11, w_base + 3u * HC * mn + oc0, mn, HC, a0, a1);
             buf_a.data[dst_t + dp] = packHalf2x16(clamp_f16(vec2(a0, a1)));
         }
     } else {
@@ -158,16 +156,12 @@ void main() {
         const uint b_base = layer_off_f16(107u) >> 1u;
         const uint src_t  = pc.src_off + tok * HC;
         const uint dst_t  = pc.dst_off + tok * 20u;
-        for (uint dp = 0u; dp < 20u; ++dp) {
+        for (uint dp = lane; dp < 20u; dp += 16u) {
             const uint oc0 = dp * 2u;
             vec2 bv = unpackHalf2x16(buf_w.data[b_base + dp]);
             float a0 = bv.x;
             float a1 = bv.y;
-            for (uint kp = 0u; kp < HC; ++kp) {
-                uint xv = buf_a.data[src_t + kp];
-                a0 = d2(xv, buf_w.data[w_base + kp * 48u + oc0], a0);
-                a1 = d2(xv, buf_w.data[w_base + kp * 48u + oc0 + 1u], a1);
-            }
+            accumulate_row(src_t, w_base + oc0, 48u, HC, a0, a1);
             buf_a.data[dst_t + dp] = packHalf2x16(clamp_f16(vec2(a0, a1)));
         }
     }
