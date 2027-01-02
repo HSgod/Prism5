@@ -15,7 +15,8 @@
 // texture-gated HUD zero bias, strong L4 OOB border penalty, coarse-filtered
 // parent+neighbor predictors, 480x270 stride2_fine refinement, parabolic sub-pixel
 // fit, and OOB-aware confidence for bidirectional occlusion resolve.
-// Zero OpIsNan/OpIsInf, zero shared memory, zero arrays, < 36 VGPRs (zero spill).
+// L4 uses a 120-byte shared table for the 15 scene-cut candidates.
+// PSBC Wave32 compile: 64 VGPRs, 0 scratch bytes.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -80,6 +81,8 @@ uint block_zero_sad_and_range(ivec2 base_b, ivec2 hi, out uint b_range) {
     return sad;
 }
 
+shared uvec2 shift_sums[15];
+
 // Motion-compensated 4x4 (16 interior zones, 2x2 taps/zone = 64 taps) Scene-Cut Detector
 // on coarsest L4 (60x34 luma, 64 px/texel @ 4K) across 15 coarse global shifts:
 // dx in {-6, -3, 0, +3, +6} (+/-384 px H @ 4K), dy in {-3, 0, +3} (+/-192 px V @ 4K).
@@ -91,43 +94,56 @@ bool detect_global_scene_cut_mc(ivec2 hi, out ivec2 best_shift) {
     uint  best_score   = 0xFFFFFFFFu;
     best_shift         = ivec2(0);
 
-    for (int sy = -3; sy <= 3; sy += 3) {
-        for (int sx = -6; sx <= 6; sx += 3) {
-            uint zone_sum_abs = 0u;
-            uint raw_sum_abs  = 0u;
-            for (int zy = 0; zy < 4; ++zy) {
-                int y0 = 3 + zy * 7;
-                for (int zx = 0; zx < 4; ++zx) {
-                    int  x0    = 6 + zx * 12;
-                    uint sum_a = 0u;
-                    uint sum_b = 0u;
-                    for (int ty = 0; ty < 2; ++ty) {
-                        int y  = min(y0 + 1 + ty * 4, hi.y);
-                        int ay = clamp(y + sy, 0, hi.y);
-                        for (int tx = 0; tx < 2; ++tx) {
-                            int  x  = min(x0 + 3 + tx * 6, hi.x);
-                            int  ax = clamp(x + sx, 0, hi.x);
-                            uint va = texelFetch(t_luma_a, ivec2(ax, ay), 0).r;
-                            uint vb = texelFetch(t_luma_b, ivec2(x, y), 0).r;
-                            sum_a       += va;
-                            sum_b       += vb;
-                            raw_sum_abs += uint(abs(int(va) - int(vb)));
-                        }
+    // Each shift is independent. All lanes reach the barrier, including
+    // inactive pixels at the right and bottom of the L4 grid.
+    int lane = int(gl_LocalInvocationIndex);
+    if (lane < 15) {
+        int sx = (lane % 5 - 2) * 3;
+        int sy = (lane / 5 - 1) * 3;
+        uint zone_sum_abs = 0u;
+        uint raw_sum_abs  = 0u;
+        for (int zy = 0; zy < 4; ++zy) {
+            int y0 = 3 + zy * 7;
+            for (int zx = 0; zx < 4; ++zx) {
+                int  x0    = 6 + zx * 12;
+                uint sum_a = 0u;
+                uint sum_b = 0u;
+                for (int ty = 0; ty < 2; ++ty) {
+                    int y  = min(y0 + 1 + ty * 4, hi.y);
+                    int ay = clamp(y + sy, 0, hi.y);
+                    for (int tx = 0; tx < 2; ++tx) {
+                        int  x  = min(x0 + 3 + tx * 6, hi.x);
+                        int  ax = clamp(x + sx, 0, hi.x);
+                        uint va = texelFetch(t_luma_a, ivec2(ax, ay), 0).r;
+                        uint vb = texelFetch(t_luma_b, ivec2(x, y), 0).r;
+                        sum_a       += va;
+                        sum_b       += vb;
+                        raw_sum_abs += uint(abs(int(va) - int(vb)));
                     }
-                    zone_sum_abs += uint(abs(int(sum_a) - int(sum_b)));
                 }
+                zone_sum_abs += uint(abs(int(sum_a) - int(sum_b)));
             }
-            if (zone_sum_abs < min_zone_sum) {
-                min_zone_sum = zone_sum_abs;
-            }
-            if (raw_sum_abs < min_raw_sum) {
-                min_raw_sum = raw_sum_abs;
-            }
-            uint score = raw_sum_abs + uint(abs(sx) + abs(sy)) * 4u;
-            if (score < best_score) {
-                best_score = score;
-                best_shift = ivec2(sx, sy);
-            }
+        }
+        shift_sums[lane] = uvec2(zone_sum_abs, raw_sum_abs);
+    }
+    barrier();
+
+    // Preserve the serial sy-major order for equal scores.
+    for (int i = 0; i < 15; ++i) {
+        int sx = (i % 5 - 2) * 3;
+        int sy = (i / 5 - 1) * 3;
+        uint zone_sum_abs = shift_sums[i].x;
+        uint raw_sum_abs = shift_sums[i].y;
+        if (zone_sum_abs < min_zone_sum) {
+            min_zone_sum = zone_sum_abs;
+        }
+        if (raw_sum_abs < min_raw_sum) {
+            min_raw_sum = raw_sum_abs;
+        }
+        uint score = raw_sum_abs + uint(abs(sx) + abs(sy)) * 4u;
+        if (score < best_score) {
+            best_score = score;
+            best_shift = ivec2(sx, sy);
         }
     }
 
@@ -148,10 +164,6 @@ void main() {
     uint  dst_w = max(pc.dst_wh & 0xFFFFu, 1u);
     uint  dst_h = max(pc.dst_wh >> 16u, 1u);
     ivec2 o     = ivec2(gl_GlobalInvocationID.xy);
-    if (any(bvec2(o.x >= int(dst_w), o.y >= int(dst_h)))) {
-        return;
-    }
-
     bool  has_coarse   = (pc.flags & 2u) != 0u;
     bool  is_finest    = (pc.flags & 4u) != 0u;
     bool  stride2_fine = (pc.flags & 8u) != 0u;
@@ -163,8 +175,16 @@ void main() {
 
     // Motion-compensated global scene-cut detection on L4 (15x9) & instant propagation up to L0_fine
     ivec2 global_shift = ivec2(0);
+    bool cut = false;
     if (!has_coarse) {
-        if (detect_global_scene_cut_mc(hi, global_shift)) {
+        cut = detect_global_scene_cut_mc(hi, global_shift);
+    }
+    if (any(bvec2(o.x >= int(dst_w), o.y >= int(dst_h)))) {
+        return;
+    }
+
+    if (!has_coarse) {
+        if (cut) {
             imageStore(rw_flow, o, vec4(0.0, 0.0, 0.0, 1.0));
             return;
         }
@@ -186,7 +206,7 @@ void main() {
     uint  best_sad = (zero_sad > hud_bias) ? (zero_sad - hud_bias) : 0u;
 
     if (!has_coarse) {
-        // Coarsest level L4 (15x9 on 60x34 luma, 3 WGs): search +/-7 around (0,0) (+/-448 px @ 4K)
+        // Coarsest level L4 (15x9 on 60x34 luma, 4 WGs): search +/-7 around (0,0) (+/-448 px @ 4K)
         // plus +/-4 around winning MC-SCD global_shift (up to +/-640 px @ 4K for whip-pans),
         // with light 1u distance tie-break and strong 512u OOB penalty to prevent border lock.
         for (int dy = -7; dy <= 7; ++dy) {
