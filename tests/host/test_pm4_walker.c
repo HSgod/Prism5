@@ -385,7 +385,112 @@ static OPTI_TEST_NOINLINE void test_gpu_pipeline_worker_ring(void) {
     opti_gpu_pipeline_shutdown(&pipe);
 }
 
+/* CPU model of the L4 scene-cut detector in opti_fg_of_search.comp.
+ * Keep the serial shift order independent of the lane mapping. */
+typedef struct { int zone, raw; } L4Sums;
+typedef struct { int zone, raw, score, sx, sy; } L4Result;
+
+static int l4_clamp(int v, int hi) { return v < 0 ? 0 : v > hi ? hi : v; }
+
+static L4Sums l4_sample(const uint8_t *a, const uint8_t *b, int w, int h, int sx, int sy) {
+    L4Sums sums = {0, 0};
+    for (int z = 0; z < 16; ++z) {
+        int delta = 0;
+        for (int tap = 0; tap < 4; ++tap) {
+            int x = l4_clamp(9 + 12 * (z % 4) + 6 * (tap % 2), w - 1);
+            int y = l4_clamp(4 + 7 * (z / 4) + 4 * (tap / 2), h - 1);
+            int ax = l4_clamp(x + sx, w - 1), ay = l4_clamp(y + sy, h - 1);
+            int d = a[ay * w + ax] - b[y * w + x];
+            delta += d;
+            sums.raw += abs(d);
+        }
+        sums.zone += abs(delta);
+    }
+    return sums;
+}
+
+static L4Result l4_compare(const uint8_t *a, const uint8_t *b, int w, int h) {
+    L4Result ref = {INT32_MAX, INT32_MAX, INT32_MAX, 0, 0};
+    for (int y = -3; y <= 3; y += 3) {
+        for (int x = -6; x <= 6; x += 3) {
+            L4Sums s = l4_sample(a, b, w, h, x, y);
+            int score = s.raw + 4 * (abs(x) + abs(y));
+            if (s.zone < ref.zone) ref.zone = s.zone;
+            if (s.raw < ref.raw) ref.raw = s.raw;
+            if (score < ref.score) {
+                ref.score = score;
+                ref.sx = x;
+                ref.sy = y;
+            }
+        }
+    }
+    int pixels = 0;
+    for (int group = 0; group < 4; ++group) {
+        L4Sums shared[15];
+        int writers = 0;
+        /* All lanes participate before the bounds return, including lanes
+         * outside the last row of the 15 x 9 output. */
+        for (int lane = 0; lane < 64; ++lane) {
+            if (lane < 15) {
+                shared[lane] = l4_sample(a, b, w, h, (lane % 5 - 2) * 3, (lane / 5 - 1) * 3);
+                ++writers;
+            }
+        }
+        assert(writers == 15);
+        for (int lane = 0; lane < 64; ++lane) {
+            if (8 * (group % 2) + lane % 8 >= 15 || 8 * (group / 2) + lane / 8 >= 9) continue;
+            ++pixels;
+            int zone = INT32_MAX, raw = INT32_MAX, best = INT32_MAX, winner = -1;
+            for (int i = 0; i < 15; ++i) {
+                if (shared[i].zone < zone) zone = shared[i].zone;
+                if (shared[i].raw < raw) raw = shared[i].raw;
+                int score = shared[i].raw + 12 * (abs(i % 5 - 2) + abs(i / 5 - 1));
+                if (score < best) {
+                    best = score;
+                    winner = i;
+                }
+            }
+            assert(zone == ref.zone && raw == ref.raw && best == ref.score);
+            assert((winner % 5 - 2) * 3 == ref.sx && (winner / 5 - 1) * 3 == ref.sy);
+            assert((zone > 24 * 64 || raw > 44 * 64) ==
+                   (ref.zone / 64.0f > 24.0f || ref.raw / 64.0f > 44.0f));
+        }
+    }
+    assert(pixels == 135);
+    return ref;
+}
+
+static void test_l4_scene_cut(void) {
+    uint8_t a[60 * 34], b[60 * 34];
+    memset(a, 128, sizeof(a));
+    for (int d = 24; d <= 25; ++d) {
+        memset(b, 128 + d, sizeof(b));
+        L4Result r = l4_compare(a, b, 60, 34);
+        assert(r.zone == d * 64 && r.raw == r.zone);
+    }
+    for (int d = 44; d <= 45; ++d) {
+        for (unsigned i = 0; i < sizeof(b); ++i) b[i] = 128 + (i % 12 < 6 ? d : -d);
+        L4Result r = l4_compare(a, b, 60, 34);
+        assert(!r.zone && r.raw == d * 64);
+    }
+    memset(b, 0, sizeof(b));
+    memset(a, 255, sizeof(a));
+    assert(l4_compare(a, b, 60, 34).zone == 255 * 64);
+    for (unsigned i = 0; i < sizeof(a); ++i) a[i] = i % 6 ? 255 : 0;
+    L4Result tie = l4_compare(a, b, 60, 34);
+    assert(tie.sx == -3 && tie.sy == 0 && tie.score == 12); /* -3 precedes +3 */
+    for (unsigned i = 0; i < sizeof(a); ++i) {
+        a[i] = (uint8_t)(i * 73u);
+        b[i] = (uint8_t)(i * 37u);
+    }
+    (void)l4_compare(a, b, 60, 34);
+    (void)l4_compare(a, b, 15, 9);
+    (void)l4_compare(a, b, 1, 1);
+    puts("PASS: serial and cooperative L4 scene-cut detector");
+}
+
 int main(void) {
+    test_l4_scene_cut();
     test_pm4_safe_dispatch_nop();
     test_pm4_wait_reg_mem_rules();
     test_pm4_refused_and_malformed();

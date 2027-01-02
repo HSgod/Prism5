@@ -16,6 +16,7 @@
 // parent+neighbor predictors, 480x270 stride2_fine refinement, parabolic sub-pixel
 // fit, and OOB-aware confidence for bidirectional occlusion resolve.
 // L4 uses a 120-byte shared table for the 15 scene-cut candidates.
+// PSBC Wave32 compile: 64 VGPRs, 0 scratch bytes.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
