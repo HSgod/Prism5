@@ -333,6 +333,12 @@ static int fake_mem_write(void *ctx, uint64_t addr, const void *src, size_t len)
     return 0;
 }
 
+static int fail_fifth_write(void *ctx, uint64_t addr, const void *src, size_t len) {
+    FakeProcMem *m = ctx;
+    if (addr == (uint64_t)(uintptr_t)m->base + 32u) return -1;
+    return fake_mem_write(ctx, addr, src, len);
+}
+
 static OPTI_TEST_NOINLINE void test_byte_verified_patch_safety(void) {
     uint8_t     image[4096];
     FakeProcMem proc = {image, sizeof(image), 0u, 0u};
@@ -431,6 +437,25 @@ static OPTI_TEST_NOINLINE void test_byte_verified_patch_safety(void) {
     assert(applied == 0u && skipped == 2u);
     assert(proc.write_calls == 0u);
     assert(image[0x103] == 0x99u && image[0x200] == 0x77u);
+    prof.patch_count = 10u;
+    for (unsigned i = 0; i < 10; ++i) {
+        prof.patches[i] = prof.patches[0];
+        prof.patches[i].offset = i * 8u;
+        memcpy(image + i * 8u, orig_diet, 8u);
+    }
+    uint8_t complete = 1;
+    image[79] ^= 1u;
+    assert(!opti_profile_apply_patches_ex(&prof, (uintptr_t)image, sizeof(image), OPTI_CONSOLE_BASE,
+        &cfg, fake_mem_read, fake_mem_write, &proc, &applied, &skipped, &complete));
+    assert(!complete && !applied && skipped == 10 && !proc.write_calls);
+    image[79] ^= 1u;
+    assert(!opti_profile_apply_patches_ex(&prof, (uintptr_t)image, sizeof(image), OPTI_CONSOLE_BASE,
+        &cfg, fake_mem_read, fail_fifth_write, &proc, &applied, &skipped, &complete));
+    assert(!complete && !applied && skipped == 10 && proc.write_calls == 8);
+    for (unsigned i = 0; i < 10; ++i) assert(!memcmp(image + i * 8u, orig_diet, 8u));
+    assert(!opti_profile_apply_patches_ex(&prof, (uintptr_t)image, sizeof(image), OPTI_CONSOLE_BASE,
+        &cfg, fake_mem_read, fake_mem_write, &proc, &applied, &skipped, &complete));
+    assert(complete && applied == 10 && !skipped);
     printf("[PASS] test_byte_verified_patch_safety\n");
 }
 

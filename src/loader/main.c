@@ -1268,7 +1268,7 @@ static void attach_to_game(OptiDaemon            *d,
                                             gta_ver) == 0) {
                 d->active_profile = fallback;
                 opti_core_logf((uint8_t)OPTI_LOG_WARN, "loader",
-                               "profile '%s' is not verified for %s %s; using clean wildcard fallback without patches/vtable/flip hints (disk default.ini ignored)",
+                               OPTI_GTA_UNVERIFIED_REASON " '%s' on %s %s, using clean wildcard fallback",
                                old_id, proc->title_id, gta_ver[0] ? gta_ver : "(unknown)");
             }
         }
@@ -1413,7 +1413,8 @@ static void attach_to_game(OptiDaemon            *d,
          * are disabled so mandatory -1 GiB OPTI_PATCH_CAT_MEM_DIET sites still
          * execute per cfg->mem_diet_mode (adapter_profile.c gates general sites).
          */
-        (void)opti_profile_apply_patches(&d->active_profile,
+        uint8_t diet_complete = 0u;
+        (void)opti_profile_apply_patches_ex(&d->active_profile,
                                          eboot_base,
                                          eboot_size,
                                          d->dmem.console_model,
@@ -1422,43 +1423,11 @@ static void attach_to_game(OptiDaemon            *d,
                                          opti_loader_mem_write_cb,
                                          &d->proc_mem_ctx,
                                          &d->patches_applied,
-                                         &d->patches_skipped);
-        if (has_model_diet && d->dmem.diet_active && d->patches_applied > 0u) {
-            if (d->patches_skipped == 0u) {
-                d->mem_diet_patches_applied = 1u;
-            } else {
-                uint32_t mi;
-                for (mi = 0u; mi < d->active_profile.patch_count && mi < OPTI_PROFILE_MAX_PATCHES; ++mi) {
-                    const OptiBytePatch *mp = &d->active_profile.patches[mi];
-                    uint8_t              cur[OPTI_PROFILE_MAX_PATCH_BYTES];
-                    if (mp->category != OPTI_PATCH_CAT_MEM_DIET ||
-                        mp->length == 0u || mp->length > OPTI_PROFILE_MAX_PATCH_BYTES) {
-                        continue;
-                    }
-                    if (mp->required_model == 1u &&
-                        d->dmem.console_model == (uint32_t)OPTI_CONSOLE_PRO) {
-                        continue;
-                    }
-                    if (mp->required_model == 2u &&
-                        d->dmem.console_model != (uint32_t)OPTI_CONSOLE_PRO) {
-                        continue;
-                    }
-                    if (eboot_size > 0u &&
-                        (mp->offset >= eboot_size || mp->length > eboot_size - mp->offset)) {
-                        continue;
-                    }
-                    if (opti_loader_mem_read_cb(&d->proc_mem_ctx, eboot_base + mp->offset,
-                                                cur, mp->length) == 0 &&
-                        memcmp(cur, mp->patch, mp->length) == 0) {
-                        d->mem_diet_patches_applied = 1u;
-                        break;
-                    }
-                }
-            }
-        }
+                                         &d->patches_skipped, &diet_complete);
+        d->mem_diet_patches_applied = has_model_diet && d->dmem.diet_active && diet_complete;
         opti_core_logf((uint8_t)OPTI_LOG_INFO, "loader",
                        "byte-verified patches: applied=%u skipped=%u (diet=%u)",
-                       d->patches_applied, d->patches_skipped, (unsigned)d->dmem.diet_active);
+                       d->patches_applied, d->patches_skipped, (unsigned)d->mem_diet_patches_applied);
         if (d->patches_skipped > 0u) {
             uint32_t pi;
             for (pi = 0u; pi < d->active_profile.patch_count && pi < OPTI_PROFILE_MAX_PATCHES; ++pi) {
