@@ -257,7 +257,8 @@ void opti_gpu_fill_upscale_ubo_ex(OptiUpscaleUbo        *ubo,
                           (inputs->depth_inverted ? 4u : 0u) |
                           ((split_pct > 0u &&
                             cfg->upscaler != (uint32_t)OPTI_UPSCALER_PSSR &&
-                            cfg->skip_original_upscaler != 0u)
+                            cfg->skip_original_upscaler != 0u &&
+                            inputs->dcb_split_keep_orig == 0u)
                                ? 8u
                                : 0u) |
                           (split_pct << 8u);
@@ -3537,8 +3538,12 @@ static int compute_update_ubo_rt(void                  *state,
     if (!opti_gpu_recon_accepts_input(st, inputs)) return -1;
     ubo      = (OptiUpscaleUbo *)block->ubo_mapped;
     need_rst = (int)__atomic_exchange_n(&st->need_reset, 0u, __ATOMIC_ACQ_REL);
-    if (st->recon_1800 && (inputs->render_width != st->last_input_w ||
-                           inputs->render_height != st->last_input_h)) need_rst = 1;
+    if (st->recon_1800 &&
+        (st->last_input_w == 0u || st->last_input_h == 0u ||
+         opti_view_jump(st->last_input_w, inputs->render_width) ||
+         opti_view_jump(st->last_input_h, inputs->render_height))) {
+        need_rst = 1;
+    }
     /* Only enable mu-law RCAS decode when an actual mu-law ML pack is loaded! */
     opti_gpu_fill_upscale_ubo_ex(ubo,
                                  inputs,
@@ -3755,12 +3760,17 @@ int opti_gpu_upscaler_patch_slot_t_rt(void                  *state,
         (tp->has_mv != 0u) != (eff_mv != 0u)) {
         return -1;
     }
+    /* Pre-validate all descriptors before mutating any table slot so fail-closed errors
+     * never leave a READY ring slot partially patched. */
+    for (i = 0u; i < tp->count; ++i) {
+        const OptiGfx10Desc *desc = tpatch_role_desc(inputs, (uint32_t)tp->roles[i]);
+        if (!desc || !desc->valid || !tp->ptrs[i] || !opti_tsharp_dcc_meta_valid(desc->words)) {
+            return -1;
+        }
+    }
     for (i = 0u; i < tp->count; ++i) {
         const OptiGfx10Desc *desc = tpatch_role_desc(inputs, (uint32_t)tp->roles[i]);
         uint32_t            *dst  = tp->ptrs[i];
-        if (!desc || !desc->valid || !dst) {
-            return -1;
-        }
         memcpy(dst, desc->words, 32u);
         opti_ps5vk_flush_cache(dst, 32u);
     }
@@ -4016,11 +4026,18 @@ const OptiBackend g_opti_backend_fsr31_sharp = {
  * Backend 3: FSR 3.1.6 Ultra (BYO FSR 4 INT8 / ML Pack if present; else MIT FSR 3.1.6+ Ultra Anti-Shimmer)
  * ========================================================================= */
 static uint64_t fsr4_full_estimate_vram(const OptiBackendInitParams *p) {
-    const uint32_t ow     = (p && p->output_width  > 0u) ? p->output_width  : 3840u;
-    const uint32_t oh     = (p && p->output_height > 0u) ? p->output_height : 2160u;
+    uint32_t       ow     = (p && p->output_width  > 0u) ? p->output_width  : 3840u;
+    uint32_t       oh     = (p && p->output_height > 0u) ? p->output_height : 2160u;
     const char    *dir    = (p && p->custom_shader_dir && p->custom_shader_dir[0])
                                 ? p->custom_shader_dir
                                 : OPTI_DEFAULT_SHADERS_DIR;
+    if (p && p->reconstruct_1800 == 1u && ow == 3840u && oh == 2160u &&
+        p->render_width > 0u && p->render_height > 0u &&
+        p->render_width <= 3200u && p->render_height <= 1800u &&
+        pack_has_fsr4i8_model(dir, "fsr4_full") && !pack_has_d4rk_model(dir, "fsr4_full")) {
+        ow = 3200u;
+        oh = 1800u;
+    }
     const uint64_t ml_est = byo_ml_pack_estimate_vram(dir, "fsr4_full", ow, oh);
     if (ml_est > 0u && (!p || p->vram_budget_bytes == 0u || ml_est <= p->vram_budget_bytes)) {
         return ml_est;

@@ -7167,6 +7167,11 @@ static OPTI_TEST_NOINLINE void test_branch_d_b8_safe_split_ib1_staging_and_sh_ep
 
     ib = (const uint32_t *)(uintptr_t)fin.dcb_split_ib_va;
     assert(ib[0] == 0xC0004600u && ib[1] == 0x00000407u); /* Leading CS_PARTIAL_FLUSH */
+    /* GFX10 PKT3_ACQUIRE_MEM invalidating GLK (scalar K$) + GLV/GL1/GLM/GL2 before tpatch reads */
+    assert(ib[2] == 0xC0065800u && ib[3] == 0u &&
+           ib[4] == 0xFFFFFFFFu && ib[5] == 0x00FFFFFFu &&
+           ib[6] == 0u && ib[7] == 0u && ib[8] == 0x0000000Au &&
+           ib[9] == 0x0000C3B0u && (ib[9] & (1u << 7)) != 0u);
 
     /* Verify SH restore epilogue restores allowlisted regs, strictly skips privileged/reserved
      * regs (0x0214/0x0218/0x0222/0x022C), and precedes the final deferred 8-word tail_fence! */

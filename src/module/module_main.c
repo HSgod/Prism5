@@ -1093,11 +1093,17 @@ static int module_tick_internal(OptiModuleRuntime *m, int fast_only) {
                         __atomic_load_n(&m->flip_pacer.buffers_registered, __ATOMIC_ACQUIRE) == 0u))))
                         ? 1
                         : 0;
+                const uint32_t eff_up_type =
+                    (m->gpu.upscaler_type != (uint32_t)OPTI_UPSCALER_OFF)
+                        ? m->gpu.upscaler_type
+                        : ((m->cfg.upscaler != (uint32_t)OPTI_UPSCALER_OFF && m->gpu.oom_fallback == 0u)
+                               ? m->cfg.upscaler
+                               : (uint32_t)OPTI_UPSCALER_OFF);
                 if (before_mib > 0u &&
                     opti_module_eval_compile_heap_trim(m->dmem.console_model,
                                                        m->dmem.total_free_bytes,
                                                        (int)m->dmem.free_probe_ok,
-                                                       m->gpu.upscaler_type,
+                                                       eff_up_type,
                                                        live_rdy,
                                                        m->flip_pacer_init,
                                                        m->gpu.fg_mode,

@@ -597,6 +597,20 @@ static int is_ps5vk_barrier(const uint32_t *w) {
            w[10] == w[3] && w[11] == w[4] && w[12] == w[5] && w[13] == 0u;
 }
 
+/* Encodes an 8-word GFX10/RDNA2 PKT3_ACQUIRE_MEM invalidating GLK (scalar L0 K$), GLV, GL1,
+ * GLM, and GL2. GFX10 PKT3_RELEASE_MEM has no GLK_INV bit, so CPU-patched T# descriptor tables
+ * (tpatch) and per-frame UBOs on reused ring slots would otherwise hit stale K$ cachelines. */
+static void encode_acquire_mem_glk(uint32_t dst[8]) {
+    dst[0] = 0xC0065800u; /* PACKET3(PACKET3_ACQUIRE_MEM, 6) */
+    dst[1] = 0x00000000u; /* CP_COHER_CNTL (0 = GFX10 GCR_CNTL mode) */
+    dst[2] = 0xFFFFFFFFu; /* CP_COHER_SIZE */
+    dst[3] = 0x00FFFFFFu; /* CP_COHER_SIZE_HI */
+    dst[4] = 0x00000000u; /* CP_COHER_BASE */
+    dst[5] = 0x00000000u; /* CP_COHER_BASE_HI */
+    dst[6] = 0x0000000Au; /* POLL_INTERVAL */
+    dst[7] = 0x0000C3B0u; /* GCR_CNTL: GL2_WB|GL2_INV|GL1_INV|GLV_INV|GLK_INV|GLM_INV|GLM_WB */
+}
+
 /* Encodes a 17-word full EOP + GL2/GL1/GLV + DCC metadata (GLM) barrier to our GPU-mapped fence page */
 static void encode_fence_barrier(uint32_t dst[17], uint64_t fence_addr, uint32_t fence_val) {
     dst[0]  = OPTI_PS5VK_RELEASE_MEM_HDR;
@@ -1488,7 +1502,7 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
     memset(&ip, 0, sizeof(ip));
     ip.half_mv = pipe->half_mv;
     ip.reconstruct_1800 = cfg.reconstruct_1800 && cfg.upscaler == OPTI_UPSCALER_FSR4_FULL &&
-                          !cfg.rcas_enabled && !cfg.color_grade_enabled && !cfg.split_compare_pct;
+                          !cfg.color_grade_enabled && !cfg.rcas_enabled;
     ip.render_width      = have_pub && pub_key.render_width  > 0u ? pub_key.render_width  : 1920u;
     ip.render_height     = have_pub && pub_key.render_height > 0u ? pub_key.render_height : 1080u;
     ip.output_width      = have_pub && pub_key.output_width  > 0u
@@ -1657,6 +1671,17 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                     }
                 }
                 keep_dmem_valid = 1;
+                if (cfg.reconstruct_1800 && req_upscaler == (uint32_t)OPTI_UPSCALER_FSR4_FULL &&
+                    !cfg.color_grade_enabled && cfg.rcas_enabled &&
+                    dmem->console_model == (uint32_t)OPTI_CONSOLE_BASE) {
+                    const uint64_t recon_thresh =
+                        (pipe->upscaler_type == (uint32_t)OPTI_UPSCALER_FSR4_FULL && pipe->upscaler_recon)
+                            ? (UINT64_C(480) << 20)
+                            : (UINT64_C(425) << 20);
+                    if (keep_dmem.total_free_bytes < recon_thresh) {
+                        ip.reconstruct_1800 = 1u;
+                    }
+                }
                 budget_snap = &eval_dmem;
                 up_budget_snap = budget_snap;
                 {
@@ -1765,9 +1790,10 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
         {
             const int up_latched_fail = failed_request && bd.effective_upscaler != OPTI_UPSCALER_OFF;
             const int up_res_changed =
-                have_pub && pipe->upscaler &&
+                pipe->upscaler &&
                 pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_OFF &&
-                (pipe->upscaler_out_w != ip.output_width || pipe->upscaler_out_h != ip.output_height ||
+                ((have_pub && (pipe->upscaler_out_w != ip.output_width ||
+                               pipe->upscaler_out_h != ip.output_height)) ||
                  pipe->upscaler_recon != ip.reconstruct_1800);
             const int ml_id_changed =
                 pipe->upscaler &&
@@ -1816,6 +1842,7 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                 pipe->upscaler       = NULL;
                 pipe->upscaler_state = NULL;
                 pipe->upscaler_type  = (uint32_t)OPTI_UPSCALER_OFF;
+                pipe->upscaler_recon = 0u;
                 pipe->upscaler_out_w = 0u;
                 pipe->upscaler_out_h = 0u;
 
@@ -1845,7 +1872,9 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                         pipe->upscaler        = nb;
                         pipe->upscaler_state  = ns;
                         pipe->upscaler_type   = nb->type;
-                        pipe->upscaler_recon  = ip.reconstruct_1800;
+                        pipe->upscaler_recon  = (nb->type == (uint32_t)OPTI_UPSCALER_FSR4_FULL)
+                                                    ? ip.reconstruct_1800
+                                                    : 0u;
                         pipe->upscaler_out_w  = ip.output_width;
                         pipe->upscaler_out_h  = ip.output_height;
                         pipe->failed_up_type  = (uint32_t)OPTI_UPSCALER_OFF;
@@ -1860,6 +1889,7 @@ int opti_gpu_worker_tick(OptiGpuPipeline        *pipe,
                         pipe->upscaler        = opti_backend_find((uint32_t)OPTI_UPSCALER_OFF);
                         pipe->upscaler_state  = NULL;
                         pipe->upscaler_type   = (uint32_t)OPTI_UPSCALER_OFF;
+                        pipe->upscaler_recon  = 0u;
                         pipe->failed_up_type  = bd.effective_upscaler;
                         pipe->failed_up_gen   = cfg.generation;
                         pipe->failed_up_w     = ip.output_width;
@@ -2994,11 +3024,13 @@ int opti_gpu_on_frame_after(void *user, OptiFrameInputs *inputs) {
         const uint32_t sidx            = (uint32_t)(slot - pipe->slots);
         const uint64_t splice_fence_va = sync_splice_fence_va(pipe);
         const uint32_t epilogue_headrm = OPTI_CS_SH_REG_COUNT * 2u + 8u;
-        const uint32_t need_words      = 2u + slot->word_count + 17u + epilogue_headrm;
+        const uint32_t need_words      = 2u + 8u + slot->word_count + 17u + epilogue_headrm;
         /* Never skip the game's original upscaler when PSSR passthrough is selected,
          * because PSSR runs post-FX only (no replacement upscaler pass). */
         const int      allow_skip_orig =
             (rt_cfg.skip_original_upscaler &&
+             !inputs->dcb_split_keep_orig &&
+             !(pipe->upscaler_recon && rt_cfg.split_compare_pct > 0u) &&
              pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_OFF &&
              pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_PSSR)
                 ? 1
@@ -3111,6 +3143,10 @@ int opti_gpu_on_frame_after(void *user, OptiFrameInputs *inputs) {
                 ib[pos++] = 0xC0004600u; /* PKT3_EVENT_WRITE (count=0 -> 2 dwords) */
                 ib[pos++] = 0x00000407u; /* CS_PARTIAL_FLUSH */
 
+                /* Invalidate GPU scalar cache K$ (GLK_INV) + L1/L2/DCC before reading tpatch T#/UBO */
+                encode_acquire_mem_glk(ib + pos);
+                pos += 8u;
+
                 /* Defer the 8-word closing tail_fence RELEASE_MEM to the very end of `ib` so
                  * slot_gpu_retired() cannot release splice_ib_base[sidx] while GPU CP is still
                  * fetching the closing barrier, SH-restore epilogue, or coalesced orig_post! */
@@ -3205,6 +3241,8 @@ int opti_gpu_on_frame_after(void *user, OptiFrameInputs *inputs) {
         const uint64_t splice_fence_va = sync_splice_fence_va(pipe);
         const int      allow_skip_orig =
             (rt_cfg.skip_original_upscaler &&
+             !inputs->dcb_split_keep_orig &&
+             !(pipe->upscaler_recon && rt_cfg.split_compare_pct > 0u) &&
              pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_OFF &&
              pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_PSSR)
                 ? 1
@@ -3297,6 +3335,8 @@ int opti_gpu_on_frame_after(void *user, OptiFrameInputs *inputs) {
         if (pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_OFF &&
             pipe->upscaler_type != (uint32_t)OPTI_UPSCALER_PSSR &&
             rt_cfg.skip_original_upscaler &&
+            !inputs->dcb_split_keep_orig &&
+            !(pipe->upscaler_recon && rt_cfg.split_compare_pct > 0u) &&
             inputs->dcb_ptr_before != NULL &&
             orig_end != NULL &&
             orig_end > inputs->dcb_ptr_before &&

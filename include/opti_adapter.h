@@ -103,6 +103,40 @@ static inline int opti_tsharp_equal(const OptiGfx10Desc *a, const OptiGfx10Desc 
     return memcmp(a->words, b->words, sizeof(a->words)) == 0;
 }
 
+/* GFX10/RDNA2 DCC/HTILE metadata VA from SQ_IMG_RSRC_WORD6[31:24] | WORD7[31:0] */
+static inline uint64_t opti_tsharp_dcc_meta_addr(const uint32_t w[8]) {
+    return ((uint64_t)w[7] << 16) | ((uint64_t)(w[6] >> 24) << 8);
+}
+
+/* Validates GFX10/RDNA2 T# DCC metadata VA whenever COMPRESSION_EN (WORD6 bit 21) is set. */
+static inline int opti_tsharp_dcc_meta_valid(const uint32_t w[8]) {
+    uint64_t meta_va;
+    if (!w) {
+        return 0;
+    }
+    if ((w[6] & (1u << 21)) == 0u) {
+        return 1;
+    }
+    meta_va = opti_tsharp_dcc_meta_addr(w);
+#if defined(__PROSPERO__) || defined(__ORBIS__)
+    return (meta_va >= UINT64_C(0x100000) && meta_va < UINT64_C(0x10000000000)) ? 1 : 0;
+#else
+    /* Host unit tests synthesize DCC descriptors with w[7]=0; still reject non-canonical >=1 TiB VAs */
+    return (meta_va < UINT64_C(0x10000000000)) ? 1 : 0;
+#endif
+}
+
+/* Normalizes a GFX10 2D_ARRAY (type=13) T# view into a plain 2D (type=9) Slice-0 view.
+ * Returns 1 if converted, 0 if already non-array or invalid. */
+static inline int opti_tsharp_normalize_2d_slice0(OptiGfx10Desc *d) {
+    if (!d || !d->valid || opti_tsharp_img_type(d->words) != 13u) {
+        return 0;
+    }
+    d->words[3]  = (d->words[3] & 0x0FFFFFFFu) | (9u << 28);
+    d->words[4] &= ~0x1FFFu;
+    return 1;
+}
+
 /*
  * Builds an 8-dword GFX10 / RDNA2+ T# image descriptor for a PS5 VideoOut
  * scanout buffer (256-byte/2 MiB aligned Direct Memory VA):
@@ -213,6 +247,7 @@ typedef struct OptiFrameInputs {
     uint8_t   dcb_split_skip_orig; /* Out: 1 = caller should skip original upscaler dispatch */
     uint8_t   dcb_split_coalesced;        /* Out: 1 = dcb_split_ib_va embeds [orig_pre | our_IB1 | orig_post | tail_fence] */
     uint8_t   dcb_split_coalesced_chains; /* Out: 1 = dcb_split_ib_va also embeds dcb_split_chain_vas[0..count-1] */
+    uint8_t   dcb_split_keep_orig;        /* In:  1 = keep original dispatch running first (e.g. 2D_ARRAY slice-0 overwrite) */
     uint32_t *dcb_splice_pkt;      /* Sealed-DCB 5-dword PKT3_DISPATCH_DIRECT site */
     uint64_t  dcb_split_ib_va;     /* Out: GPU-mapped our_IB1 VA ready for SubmitDcb/MultiDcbs */
     uint32_t  dcb_split_ib_words;  /* Out: dword count of our_IB1 */
