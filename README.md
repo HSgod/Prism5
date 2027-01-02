@@ -7,44 +7,53 @@
   <a href="https://ko-fi.com/hsgod"><img src="https://img.shields.io/badge/Ko--fi-Support%20Prism5-FF5E5B?logo=kofi&amp;logoColor=white" alt="Support Prism5 on Ko-fi"></a>
 </p>
 
-Prism5 adds upscaling and frame generation to compatible games on jailbroken PS5 and PS5 Pro consoles. Load one ELF and adjust settings from a phone or computer on the same network.
+Prism5 brings frame generation and upscaling to compatible games on jailbroken PS5 and PS5 Pro consoles. Control both from a phone or computer while you play. You can keep the game's original image and turn on frame generation alone.
 
-> ? **[Download Prism5 v0.2.0 Alpha](https://github.com/HSgod/Prism5/releases/tag/v0.2.0-alpha.8368aac)** ? Save your progress before testing. Compatibility varies by game version, console and graphics mode. Check [known issues](KNOWN_ISSUES.md) and [game support](GAME_SUPPORT.md).
+**[Download Prism5](https://github.com/HSgod/Prism5/releases)** &nbsp; / &nbsp; [Game support](GAME_SUPPORT.md) &nbsp; / &nbsp; [Known issues](KNOWN_ISSUES.md)
 
 ## Quick start
 
-1. Download the `.elf` asset from the release above. Load it with Payload Manager before launching your game.
-2. Open `http://<PS5-IP>:8787` on your local network. Keep the port off the public internet.
-3. Leave **Upscaler** and **Frame Generation** off until you can control your character. Select **FSR 3.1 FG** and **2x**, then press **Apply**. This works without an extra model pack.
-4. Check **Real** and **Gen** during gameplay. **Real** counts frames rendered by the game. **Gen** counts additional frames presented by Prism5. If **Gen** stays at zero, check the status message. **Safe Reset (OFF)** turns effects off.
+1. Download the `.elf` file from [Releases](https://github.com/HSgod/Prism5/releases) and load it with Payload Manager before starting your game.
+2. On the same local network, open `http://<PS5-IP>:8787` in your browser. Keep this port off the public internet.
+3. Start the game with both effects off. Once you can control your character, choose **FSR 3.1 FG**, select **2x** and press **Apply**. No extra files are required.
 
-## Choosing a mode
+The dashboard shows the frame rate from the game (**Real**) and the extra frames Prism5 presents (**Gen**). If **Gen** stays at zero, check the status message. **Safe Reset (OFF)** turns both effects off.
 
-| Goal | Start with | Requirements and limits |
-| --- | --- | --- |
-| Smoother motion | FSR 3.1 FG at 2x | Try 3x on a 120 Hz display when the game has enough buffers. Anti-Lag and HUD Protection are available. |
-| Frame generation from completed frames | LSFG 4 at 2x or 3x | Requires a matching pack. Works independently of the upscaler. HUD Protection is unavailable. |
-| Frame generation using game motion vectors | MOTION at 2x | Requires a compatible game profile, motion vectors and depth. |
-| Sharper image | FSR 3.1.6 or FSR 3.1.6 Sharp | Built in. Requires a compatible upscaling pass in the game. |
-| Native PSSR | PSSR | PS5 Pro and a game with a compatible PSSR implementation. |
-| Model-based upscaling | FSR 4 INT8 or DLSS Preset E / K | Supply your own weights. Check GPU timing because these modes can lower the game's frame rate. |
+## Frame generation
 
-**LSFG 4 setup.** Build a pack with [Swordpdf's builder](https://swordpdf.github.io/ps5-fgng/builder/) using your copy of Lossless Scaling. Match the game's presentation buffer to 1080p, 1440p or 4K. Flow Scale (25?100%) controls motion estimation. Copy the file to `/data/prism5/lsfg4.ngp` and restart the game. See [pack requirements](docs/LSFG4.md).
+At **2x**, Prism5 aims to display one extra frame between each pair of game frames. At **3x**, it aims for two. Try 3x on a 120 Hz display if the game has enough free buffers.
 
-**Advanced controls.** FSR 3.1 FG offers Low Latency and Adaptive FG at 120 Hz. FSR 4 supports 1800p reconstruction for 4K output. Use split comparison to check image quality. See [model setup and Custom ML](SETUP.md), [FSR 4](docs/FSR4.md) and [firmware coverage](docs/FW14.md).
+- **FSR 3.1 FG** estimates motion from the image. HUD Protection helps keep interface elements stable. Anti-Lag and Low Latency help manage late frames. Adaptive FG can adjust the multiplier at 120 Hz.
+- **LSFG 4** works with two completed game frames and runs independently of the upscaler. It supports 2x and 3x with a matching [LSFG pack](docs/LSFG4.md). HUD Protection is unavailable in this mode.
+- **MOTION** uses the game's motion vectors and depth data to generate frames at 2x. It requires a compatible game profile.
 
-## Source changes since v0.2.0 Alpha
+<details>
+<summary>Set up LSFG 4</summary>
 
-The following changes are on `main` and are not included in the download above.
+Use your copy of Lossless Scaling with [Swordpdf's pack builder](https://swordpdf.github.io/ps5-fgng/builder/). Choose 1080p, 1440p or 4K to match the game's presentation buffer. This can differ from your display resolution. Flow Scale (25% to 100%) controls the resolution used to estimate motion.
 
-- [Silent Hill 2 and FSR 4](https://github.com/HSgod/Prism5/pull/6) ? Improved selection of the 4K output in Silent Hill 2 on base PS5 (`PPSA08709`, `01.007.000`). Updated FSR 4 memory estimates and split comparison for 1800p reconstruction.
-- [FSR 3.1.6 shader changes](https://github.com/HSgod/Prism5/pull/7) ? Reduced register pressure in the upscaling and RCAS sharpening shaders.
+Copy the pack to `/data/prism5/lsfg4.ngp` and restart the game.
 
-HelixSR and QSSR are under investigation. Neither is available as a playable upscaler in this release.
+</details>
+
+## Upscaling
+
+- **FSR 3.1.6** is built in. Choose **FSR 3.1.6 Sharp** if you prefer stronger sharpening.
+- **PSSR** uses the game's native PSSR implementation on PS5 Pro, where available.
+- **FSR 4 INT8** supports full-resolution reconstruction and an optional 1800p mode for 4K output. See the [FSR 4 guide](docs/FSR4.md).
+- **DLSS Presets E and K** use separate model packs. See [model setup](SETUP.md) for the required files and Custom ML options.
+
+FSR 4 and DLSS require your own model weights. Use **Split Compare** to inspect image quality and **GPU Timing** to check how much time the upscaler takes per frame.
+
+## Game compatibility
+
+Prism5 detects the game and selects a profile based on the title ID, game version and console model. Available effects can vary with the game's graphics mode. Save your progress before testing an unfamiliar setup.
+
+[Game profiles](GAME_SUPPORT.md) &nbsp; / &nbsp; [Firmware coverage](docs/FW14.md)
 
 ## Building and contributing
 
-See the [build instructions](CONTRIBUTING.md) and [game profiles](GAME_SUPPORT.md). Contributions and compatibility reports are welcome.
+We welcome new game profiles, fixes and compatibility reports. See the [build and contribution guide](CONTRIBUTING.md) to get started.
 
 To report a problem, download **Report (.json)** while the game is still running. Include the game version, console model, firmware, graphics mode and steps to reproduce it. Review the report before sharing it on [Discord](https://discord.gg/HBsVrm6kc) or [GitHub Issues](https://github.com/HSgod/Prism5/issues).
 
@@ -52,9 +61,9 @@ To report a problem, download **Report (.json)** while the game is still running
 
 Prism5 (`GPL-3.0-or-later`) builds on **[HSgod/ViceTuner](https://github.com/HSgod/ViceTuner)** (`GPL-3.0-or-later`, clean-room FSR 3.1.6 & BYO FSR 4 INT8 pipelines, 120 Hz FG pacer, `PT_SCE_RELRO` loader, and scanout co-existence) together with open-source PS5 homebrew and graphics projects:
 
-- **[Kuankuan Yang (fndmyyy)](https://github.com/fndmyyy)** for the Silent Hill 2 and FSR 4 changes in [#6](https://github.com/HSgod/Prism5/pull/6).
-- **[Mateus Giordani](https://github.com/mateusgiordani)** for the FSR 3.1.6 and RCAS optimizations in [#7](https://github.com/HSgod/Prism5/pull/7).
-- **Douglas Fernandes da Silva** for the game compatibility patches, FSR 3.1 FG image improvements and PS5 testing that informed the public alpha.
+- **[Kuankuan Yang (fndmyyy)](https://github.com/fndmyyy)** for [Silent Hill 2 support and FSR 4 memory management](https://github.com/HSgod/Prism5/pull/6).
+- **[Mateus Giordani](https://github.com/mateusgiordani)** for [FSR 3.1.6 and RCAS shader optimizations](https://github.com/HSgod/Prism5/pull/7).
+- **Douglas Fernandes da Silva** for the game compatibility patches, FSR 3.1 FG image improvements and PS5 testing.
 - **Mihawk-99** (`libps5vk` / `PS5_Mesa`, `GPL-3.0`) for the PS5 Vulkan 1.1 / PM4 compute driver, and **BlackBearReloaded** (`ps5-native-tool`, `GPL-3.0`) for SCE dynamic module linking.
 - **[windystrife (`ps5-vicefx`)](https://github.com/windystrife/ps5-vicefx)** (`GPL-3.0`) for PM4 `WAIT_REG_MEM` safety walking, inline DCB ring / Auto-Probe patterns, flip-pacer / HDR10 patterns, and SCE ELF64 loader/prebuilt archive patterns.
 - **[Swordpdf & contributors (`ps5-mvfg`)](https://github.com/Swordpdf/ps5-fgng/tree/v0.9)** (`GPL-3.0`) for resident payload architecture, Base/Pro Direct Memory detection, `-1 GiB` diet, `MOTION` FG, and Anti-Lag pacing; **[Lilpez & melon0918 (`LPZ-Framegen`)](https://github.com/Lilpez/LPZ-Framegen)** (`GPL-3.0`) for Rest-Mode safety guards and `.eh_frame` code-cave allocation.
