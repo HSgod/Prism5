@@ -2712,9 +2712,8 @@ int opti_profile_has_mem_diet_patches(const OptiProfile *prof, uint32_t console_
 static int opti_patch_should_apply(const OptiBytePatch *p,
                                    uint32_t             console_model,
                                    const OptiConfig    *cfg) {
-    if (p->length == 0u || p->length > OPTI_PROFILE_MAX_PATCH_BYTES) {
-        return 0;
-    }
+    if (p->category != OPTI_PATCH_CAT_MEM_DIET &&
+        (p->length == 0u || p->length > OPTI_PROFILE_MAX_PATCH_BYTES)) return 0;
     if (!opti_patch_model_matches(p, console_model)) {
         return 0;
     }
@@ -2757,19 +2756,102 @@ int opti_profile_apply_patches(const OptiProfile *prof,
                                void              *mem_ctx,
                                uint32_t          *applied_out,
                                uint32_t          *skipped_out) {
-    uint32_t i;
-    uint32_t applied = 0u;
-    uint32_t skipped = 0u;
+    return opti_profile_apply_patches_ex(prof, eboot_base, eboot_size, console_model, cfg,
+                                         mem_read, mem_write, mem_ctx, applied_out, skipped_out, NULL);
+}
 
-    if (!prof || eboot_base == 0u) {
-        return -1;
+int opti_profile_apply_patches_ex(const OptiProfile *prof,
+                               uint64_t           eboot_base,
+                               uint64_t           eboot_size,
+                               uint32_t           console_model,
+                               const OptiConfig  *cfg,
+                               OptiMemReadFn      mem_read,
+                               OptiMemWriteFn     mem_write,
+                               void              *mem_ctx,
+                               uint32_t          *applied_out,
+                               uint32_t          *skipped_out,
+                               uint8_t           *diet_applied) {
+    uint32_t i, applied = 0u, skipped = 0u, count = 0u;
+    int valid = 1, rollback_failed = 0;
+    OptiProfile *undo = NULL;
+    if (diet_applied) *diet_applied = 0u;
+    if (!prof || !eboot_base || prof->patch_count > OPTI_PROFILE_MAX_PATCHES) return -1;
+
+    /* Preflight the entire diet before touching any site. Keep pre-existing
+     * patches out of our rollback list, including on repeated attachment. */
+    for (i = 0; i < prof->patch_count; ++i) {
+        const OptiBytePatch *p = &prof->patches[i];
+        uint8_t cur[OPTI_PROFILE_MAX_PATCH_BYTES];
+        uint64_t addr = eboot_base + p->offset;
+        if (p->category != OPTI_PATCH_CAT_MEM_DIET ||
+            !opti_patch_should_apply(p, console_model, cfg)) continue;
+        ++count;
+        if (!valid) continue;
+        if (!undo) undo = calloc(1, sizeof(*undo));
+        if (!undo || !p->length || p->length > sizeof(cur) || addr < eboot_base || addr + p->length < addr ||
+            (eboot_size && (p->offset >= eboot_size || p->length > eboot_size - p->offset))) {
+            valid = 0;
+            continue;
+        }
+        /* Preserve the early demand-page retry only for failed reads.
+         * Byte mismatch and failed writes are terminal for this batch. */
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            if (!(mem_read ? mem_read(mem_ctx, addr, cur, p->length) :
+                             opti_mem_read_safe(addr, cur, p->length))) break;
+            if (attempt) {
+                valid = 0;
+                break;
+            }
+#ifdef __PROSPERO__
+            struct timespec delay = {0, 10000000L};
+            (void)nanosleep(&delay, NULL);
+#endif
+        }
+        if (valid && memcmp(cur, p->patch, p->length)) {
+            if (memcmp(cur, p->expected, p->length)) valid = 0;
+            else undo->patches[undo->patch_count++] = *p;
+        }
     }
+    if (count && valid) {
+        for (i = 0; i < undo->patch_count; ++i) {
+            const OptiBytePatch *p = &undo->patches[i];
+            int already = 0;
+            if (opti_mem_verify_and_write_patch(eboot_base + p->offset, p->expected,
+                    p->patch, p->length, mem_read, mem_write, mem_ctx, &already) || already) {
+                /* Include a failed write whose readback failed, but never
+                 * restore a site that another writer had already changed. */
+                undo->patch_count = i + (already ? 0u : 1u);
+                uint32_t reverted = 0;
+                if (opti_profile_revert_patches(undo, eboot_base, eboot_size, mem_read,
+                                                mem_write, mem_ctx, &reverted) || reverted < i)
+                    rollback_failed = 1;
+                /* A failed write may have changed only part of the final site. */
+                for (uint32_t j = 0; j < undo->patch_count; ++j) {
+                    const OptiBytePatch *q = &undo->patches[j];
+                    uint8_t cur[OPTI_PROFILE_MAX_PATCH_BYTES];
+                    uint64_t addr = eboot_base + q->offset;
+                    if ((mem_read ? mem_read(mem_ctx, addr, cur, q->length) :
+                                    opti_mem_read_safe(addr, cur, q->length)) ||
+                        memcmp(cur, q->expected, q->length)) rollback_failed = 1;
+                }
+                valid = 0;
+                break;
+            }
+        }
+        if (valid) {
+            applied = count;
+            if (diet_applied) *diet_applied = 1u;
+        }
+    }
+    if (!valid) skipped = count;
+    free(undo);
+
     for (i = 0u; i < prof->patch_count && i < OPTI_PROFILE_MAX_PATCHES; ++i) {
         const OptiBytePatch *p = &prof->patches[i];
         int                  already = 0;
         int                  rc;
 
-        if (!opti_patch_should_apply(p, console_model, cfg)) {
+        if (p->category == OPTI_PATCH_CAT_MEM_DIET || !opti_patch_should_apply(p, console_model, cfg)) {
             continue;
         }
         if (eboot_size > 0u && (p->offset >= eboot_size || p->length > eboot_size - p->offset)) {
@@ -2809,7 +2891,7 @@ int opti_profile_apply_patches(const OptiProfile *prof,
     if (skipped_out) {
         *skipped_out = skipped;
     }
-    return 0;
+    return rollback_failed ? OPTI_DIET_ROLLBACK_FAILED : 0;
 }
 
 int opti_profile_revert_patches(const OptiProfile *prof,

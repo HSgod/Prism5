@@ -142,11 +142,13 @@ static OPTI_TEST_NOINLINE void test_multi_game_embedded_profiles_and_adapters(vo
     assert(opti_profile_resolve_for_title("PPSA01547", NULL, &prof) == 0);
     assert(strcmp(prof.id, "default") == 0 && prof.is_wildcard && !prof.patch_count);
 
-    /* Embedded gta-vi profile sites were verified for 01.002.x, not 01.003.001:
+    /* Embedded gta-vi profile sites were verified for 01.002.001, not 01.003.001:
      * exact fallback gate only, leaving disk profiles/custom titles untouched. */
     assert(opti_profile_unverified_gta_1003("PPSA38500", "01.003.001", "gta-vi"));
     assert(!opti_profile_unverified_gta_1003("PPSA38500", "01.002.001", "gta-vi"));
-    assert(!opti_profile_unverified_gta_1003("PPSA38500", "01.002.002", "gta-vi"));
+    assert(opti_profile_unverified_gta_1003("PPSA38500", "01.002.002", "gta-vi"));
+    assert(opti_gta_1003_generic_diet_blocked("PPSA38500", "01.004.001"));
+    assert(!strcmp(OPTI_GTA_UNVERIFIED_REASON, "version not verified for profile"));
     assert(!opti_profile_unverified_gta_1003("PPSA38500", "01.003.001", "custom"));
     assert(!opti_profile_unverified_gta_1003("PPSA01547", "01.003.001", "gta-vi"));
     assert(opti_profile_unverified_gta_1003("PPSA38500", NULL, "gta-vi"));
@@ -2548,8 +2550,8 @@ static OPTI_TEST_NOINLINE void test_hotfix_gpu_drain_timeout_breaker_and_patch_r
         assert(mm.image[0] == 0x11u && mm.image[1] == 0x22u);
         assert(mm.image[8] == 0x99u && mm.image[9] == 0x99u);
         assert(mm.write_calls == 1u);
-        /* Patch 0: 1 failed read + 1 ok read + 1 verify readback = 3; Patch 1: 1 read (NO retry on -2!) = 4 */
-        assert(mm.read_calls == 4u);
+        /* Two preflight reads, recheck at write, readback, one stability mismatch. */
+        assert(mm.read_calls == 5u);
     }
 }
 

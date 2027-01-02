@@ -471,23 +471,20 @@ static inline int opti_gta_version_merge(OptiGtaVersionCache *cache, int read_ok
     return 1;
 }
 
-/* gta-vi offsets/hooks were verified on 01.002.x, not 01.003.001 (embedded or
- * disk copy). Unknown identity also fails closed; known 01.002.x keeps profile. */
-static inline int opti_profile_unverified_gta_1003(const char *title, const char *version,
-                                                   const char *profile_id) {
-    return title && profile_id &&
-           !strcmp(title, "PPSA38500") && !strcmp(profile_id, "gta-vi") &&
-           (!version || version[0] == '\0' || !strcmp(version, "01.003.001"));
+#define OPTI_GTA_UNVERIFIED_REASON "version not verified for profile"
+
+static inline int opti_gta_verified_version(const char *version) {
+    return version && !strcmp(version, "01.002.001");
 }
 
-/* GTA VI 01.003.001 has no verified profile memory sites. Never auto-apply
- * the generic early-diet GOT hook there; missing identification also fails
- * closed before any risky automation. Known 01.002.x keeps existing behavior. */
+static inline int opti_profile_unverified_gta_1003(const char *title, const char *version,
+                                                   const char *profile_id) {
+    return title && profile_id && !strcmp(title, "PPSA38500") &&
+           !strcmp(profile_id, "gta-vi") && !opti_gta_verified_version(version);
+}
+
 static inline int opti_gta_1003_generic_diet_blocked(const char *title, const char *version) {
-    if (!opti_gta_title_id(title)) {
-        return 0;
-    }
-    return !version || version[0] == '\0' || !strcmp(version, "01.003.001");
+    return opti_gta_title_id(title) && !opti_gta_verified_version(version);
 }
 
 /* Keep native timing on the reported revision if its profile is incomplete.
@@ -497,7 +494,7 @@ static inline int opti_keep_native_refresh(int guarded, const char *title,
     if (!guarded || !opti_gta_title_id(title) || (applied != 0u && skipped == 0u)) {
         return 0;
     }
-    return !version || version[0] == '\0' || !strcmp(version, "01.003.001");
+    return !opti_gta_verified_version(version);
 }
 
 /* Only expire the pre-module watch after observing the game still running.

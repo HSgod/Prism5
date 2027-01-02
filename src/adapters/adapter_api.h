@@ -85,6 +85,20 @@ int opti_profile_apply_patches(const OptiProfile *prof,
                                uint32_t          *applied_out,
                                uint32_t          *skipped_out);
 
+/* diet_applied requires every enabled site, including readback. */
+#define OPTI_DIET_ROLLBACK_FAILED (-2)
+int opti_profile_apply_patches_ex(const OptiProfile *prof,
+                               uint64_t           eboot_base,
+                               uint64_t           eboot_size,
+                               uint32_t           console_model,
+                               const OptiConfig  *cfg,
+                               OptiMemReadFn      mem_read,
+                               OptiMemWriteFn     mem_write,
+                               void              *mem_ctx,
+                               uint32_t          *applied_out,
+                               uint32_t          *skipped_out,
+                               uint8_t           *diet_applied);
+
 /* Cleanly reverts patches whose current bytes match patch.patch[]. */
 int opti_profile_revert_patches(const OptiProfile *prof,
                                 uint64_t           eboot_base,
