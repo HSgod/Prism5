@@ -12013,7 +12013,7 @@ static void ta_put_dispatch(uint32_t *dcb, uint32_t off, const void *tbl, uint32
     dcb[off + 8u] = 1u;
 }
 
-static int ta_run_probe_dcb(const char *title,
+static int ta_run_probe_dcb_target(const char *title, uint32_t model, const char *version,
                             uint32_t    boot_flags,
                             uint32_t   *dcb,
                             uint32_t    word_count,
@@ -12035,7 +12035,8 @@ static int ta_run_probe_dcb(const char *title,
     cfg.output_height = 2160u;
     memset(&ctx, 0, sizeof(ctx));
     ctx.title_id              = title;
-    ctx.console_model         = (uint32_t)OPTI_CONSOLE_BASE;
+    ctx.console_model = model;
+    ctx.game_version = version;
     ctx.config                = &cfg;
     ctx.boot_flags            = boot_flags;
     ctx.user_data             = cap;
@@ -12053,6 +12054,11 @@ static int ta_run_probe_dcb(const char *title,
     opti_adapter_uninstall_active(&ctx);
     opti_probe_reset_live_capture();
     return armed;
+}
+
+static int ta_run_probe_dcb(const char *title, uint32_t flags, uint32_t *dcb,
+                            uint32_t words, uint32_t frames, OptiFrameInputs *cap) {
+    return ta_run_probe_dcb_target(title, OPTI_CONSOLE_BASE, NULL, flags, dcb, words, frames, cap);
 }
 
 static OPTI_TEST_NOINLINE void test_splice_role_alias_and_subdisplay_display_pass_guards(void) {
@@ -12259,19 +12265,19 @@ static OPTI_TEST_NOINLINE void test_sh2_halfres_reject_and_4k_array_slice0_arm(v
     ta_put_dispatch(dcb_4k_then_half, 20u, tbl_sh2_half, 240u, 135u);
 
     /* 1. Half-res 1920x1080 pass with 2848x1600 depth+mv must NEVER arm. */
-    armed = ta_run_probe_dcb("PPSA08709", 0u, dcb_half_only, 128u, 5u, &cap);
+    armed = ta_run_probe_dcb_target("PPSA08709", OPTI_CONSOLE_BASE, "01.007.000", 0u, dcb_half_only, 128u, 5u, &cap);
     assert(armed == 0 && cap.output_width == 0u && cap.output_height == 0u);
 
     /* 2. SH2 PPSA08709 arms the true 480x270 2848x1600->3840x2160 TSR pass in both orders,
      *    rewrites output T# from 2D_ARRAY(13) -> 2D(9) slice-0 (depth=0), and forces keep_orig=1. */
-    armed = ta_run_probe_dcb("PPSA08709", 0u, dcb_half_then_4k, 128u, 5u, &cap);
+    armed = ta_run_probe_dcb_target("PPSA08709", OPTI_CONSOLE_BASE, "01.007.000", 0u, dcb_half_then_4k, 128u, 5u, &cap);
     assert(armed == 1 && cap.render_width == 2848u && cap.render_height == 1600u);
     assert(cap.output_width == 3840u && cap.output_height == 2160u);
     assert(opti_tsharp_img_type(cap.output.words) == 9u);
     assert((cap.output.words[4] & 0x1FFFu) == 0u);
     assert(cap.dcb_split_keep_orig == 1u);
 
-    armed = ta_run_probe_dcb("PPSA08709", 0u, dcb_4k_then_half, 128u, 5u, &cap);
+    armed = ta_run_probe_dcb_target("PPSA08709", OPTI_CONSOLE_BASE, "01.007.000", 0u, dcb_4k_then_half, 128u, 5u, &cap);
     assert(armed == 1 && cap.render_width == 2848u && cap.render_height == 1600u);
     assert(cap.output_width == 3840u && cap.output_height == 2160u);
     assert(opti_tsharp_img_type(cap.output.words) == 9u);
@@ -12282,6 +12288,17 @@ static OPTI_TEST_NOINLINE void test_sh2_halfres_reject_and_4k_array_slice0_arm(v
     armed = ta_run_probe_dcb("PPSA99999", 0u, dcb_half_then_4k, 128u, 5u, &cap);
     assert(armed == 0 && cap.output_width == 0u && cap.output_height == 0u);
 
+    static const struct { const char *title; uint32_t model; const char *version; } other[] = {
+        {"PPSA08709", OPTI_CONSOLE_PRO, "01.007.000"},
+        {"PPSA08709", OPTI_CONSOLE_BASE, "01.006.000"},
+        {"PPSA08709", OPTI_CONSOLE_BASE, NULL},
+        {"PPSA08710", OPTI_CONSOLE_BASE, "01.007.000"},
+    };
+    for (i = 0; i < sizeof(other) / sizeof(other[0]); ++i) {
+        armed = ta_run_probe_dcb_target(other[i].title, other[i].model, other[i].version,
+                                         0u, dcb_half_then_4k, 128u, 5u, &cap);
+        assert(!armed && !cap.output_width);
+    }
     printf("[PASS] test_sh2_halfres_reject_and_4k_array_slice0_arm\n");
 }
 

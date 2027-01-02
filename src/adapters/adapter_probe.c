@@ -11339,11 +11339,9 @@ static int opti_probe_install(OptiAdapterContext *ctx) {
     g_probe_state.pbz_base = (ctx->console_model == (uint32_t)OPTI_CONSOLE_BASE &&
                               ctx->title_id && strcmp(ctx->title_id, "PPSA34579") == 0);
     g_probe_state.sh2_array_out =
-        (ctx->title_id &&
-         (strcmp(ctx->title_id, "PPSA08709") == 0 ||
-          strcmp(ctx->title_id, "PPSA08710") == 0))
-            ? 1u
-            : 0u;
+        ctx->console_model == (uint32_t)OPTI_CONSOLE_BASE &&
+        ctx->title_id && strcmp(ctx->title_id, "PPSA08709") == 0 &&
+        ctx->game_version && strcmp(ctx->game_version, "01.007.000") == 0;
     __atomic_store_n(&g_probe_hfw07,
                      (uint32_t)opti_hfw07_scope(ctx->title_id, ctx->game_version,
                                                 ctx->console_model),
