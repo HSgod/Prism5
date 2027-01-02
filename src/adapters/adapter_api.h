@@ -86,6 +86,7 @@ int opti_profile_apply_patches(const OptiProfile *prof,
                                uint32_t          *skipped_out);
 
 /* diet_applied requires every enabled site, including readback. */
+#define OPTI_DIET_ROLLBACK_FAILED (-2)
 int opti_profile_apply_patches_ex(const OptiProfile *prof,
                                uint64_t           eboot_base,
                                uint64_t           eboot_size,

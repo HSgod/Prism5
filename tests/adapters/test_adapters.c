@@ -339,6 +339,12 @@ static int fail_fifth_write(void *ctx, uint64_t addr, const void *src, size_t le
     return fake_mem_write(ctx, addr, src, len);
 }
 
+static int fail_rollback(void *ctx, uint64_t addr, const void *src, size_t len) {
+    FakeProcMem *m = ctx;
+    if (m->write_calls >= 4) return -1;
+    return fake_mem_write(ctx, addr, src, len);
+}
+
 static OPTI_TEST_NOINLINE void test_byte_verified_patch_safety(void) {
     uint8_t     image[4096];
     FakeProcMem proc = {image, sizeof(image), 0u, 0u};
@@ -456,6 +462,11 @@ static OPTI_TEST_NOINLINE void test_byte_verified_patch_safety(void) {
     assert(!opti_profile_apply_patches_ex(&prof, (uintptr_t)image, sizeof(image), OPTI_CONSOLE_BASE,
         &cfg, fake_mem_read, fake_mem_write, &proc, &applied, &skipped, &complete));
     assert(complete && applied == 10 && !skipped);
+    proc.write_calls = 0;
+    for (unsigned i = 0; i < 10; ++i) memcpy(image + i * 8u, orig_diet, 8u);
+    assert(opti_profile_apply_patches_ex(&prof, (uintptr_t)image, sizeof(image), OPTI_CONSOLE_BASE,
+        &cfg, fake_mem_read, fail_rollback, &proc, &applied, &skipped, &complete) == OPTI_DIET_ROLLBACK_FAILED);
+    assert(!complete && skipped == 10 && proc.write_calls == 4);
     printf("[PASS] test_byte_verified_patch_safety\n");
 }
 

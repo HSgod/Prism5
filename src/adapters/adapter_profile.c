@@ -2772,7 +2772,7 @@ int opti_profile_apply_patches_ex(const OptiProfile *prof,
                                uint32_t          *skipped_out,
                                uint8_t           *diet_applied) {
     uint32_t i, applied = 0u, skipped = 0u, count = 0u;
-    int valid = 1;
+    int valid = 1, rollback_failed = 0;
     OptiProfile *undo = NULL;
     if (diet_applied) *diet_applied = 0u;
     if (!prof || !eboot_base || prof->patch_count > OPTI_PROFILE_MAX_PATCHES) return -1;
@@ -2821,8 +2821,19 @@ int opti_profile_apply_patches_ex(const OptiProfile *prof,
                 /* Include a failed write whose readback failed, but never
                  * restore a site that another writer had already changed. */
                 undo->patch_count = i + (already ? 0u : 1u);
-                opti_profile_revert_patches(undo, eboot_base, eboot_size, mem_read,
-                                            mem_write, mem_ctx, NULL);
+                uint32_t reverted = 0;
+                if (opti_profile_revert_patches(undo, eboot_base, eboot_size, mem_read,
+                                                mem_write, mem_ctx, &reverted) || reverted < i)
+                    rollback_failed = 1;
+                /* A failed write may have changed only part of the final site. */
+                for (uint32_t j = 0; j < undo->patch_count; ++j) {
+                    const OptiBytePatch *q = &undo->patches[j];
+                    uint8_t cur[OPTI_PROFILE_MAX_PATCH_BYTES];
+                    uint64_t addr = eboot_base + q->offset;
+                    if ((mem_read ? mem_read(mem_ctx, addr, cur, q->length) :
+                                    opti_mem_read_safe(addr, cur, q->length)) ||
+                        memcmp(cur, q->expected, q->length)) rollback_failed = 1;
+                }
                 valid = 0;
                 break;
             }
@@ -2880,7 +2891,7 @@ int opti_profile_apply_patches_ex(const OptiProfile *prof,
     if (skipped_out) {
         *skipped_out = skipped;
     }
-    return 0;
+    return rollback_failed ? OPTI_DIET_ROLLBACK_FAILED : 0;
 }
 
 int opti_profile_revert_patches(const OptiProfile *prof,

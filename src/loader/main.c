@@ -1414,7 +1414,7 @@ static void attach_to_game(OptiDaemon            *d,
          * execute per cfg->mem_diet_mode (adapter_profile.c gates general sites).
          */
         uint8_t diet_complete = 0u;
-        (void)opti_profile_apply_patches_ex(&d->active_profile,
+        const int patch_rc = opti_profile_apply_patches_ex(&d->active_profile,
                                          eboot_base,
                                          eboot_size,
                                          d->dmem.console_model,
@@ -1424,6 +1424,8 @@ static void attach_to_game(OptiDaemon            *d,
                                          &d->proc_mem_ctx,
                                          &d->patches_applied,
                                          &d->patches_skipped, &diet_complete);
+        if (patch_rc == OPTI_DIET_ROLLBACK_FAILED)
+            opti_core_logf(OPTI_LOG_ERROR, "loader", "memory diet rollback incomplete after write failure");
         d->mem_diet_patches_applied = has_model_diet && d->dmem.diet_active && diet_complete;
         opti_core_logf((uint8_t)OPTI_LOG_INFO, "loader",
                        "byte-verified patches: applied=%u skipped=%u (diet=%u)",
